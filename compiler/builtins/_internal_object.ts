@@ -554,9 +554,9 @@ export const __Porffor_object_add = (obj: any, key: any, hash: i32, flags: i32):
   const size: i32 = Porffor.IR.loadU16(obj, 0);
   const shape: i32 = Porffor.IR.loadU16(obj, 6);
   if (shape != 0) {
-    // objects grown key by key past 64 are used as dictionaries
+    // objects grown key by key past 256 are used as dictionaries (three.js materials have 65 to 120 keys)
     let next: i32 = 0;
-    if (size < 64) next = __Porffor_object_shapeTransition(shape, key, hash, flags);
+    if (size < 256) next = __Porffor_object_shapeTransition(shape, key, hash, flags);
     if (next != 0) {
       const values: i32 = __Porffor_object_ensureCapacity(obj, size + 1);
       Porffor.IR.storeU8(__Porffor_object_typeAt(values, size), 0, 0);
