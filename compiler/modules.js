@@ -318,17 +318,21 @@ const exportName = node => node.name ?? node.value;
 const literalImports = body => {
   for (let i = 0; i < body.length; i++) {
     const x = body[i];
-    const ret = x.type === 'FunctionDeclaration' && x.params.length === 1 && x.params[0].type === 'Identifier' && x.body.body.length === 1 && x.body.body[0].type === 'ReturnStatement' ? x.body.body[0].argument : null;
-    if (ret?.type !== 'ImportExpression' || ret.options || ret.source.type !== 'Identifier' || ret.source.name !== x.params[0].name) continue;
+    // function f(x) { return import(x); }, or a lone const/let/var f = (x) => import(x) / function (x) { ... }
+    const decl = x.type === 'VariableDeclaration' && x.declarations.length === 1 && x.declarations[0].id.type === 'Identifier' ? x.declarations[0] : null;
+    const fn = x.type === 'FunctionDeclaration' ? x : decl?.init && (decl.init.type === 'ArrowFunctionExpression' || decl.init.type === 'FunctionExpression') && !decl.init.async && !decl.init.generator ? decl.init : null;
+    const id = x.type === 'FunctionDeclaration' ? x.id : decl?.id;
+    const ret = fn && fn.params.length === 1 && fn.params[0].type === 'Identifier' ? (fn.body.type !== 'BlockStatement' ? fn.body : fn.body.body.length === 1 && fn.body.body[0].type === 'ReturnStatement' ? fn.body.body[0].argument : null) : null;
+    if (ret?.type !== 'ImportExpression' || ret.options || ret.source.type !== 'Identifier' || ret.source.name !== fn.params[0].name) continue;
 
     const calls = [];
     let others = 0;
     const find = node => {
       if (!node || typeof node !== 'object') return;
       if (Array.isArray(node)) { for (const y of node) find(y); return; }
-      if (node.type === 'CallExpression' && node.callee.type === 'Identifier' && node.callee.name === x.id.name && node.arguments.length === 1 &&
+      if (node.type === 'CallExpression' && node.callee.type === 'Identifier' && node.callee.name === id.name && node.arguments.length === 1 &&
         node.arguments[0].type === 'Literal' && typeof node.arguments[0].value === 'string') return calls.push(node);
-      if (node.type === 'Identifier' && node.name === x.id.name) others++;
+      if (node.type === 'Identifier' && node.name === id.name) others++;
       for (const key in node) if (key !== 'start' && key !== 'end') find(node[key]);
     };
     find(body.filter(y => y !== x));
@@ -1635,7 +1639,10 @@ export default (entrySource, entryFile, opts = {}) => {
   }
 
   // node's module system: cjs modules get Module objects and runtime require() finds compiled modules in #bundle
-  const moduleMod = modules.get(RUNTIME_ROOT + '/node/module.js');
+  // only when used by a module that runs, not one loaded just for its export names
+  const reached = new Set([ entryMod, ...[ ...modules.values() ].filter(mod => mod.dynamic || mod.deferred || mod.required) ]);
+  for (const mod of reached) for (const d of [ ...mod.deps, ...(mod.cjsDeps ?? []) ]) reached.add(d);
+  const moduleMod = [ ...reached ].find(mod => mod.file === RUNTIME_ROOT + '/node/module.js');
   if (moduleMod) {
     entryMod.deps.unshift(moduleMod);
     const moduleExport = name => resolveExport(moduleMod, name).global;
@@ -1760,10 +1767,23 @@ export default (entrySource, entryFile, opts = {}) => {
   }
   // imported lazy modules evaluate before the importer's body, required ones in place
   const lazyDeps = mod => mod.deps.filter(d => d.lazy && (!mod.cjsDeps?.has(d) || mod.importedDeps?.has(d))).map(d => ({ type: 'ExpressionStatement', expression: lazyAsync(d) ? { type: 'AwaitExpression', argument: call(`#eval#m${d.id}`) } : call(`#eval#m${d.id}`) }));
+  // an arrow reading its enclosing this, arguments, super or new.target
+  const lexicalThis = node => {
+    if (!node || typeof node !== 'object') return false;
+    if (Array.isArray(node)) return node.some(lexicalThis);
+    if (node.type === 'ThisExpression' || node.type === 'Super' || node.type === 'MetaProperty' || (node.type === 'Identifier' && node.name === 'arguments')) return true;
+    if (node.type === 'FunctionExpression' || node.type === 'FunctionDeclaration') return false;
+    for (const k in node) if (k[0] !== '_' && k !== 'loc' && lexicalThis(node[k])) return true;
+    return false;
+  };
+  // const functions have no effects, so stay top-level consts outside the lazy body
+  const constFunc = x => x.type === 'VariableDeclaration' && x.kind === 'const' && x.declarations.every(d => d.id.type === 'Identifier' &&
+    (d.init?.type === 'FunctionExpression' || (d.init?.type === 'ArrowFunctionExpression' && !lexicalThis(d.init.body) && !lexicalThis(d.init.params))));
   const lazyBody = mod => {
-    const names = [], hoisted = [], stmts = [];
+    const names = [], hoisted = [], consts = [], stmts = [];
     for (const x of mod.body) {
       if (x.type === 'FunctionDeclaration') { hoisted.push(x); continue; }
+      if (mod.esm && constFunc(x)) { consts.push(x); continue; }
       if (x.type === 'ClassDeclaration') {
         names.push(x.id.name);
         stmts.push(assign(ident(x.id.name), { ...x, type: 'ClassExpression' }));
@@ -1804,7 +1824,7 @@ export default (entrySource, entryFile, opts = {}) => {
     return [
       { type: 'VariableDeclaration', kind: 'var', declarations: [ ...names, error.name ].map(x => ({ type: 'VariableDeclarator', id: ident(x), init: null })) },
       varDecl('var', state.name, literal(0)),
-      ...hoisted, evalFn, ...(deferFn ? [ deferFn ] : [])
+      ...consts, ...hoisted, evalFn, ...(deferFn ? [ deferFn ] : [])
     ];
   };
 

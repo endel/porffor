@@ -439,23 +439,13 @@ const currentClosureEnv = scope => {
 
 // [parent u32][count u32][payload f64, type u8, padding x7]...
 const makeClosureEnv = (scope, parent, count, values = null) => {
-  const pointer = reuse(scope, Alloc(Const(T.i32, 8 + count * 16), TYPES.__porffor_closureenv));
-  stmt(scope, Store('u32', pointer, 0, JvPtr(parent)));
+  const pointer = reuse(scope, Call('porf_env_new', [ JvPtr(parent), Const(T.u32, count) ], T.u32));
   if (values) {
     for (let i = 0; i < values.length; i++) {
       stmt(scope, Store('f64', pointer, 8 + i * 16, JvNum(values[i])));
       stmt(scope, Store('u8', pointer, 16 + i * 16, JvType(values[i])));
     }
-  } else {
-    const index = tmp(scope, T.i32, Const(T.i32, 0));
-    const slot = Bin('+', T.u32, pointer, Bin('*', T.i32, index, Const(T.i32, 16)));
-    stmt(scope, Loop(Bin('<', T.i32, index, Const(T.i32, count)), null, [
-      Store('f64', slot, 8, Const(T.f64, 0)),
-      Store('u8', slot, 16, Const(T.i32, TYPES.undefined)),
-      Assign(index, Bin('+', T.i32, index, Const(T.i32, 1)))
-    ], fresh(scope)));
   }
-  stmt(scope, Store('u32', pointer, 4, Const(T.i32, count)));
   // a fresh env stays young until something collects
   if (mayCollect(parent) || values?.some(mayCollect)) stmt(scope, GcBarrier(pointer, Const(T.i32, TYPES.__porffor_closureenv), 1));
   typeUsed(scope, TYPES.__porffor_closureenv);
@@ -481,10 +471,7 @@ const makeClosureRecord = (scope, func, markReferenced = true) => {
   useFunctionValue(func, markReferenced);
 
   const env = closureEnvFor(scope, func);
-  const rec = reuse(scope, Alloc(Const(T.i32, 8), TYPES.function));
-  stmt(scope, Store('u32', rec, 0, FuncIdx(func.index)));
-  stmt(scope, Store('u32', rec, 4, JvPtr(env)));
-  return valOf(rec, TYPES.function);
+  return valOf(reuse(scope, Call('porf_fn_new', [ FuncIdx(func.index), JvPtr(env) ], T.u32)), TYPES.function);
 };
 
 // builtins and top-level funcs only ever have one instance, so one static record
@@ -494,10 +481,7 @@ const staticFuncIdentity = func =>
 // non-capturing nested funcs still mint a fresh record per evaluation for identity
 const makeFreshFuncRecord = (scope, func, markReferenced = true) => {
   useFunctionValue(func, markReferenced);
-  const rec = reuse(scope, Alloc(Const(T.i32, 8), TYPES.function));
-  stmt(scope, Store('u32', rec, 0, FuncIdx(func.index)));
-  stmt(scope, Store('u32', rec, 4, Const(T.u32, 0)));
-  return valOf(rec, TYPES.function);
+  return valOf(reuse(scope, Call('porf_fn_new', [ FuncIdx(func.index), Const(T.u32, 0) ], T.u32)), TYPES.function);
 };
 
 const makeFunctionValue = (scope, func, markReferenced = true) => {
@@ -1104,8 +1088,24 @@ const truthy = (scope, node, type = null) => {
   if (type === TYPES.string || type === TYPES.bytestring)
     return Bin('!=', T.i32, LenGet(JvPtr(node)), Const(T.i32, 0));
   if (type === TYPES.undefined) return Const(T.i32, 0);
+  // booleans are 0/1, only null objects are falsy
+  if (type === TYPES.boolean) return node[N_KIND] === K.Box || node[N_KIND] === K.JvConst ? JvTruthy(node) : Bin('!=', T.f64, JvNum(node), Const(T.f64, 0));
+  if (type === TYPES.object) return Bin('!=', T.u32, JvPtr(node), Const(T.u32, 0));
 
   return JvTruthy(node);
+};
+
+// a test's truth as i32, && || ! short-circuit without making values
+const condOf = (scope, node) => {
+  if (node.type === 'LogicalExpression' && (node.operator === '&&' || node.operator === '||')) {
+    const c = tmp(scope, T.i32, condOf(scope, node.left));
+    emitIf(scope, node.operator === '&&' ? c : Un('!', T.i32, c), () => assign(scope, c, condOf(scope, node.right)));
+    return c;
+  }
+  if (node.type === 'UnaryExpression' && node.operator === '!') return Un('!', T.i32, condOf(scope, node.argument));
+  // new.target is undefined or a constructor
+  if (node.type === 'MetaProperty' && node.meta.name === 'new') return Bin('!=', T.i32, JvType(coerceValue(generate(scope, node), T.jsval)), Const(T.i32, TYPES.undefined));
+  return truthy(scope, generate(scope, node), getNodeType(scope, node));
 };
 
 const falsy = (scope, node, type = null) => {
@@ -1361,7 +1361,7 @@ const generateBinaryExp = (scope, decl) => {
     }
   }
 
-  // === a string literal: length and first code unit settle most comparisons without a call
+  // === a string literal through porf_str_is
   const strLit = x => x.type === 'Literal' && typeof x.value === 'string';
   // typeof x === 'string' and friends (not object/function, which proxies decide) check the type tag
   const typeofTypes = { string: [ TYPES.string, TYPES.bytestring ], number: [ TYPES.number ], boolean: [ TYPES.boolean ], undefined: [ TYPES.undefined ], symbol: [ TYPES.symbol ], bigint: [ TYPES.bigint ] };
@@ -1372,18 +1372,25 @@ const generateBinaryExp = (scope, decl) => {
       const r = typeofTypes[lit.value].map(x => Bin('==', T.i32, type, Const(T.i32, x))).reduce((a, b) => Bin('||', T.i32, a, b));
       return Box(decl.operator[0] === '!' ? Un('!', T.i32, r) : r, Const(T.i32, TYPES.boolean));
     }
+    // typeof x === 'object' / 'function' by tag, proxies at runtime
+    if (strLit(lit) && t.type === 'UnaryExpression' && t.operator === 'typeof' && (lit.value === 'object' || lit.value === 'function') && !ifIdentifierErrors(scope, t.argument) && getNodeType(scope, t.argument) == null) {
+      const arg = reuse(scope, generate(scope, t.argument));
+      const type = reuse(scope, JvType(arg));
+      const not = decl.operator[0] === '!';
+      const bool = r => Box(not ? Un('!', T.i32, r) : r, Const(T.i32, TYPES.boolean));
+      const named = [ TYPES.number, TYPES.boolean, TYPES.string, TYPES.bytestring, TYPES.undefined, TYPES.function, TYPES.symbol, TYPES.bigint ];
+      return typeSwitch(scope, arg, null, [
+        [ TYPES.proxy, () => bool(Call('porf_str_is', [ builtinCall(scope, '__Porffor_proxy_typeof', [ arg ]), JvPtr(makeString(scope, lit.value)), Const(T.u32, lit.value.length) ], T.i32)) ],
+        [ 'default', () => bool(lit.value === 'function' ? Bin('==', T.i32, type, Const(T.i32, TYPES.function)) : Un('!', T.i32, typeIsOneOf(type, named))) ]
+      ]);
+    }
   }
-  if ((decl.operator === '===' || decl.operator === '!==') && !globalThis.precompile && (strLit(decl.left) || strLit(decl.right))) {
+  if ((decl.operator === '===' || decl.operator === '!==') && (strLit(decl.left) || strLit(decl.right))) {
     const [ lit, otherNode ] = strLit(decl.right) ? [ decl.right, decl.left ] : [ decl.left, decl.right ];
     const otherType = getNodeType(scope, otherNode);
-    if (otherType == null || otherType === TYPES.string || otherType === TYPES.bytestring) {
-      const other = reuse(scope, generate(scope, otherNode));
-      const type = reuse(scope, JvType(other));
-      const ptr = JvPtr(other), str = lit.value;
-      let eq = Bin('==', T.i32, Load('i32', ptr, 0), Const(T.i32, str.length));
-      if (str.length > 0) eq = Bin('&&', T.i32, eq, Bin('==', T.i32, Select(Bin('==', T.i32, type, Const(T.i32, TYPES.bytestring)), Load('u8', ptr, 4), Load('u16', ptr, 4)), Const(T.i32, str.charCodeAt(0))));
-      if (str.length > 1) eq = Bin('&&', T.i32, eq, Call('porf_str_eq', [ other, generate(scope, lit) ], T.i32));
-      const r = Bin('&&', T.i32, Bin('||', T.i32, Bin('==', T.i32, type, Const(T.i32, TYPES.string)), Bin('==', T.i32, type, Const(T.i32, TYPES.bytestring))), eq);
+    if ((otherType == null || otherType === TYPES.string || otherType === TYPES.bytestring) && byteStringable(lit.value)) {
+      const other = coerceValue(generate(scope, otherNode), T.jsval);
+      const r = Call('porf_str_is', [ other, JvPtr(makeString(scope, lit.value)), Const(T.u32, lit.value.length) ], T.i32);
       return Box(decl.operator === '!==' ? Un('!', T.i32, r) : r, Const(T.i32, TYPES.boolean));
     }
   }
@@ -1961,12 +1968,12 @@ const aliasPrimObjsBC = bc => {
   add(TYPES.string, TYPES.stringobject);
 };
 
-const iteratorRecord = (scope, value, known, inPlace, getter = '__Porffor_iterator_get') => {
+const iteratorRecord = (scope, value, known, inPlace, getter = '__Porffor_iterator_get', typedInPlace = true) => {
   if (definedKeys.has('#arrayIterator')) {
     includeBuiltin(scope, '__Porffor_array_iteratorPatched');
     inPlace = inPlace.filter(x => x !== TYPES.array);
   }
-  if (inPlace.includes(known) || (known >= TYPES.uint8clampedarray && known <= TYPES.float64array)) return null;
+  if (inPlace.includes(known) || (typedInPlace && known >= TYPES.uint8clampedarray && known <= TYPES.float64array)) return null;
 
   // linked so a throw leaving the loop or pattern closes it
   const rec = tmp(scope, T.jsval);
@@ -1981,10 +1988,11 @@ const iteratorRecord = (scope, value, known, inPlace, getter = '__Porffor_iterat
 
   assign(scope, rec, valUndefined());
   const t = reuse(scope, JvType(value));
-  emitIf(scope, Un('!', T.i32, Bin('|', T.i32, typeIsOneOf(t, inPlace),
-    Bin('&', T.i32,
-      Bin('>=', T.i32, t, Const(T.i32, TYPES.uint8clampedarray)),
-      Bin('<=', T.i32, t, Const(T.i32, TYPES.float64array))))), open);
+  if (inPlace.length === 0) open();
+    else emitIf(scope, Un('!', T.i32, !typedInPlace ? typeIsOneOf(t, inPlace) : Bin('|', T.i32, typeIsOneOf(t, inPlace),
+      Bin('&', T.i32,
+        Bin('>=', T.i32, t, Const(T.i32, TYPES.uint8clampedarray)),
+        Bin('<=', T.i32, t, Const(T.i32, TYPES.float64array))))), open);
   return rec;
 };
 
@@ -2665,15 +2673,16 @@ const inOptionalChain = node => {
 
 // one function for a dispatch many sites would otherwise inline, whose own body takes the inline path
 let sharedFuncs;
-const sharedFunc = src => {
-  if (sharedFuncs.has(src)) return sharedFuncs.get(src);
+const sharedFunc = (src, strict = true) => {
+  const cacheKey = strict ? src : '#sloppy:' + src;
+  if (sharedFuncs.has(cacheKey)) return sharedFuncs.get(cacheKey);
   const fn = semantic(parse(src)).body[0].expression;
   fn.body._sharedDispatch = true;
-  fn.strict = true;
+  fn.strict = strict;
   fn._noClosureEnv = true;
   const [ func ] = generateFunc({}, fn, true);
   func.generate();
-  sharedFuncs.set(src, func);
+  sharedFuncs.set(cacheKey, func);
   return func;
 };
 
@@ -3655,7 +3664,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       const key = reuse(scope, keyOf());
       const set = value => {
         if (hash == null) return builtinCall(scope, setBuiltin, [ obj, key, value ]);
-        if (Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object)) return icSet(scope, obj, key, value, hash, icSlot(scope), object.type === 'ThisExpression');
+        if (Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object)) return icSet(scope, obj, key, value, icSlot(scope), object.type === 'ThisExpression');
         return builtinCall(scope, setBuiltin + '_withHash', [ obj, key, value, Const(T.i32, hash) ]);
       };
       if (op === '+' && knownType(scope, getNodeType(scope, decl.right)) !== TYPES.number) return ropeMemberAppend(scope, obj, key, hash, decl.right, setBuiltin === '__Porffor_object_setStrict', set);
@@ -3694,7 +3703,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
     // unknown receivers inline only Uint8Array (Buffer), other typed arrays share one call
     const indexedMemberSetBC = [
       [ TYPES.array, arraySet ],
-      ...(objectKnown == null && !globalThis.precompile ? [
+      ...(sharesTypedArrays(scope, objectKnown) ? [
         [ TYPES.uint8array, taSet(TYPES.uint8array) ],
         [ TYPED_ARRAY_TYPES.filter(t => t !== TYPES.uint8array), taSetCall ]
       ] : TYPED_ARRAY_TYPES.map(t => [ t, taSet(t) ]))
@@ -3713,6 +3722,18 @@ const generateAssign = (scope, decl, valueUnused = false) => {
     ];
 
     const memberSetBC = canFastComputedIndex ? [ ...indexedMemberSetBC, ...genericMemberSetBC ] : genericMemberSetBC;
+
+    // unknown receivers outside loops share one dispatch
+    if (op === '=' && decl.left.computed && objectKnown == null && objectKnownValue !== null && (propertyKnown == null || propertyKnown === TYPES.number) &&
+      !scope.loops && !globalThis.precompile && !Prefs.d && !decl._sharedDispatch) {
+      const func = sharedFunc('((o, k, v) => o[k] = v)', !!scope.strict);
+      const res = Call(func.index, [ coerceValue(obj, T.jsval), coerceValue(prop, T.jsval), coerceValue(simpleValue, T.jsval) ], func.retType);
+      if (valueUnused) {
+        exprStmt(scope, res);
+        return valUndefined();
+      }
+      return res;
+    }
 
     let res;
     if (decl.left.computed && propertyKnown == null) {
@@ -4058,9 +4079,16 @@ const inferLoopPrev = [];
 const inferLoopAssigned = [];
 const inferLoopStart = scope => {
   // todo/opt: do not just wipe the infer tree for loops
-  inferLoopPrev.push(scope.inferTree ?? [ Object.create(null) ]);
+  const prev = scope.inferTree ?? [ Object.create(null) ];
+  inferLoopPrev.push(prev);
   inferLoopAssigned.push(new Set());
-  scope.inferTree = [ Object.create(null) ];
+  // but consts
+  const kept = Object.create(null);
+  for (const x of prev) for (const name in x) {
+    if (x[name] != null && getVarMetadata(scope, name, false)?.kind === 'const') kept[name] = x[name];
+      else delete kept[name];
+  }
+  scope.inferTree = [ kept ];
 };
 
 const inferLoopEnd = scope => {
@@ -4113,7 +4141,7 @@ const generateIf = (scope, decl) => {
     return valUndefined();
   }
 
-  const cond = truthy(scope, generate(scope, decl.test), getNodeType(scope, decl.test));
+  const cond = condOf(scope, decl.test);
 
   inferBranchStart(scope);
   const then = collect(scope, () => genStmt(scope, decl.consequent));
@@ -4129,7 +4157,7 @@ const generateIf = (scope, decl) => {
 };
 
 const generateConditional = (scope, decl) => {
-  const cond = truthy(scope, generate(scope, decl.test), getNodeType(scope, decl.test));
+  const cond = condOf(scope, decl.test);
   const resType = getNodeType(scope, decl) === TYPES.number ? T.f64 : T.jsval;
   const res = tmp(scope, resType);
 
@@ -4150,7 +4178,7 @@ const genLoop = (scope, decl, type) => {
   const condStmts = [];
   if (decl.test) {
     scope.blockStack.push(condStmts);
-    try { cond = truthy(scope, generate(scope, decl.test), getNodeType(scope, decl.test)); }
+    try { cond = condOf(scope, decl.test); }
     finally { scope.blockStack.pop(); }
   }
 
@@ -4203,7 +4231,9 @@ const generateForOf = (scope, decl) => {
   const root = tmp(scope, T.jsval, coerceValue(generate(scope, decl.right), T.jsval));
   const rootKnown = knownType(scope, getNodeType(scope, decl.right));
   const isAwait = decl.await === true;
-  const rec = iteratorRecord(scope, root, rootKnown, [ TYPES.array, TYPES.set, TYPES.map, TYPES.string, TYPES.bytestring ], isAwait ? '__Porffor_iterator_getAsync' : '__Porffor_iterator_get');
+  // unknown iterables step arrays inline, the rest through their record
+  const shared = !isAwait && rootKnown == null && !(globalThis.precompile && /^__(TypedArray_prototype|Porffor_typedArray|Porffor_iterator)_/.test(scope.name));
+  const rec = iteratorRecord(scope, root, rootKnown, shared ? [ TYPES.array ] : [ TYPES.array, TYPES.set, TYPES.map, TYPES.string, TYPES.bytestring ], isAwait ? '__Porffor_iterator_getAsync' : '__Porffor_iterator_get', !shared);
 
   if (decl.left.type === 'Identifier' && !isIdentAssignable(scope, decl.left.name))
     return internalThrow(scope, 'ReferenceError', `${decl.left.name} is not defined`);
@@ -4286,7 +4316,7 @@ const generateForOf = (scope, decl) => {
       [ TYPES.bytestring, strNext('u8', 1, TYPES.bytestring) ],
 
       // unknown iterables share one typed array step
-      ...(rootKnown == null && !globalThis.precompile ? [ [ TYPED_ARRAY_TYPES, () => {
+      ...(sharesTypedArrays(scope, rootKnown) ? [ [ TYPED_ARRAY_TYPES, () => {
         emitIf(scope, Bin('>=', T.i32, counter, typedArrayLength(scope, root, '__Porffor_typedArray_validate')), () => stmt(scope, Break(L)));
         const v = reuse(scope, builtinCall(scope, '__Porffor_typedArray_getIndex', [ root, valNumber(counter) ]));
         assign(scope, counter, Bin('+', T.i32, counter, Const(T.i32, 1)));
@@ -4337,10 +4367,11 @@ const generateForOf = (scope, decl) => {
 
     // a replaced Array.prototype[Symbol.iterator] iterates arrays through the record
     if (definedKeys.has('#arrayIterator')) cases.shift();
+    const steps = shared ? cases.filter(([ types ]) => types === 'default' || types[0] === TYPES.array) : cases;
 
     // values from sync sources are awaited
-    const nextVal = typeSwitch(scope, root, rootKnown, !isAwait ? cases
-      : cases.map(([ types, next ]) => [ types, types === 'default' ? next : () => awaitValue(scope, next()) ]));
+    const nextVal = typeSwitch(scope, root, rootKnown, !isAwait ? steps
+      : steps.map(([ types, next ]) => [ types, types === 'default' ? next : () => awaitValue(scope, next()) ]));
 
     setLocalWithType(scope, valName, false, nextVal);
     const visit = () => {
@@ -4748,8 +4779,47 @@ const makeString = (scope, str, bytestring = true) => {
   return valOf(dataRef(unitOf(scope), `#str:${bytestring ? 'b' : 's'}:${str}`, bytes), bytestring ? TYPES.bytestring : TYPES.string);
 };
 
+// static template items of an all-constant array literal, else null
+const constArrayItems = (scope, decl) => {
+  const items = [];
+  for (const x of decl.elements) {
+    if (x == null) { items.push({ hole: true }); continue; }
+    if (x.type === 'ArrayExpression') {
+      const inner = constArrayItems(scope, x);
+      if (inner == null) return null;
+      items.push({ items: inner });
+      continue;
+    }
+    let value = x.type === 'Literal' && x.regex == null && x.bigint == null ? x.value : undefined;
+    if (x.type === 'UnaryExpression' && x.operator === '-' && x.argument.type === 'Literal' && typeof x.argument.value === 'number') value = -x.argument.value;
+    if (typeof value === 'number') items.push({ num: value });
+      else if (typeof value === 'boolean') items.push({ jvType: TYPES.boolean, payload: value ? 1 : 0 });
+      else if (value === null && x.type === 'Literal') items.push({ jvType: TYPES.object, payload: 0 });
+      else if (typeof value === 'string') {
+        const str = makeString(scope, value);
+        if (str[N_KIND] === K.JvConst) items.push({ jvType: str[N_A], payload: str[N_B] });
+          else if (str[N_KIND] === K.Box && str[N_A][N_KIND] === K.DataRef && str[N_B][N_KIND] === K.Const) items.push({ str: str[N_A][N_A], jvType: str[N_B][N_A] });
+          else return null;
+      } else return null;
+  }
+  return items;
+};
+
+const staticArraySeg = (scope, items) => {
+  const seg = new Array(16 + items.length * 8).fill(0);
+  seg.staticArray = items.map(x => x.items ? { arr: staticArraySeg(scope, x.items) } : x);
+  return dataSeg(unitOf(scope), null, seg);
+};
+
 const generateArray = (scope, decl, name = '$undeclared', staticAlloc = false) => {
   const elements = decl.elements;
+  if (!globalThis.precompile && !staticAlloc && !decl._staticAlloc && elements.length > 0) {
+    const items = constArrayItems(scope, decl);
+    if (items) {
+      typeUsed(scope, TYPES.array);
+      return valOf(reuse(scope, Call('porf_arr_clone_static', [ DataRef(staticArraySeg(scope, items)) ], T.u32)), TYPES.array);
+    }
+  }
   const length = elements.length;
   const capacity = Math.max(length, 2);
 
@@ -4761,15 +4831,15 @@ const generateArray = (scope, decl, name = '$undeclared', staticAlloc = false) =
     const uniqueName = name === '$undeclared' ? name + uniqId(scope) : name;
     pointer = dataRef(unitOf(scope), `#staticarr:${uniqueName}`, new Array(allocSize).fill(0));
   } else {
-    pointer = reuse(scope, Alloc(Const(T.i32, allocSize), TYPES.array));
+    pointer = reuse(scope, Call('porf_arr_new', [ Const(T.i32, 0), Const(T.i32, capacity) ], T.u32));
   }
   const filled = curBlock(scope).length;
 
-  stmt(scope, LenSet(pointer, Const(T.i32, 0)));
-  stmt(scope, Store('u32', pointer, 4, Bin('+', T.u32, pointer, Const(T.u32, 16))));
-  stmt(scope, Store('i32', pointer, 8, Const(T.i32, capacity)));
-  if (!isStatic) stmt(scope, Store('i32', pointer, 12, Const(T.i32, 0)));
-  if (!isStatic) stmt(scope, MemFill(Bin('+', T.u32, pointer, Const(T.u32, 16)), Const(T.i32, 0), Const(T.i32, capacity * 8)));
+  if (isStatic) {
+    stmt(scope, LenSet(pointer, Const(T.i32, 0)));
+    stmt(scope, Store('u32', pointer, 4, Bin('+', T.u32, pointer, Const(T.u32, 16))));
+    stmt(scope, Store('i32', pointer, 8, Const(T.i32, capacity)));
+  }
 
   // fast path: store leading non-spread elements straight into their slots (a jsval each)
   let i = 0;
@@ -4822,6 +4892,9 @@ const generateArray = (scope, decl, name = '$undeclared', staticAlloc = false) =
 // only computed keys need ToPropertyKey, static ones already are keys
 const toPropertyKey = (scope, key, computed = false) =>
   computed ? builtinCall(scope, '__ecma262_ToPropertyKey', [ key[N_TYPE] === T.jsval ? key : valNumber(key) ]) : key;
+
+// unknown receivers share typed array access, but not in typed array builtins
+const sharesTypedArrays = (scope, known) => known == null && !(globalThis.precompile && /^__(TypedArray_prototype|Porffor_typedArray)_/.test(scope.name));
 
 // views on resizable buffers have length -1 and compute it from their buffer
 const typedArrayLength = (scope, obj, slow = '__Porffor_typedArray_length') => {
@@ -4912,8 +4985,7 @@ const arrayIndexGet = (scope, ptr, idx) => {
   const res = tmp(scope, T.jsval);
   assign(scope, res, ArrGet(ptr, idx));
   emitIf(scope, Bin('==', T.i32, JvType(res), Const(T.i32, TYPES.undefined)),
-    () => emitIf(scope, Un('!', T.i32, Call('porf_arr_has_own', [ ptr, idx ], T.i32)),
-      () => assign(scope, res, builtinCall(scope, '__Porffor_array_holeGet', [ Box(ptr, Const(T.i32, TYPES.array)), idx ]))));
+    () => assign(scope, res, builtinCall(scope, '__Porffor_array_undefinedGet', [ Box(ptr, Const(T.i32, TYPES.array)), idx ])));
   return res;
 };
 
@@ -5053,21 +5125,22 @@ const icHit = (scope, o, slot) => {
   const type = Bin('+', T.u32, values, Bin('+', T.u32, i, Bin('*', T.u32, group, Const(T.u32, 64))));
   return [ value, type, Bin('&&', T.i32, Bin('!=', T.u32, shape, Const(T.u32, 0)), Bin('==', T.u32, Bin('>>', T.u32, own, Const(T.u32, 16)), shape)) ];
 };
-const icGet = (scope, obj, key, hash, slot, inline) => {
-  if (!inline) return builtinCall(scope, '__Porffor_object_get_ic', [ obj, key, Const(T.i32, hash), slot ]);
+// ic keys are bytestrings, passed as their pointer
+const icGet = (scope, obj, key, slot, inline) => {
+  if (!inline) return builtinCall(scope, '__Porffor_object_get_ic', [ obj, JvPtr(key), slot ]);
   const o = reuse(scope, coerceValue(obj, T.jsval)), s = reuse(scope, slot);
   const [ value, type, hit ] = icHit(scope, o, s);
-  return Select(hit, Box(Load('f64', value, 8), Load('u8', type, 0)), builtinCall(scope, '__Porffor_object_get_ic', [ o, key, Const(T.i32, hash), s ]));
+  return Select(hit, Box(Load('f64', value, 8), Load('u8', type, 0)), builtinCall(scope, '__Porffor_object_get_ic', [ o, JvPtr(key), s ]));
 };
-const icSet = (scope, obj, key, value, hash, slot, inline) => {
-  if (!inline) return builtinCall(scope, '__Porffor_object_set_ic', [ obj, key, value, Const(T.i32, hash), slot, Const(T.i32, scope.strict ? 1 : 0) ]);
+const icSet = (scope, obj, key, value, slot, inline) => {
+  if (!inline) return builtinCall(scope, '__Porffor_object_set_ic', [ obj, JvPtr(key), value, slot, Const(T.i32, scope.strict ? 1 : 0) ]);
   const o = reuse(scope, coerceValue(obj, T.jsval)), s = reuse(scope, slot), v = reuse(scope, coerceValue(value, T.jsval));
   const [ valuePtr, typePtr, hit ] = icHit(scope, o, s);
   emitIf(scope, hit, () => {
     stmt(scope, Store('f64', valuePtr, 8, JvNum(v)));
     stmt(scope, Store('u8', typePtr, 0, JvType(v)));
     stmt(scope, If(canReferenceCheck(scope, v), [ GcBarrier(JvPtr(o), Const(T.i32, TYPES.object)) ]));
-  }, () => exprStmt(scope, builtinCall(scope, '__Porffor_object_set_ic', [ o, key, v, Const(T.i32, hash), s, Const(T.i32, scope.strict ? 1 : 0) ])));
+  }, () => exprStmt(scope, builtinCall(scope, '__Porffor_object_set_ic', [ o, JvPtr(key), v, s, Const(T.i32, scope.strict ? 1 : 0) ])));
   return v;
 };
 // top-level code outside loops runs once, so a cache there only costs memory
@@ -5081,16 +5154,17 @@ const inLoop = (scope, gen) => {
   }
 };
 
-// per-site inline cache slot of 12 words, layout per __Porffor_object_get_ic / set_ic
+// per-site inline cache: 12 words then the key's hash
+const IC_SLOT = 56;
 const icSlot = scope => {
   const unit = unitOf(scope);
   const ic = icSites[unit] ??= { site: 0, chunk: null };
   const index = ic.site++ % 256;
   if (index === 0)
-    ic.chunk = dataSeg(unit, `#ic:${unit}:${ic.site}`, new Array(256 * 48).fill(0));
+    ic.chunk = dataSeg(unit, `#ic:${unit}:${ic.site}`, new Array(256 * IC_SLOT).fill(0));
 
   const chunk = DataRef(ic.chunk);
-  return index === 0 ? chunk : Bin('+', T.i32, chunk, Const(T.i32, index * 48));
+  return index === 0 ? chunk : Bin('+', T.i32, chunk, Const(T.i32, index * IC_SLOT));
 };
 
 let memberDemands, globalDemands;
@@ -5290,7 +5364,7 @@ const generateMember = (scope, decl, objValue = null) => {
     const key = prop[N_TYPE] === T.jsval ? prop : valNumber(prop);
     if (hash == null) return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
 
-    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, hash, icSlot(scope), decl.object.type === 'ThisExpression');
+    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSlot(scope), decl.object.type === 'ThisExpression');
 
     return builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
   };
@@ -5316,11 +5390,14 @@ const generateMember = (scope, decl, objValue = null) => {
     if (known != null) return genericMemberGet();
 
     const res = tmp(scope, T.jsval);
+    // arrays inline, the rest through one shared dispatch
+    const shared = !globalThis.precompile && !Prefs.d && !decl._sharedDispatch ? sharedFunc('((o) => o.length)') : null;
     emitIf(scope, Bin('==', T.i32, JvType(obj), Const(T.i32, TYPES.array)),
       () => assign(scope, res, arrayLengthVal()),
-      () => emitIf(scope, Bin('!=', T.i32, Bin('&', T.i32, JvType(obj), Const(T.i32, TYPE_FLAGS.length)), Const(T.i32, 0)),
-        () => assign(scope, res, lengthVal()),
-        () => assign(scope, res, genericMemberGet())));
+      () => shared ? assign(scope, res, Call(shared.index, [ coerceValue(obj, T.jsval) ], shared.retType))
+        : emitIf(scope, Bin('!=', T.i32, Bin('&', T.i32, JvType(obj), Const(T.i32, TYPE_FLAGS.length)), Const(T.i32, 0)),
+          () => assign(scope, res, lengthVal()),
+          () => assign(scope, res, genericMemberGet())));
     return res;
   };
 
@@ -5334,18 +5411,12 @@ const generateMember = (scope, decl, objValue = null) => {
       return res;
     } ],
     [ [ TYPES.string, TYPES.bytestring ], () => builtinCall(scope, '__Porffor_string_get', [ obj, prop ]) ],
-    // unknown receivers share the rest
-    ...(known == null && !globalThis.precompile && !Prefs.d && !decl._sharedDispatch ? [ [ 'default', () => {
-      const func = sharedFunc('((o, k) => o[k])');
-      return Call(func.index, [ obj, coerceValue(prop, T.jsval) ], func.retType);
-    } ] ] : [
-      // unknown receivers inline only Uint8Array (Buffer), other typed arrays share one call
-      ...(known == null && !globalThis.precompile ? [
-        [ TYPES.uint8array, () => typedArrayGet(scope, obj, prop, TYPES.uint8array) ],
-        [ TYPED_ARRAY_TYPES.filter(t => t !== TYPES.uint8array), () => builtinCall(scope, '__Porffor_typedArray_getIndex', [ obj, prop ]) ]
-      ] : TYPED_ARRAY_TYPES.map(t => [ t, () => typedArrayGet(scope, obj, prop, t) ])),
-      ...genericMemberGetBC
-    ])
+    // unknown receivers inline only Uint8Array (Buffer), other typed arrays share one call
+    ...(sharesTypedArrays(scope, known) ? [
+      [ TYPES.uint8array, () => typedArrayGet(scope, obj, prop, TYPES.uint8array) ],
+      [ TYPED_ARRAY_TYPES.filter(t => t !== TYPES.uint8array), () => builtinCall(scope, '__Porffor_typedArray_getIndex', [ obj, prop ]) ]
+    ] : TYPED_ARRAY_TYPES.map(t => [ t, () => typedArrayGet(scope, obj, prop, t) ])),
+    ...genericMemberGetBC
   ];
 
   if (!decl.optional && objectKnownValue === null)
@@ -5353,6 +5424,22 @@ const generateMember = (scope, decl, objValue = null) => {
 
   if (!decl.computed && decl.property.name === 'length') return lengthMemberGet();
 
+  // unknown receivers share one dispatch, loops keep array and string reads inline
+  if (decl.computed && known == null && (propertyKnown == null || propertyKnown === TYPES.number) && !globalThis.precompile && !Prefs.d && !decl._sharedDispatch) {
+    const func = sharedFunc('((o, k) => o[k])');
+    if (!scope.loops) return Call(func.index, [ obj, coerceValue(prop, T.jsval) ], func.retType);
+
+    const o = reuse(scope, coerceValue(obj, T.jsval)), k = reuse(scope, coerceValue(prop, T.jsval));
+    const res = tmp(scope, T.jsval);
+    const shared = () => assign(scope, res, Call(func.index, [ o, k ], func.retType));
+    const t = reuse(scope, JvType(o));
+    emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, t, Const(T.i32, TYPES.array)), JvIsNum(k)), () => {
+      const { idx, valid } = denseArrayIndexKey(scope, k);
+      emitIf(scope, valid, () => assign(scope, res, arrayIndexGet(scope, reuse(scope, JvPtr(o)), idx)), shared);
+    }, () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, Bin('|', T.i32, t, Const(T.i32, 0b10000000)), Const(T.i32, TYPES.bytestring)), JvIsNum(k)),
+      () => assign(scope, res, builtinCall(scope, '__Porffor_string_get', [ o, k ])), shared));
+    return res;
+  }
   if (decl.computed) return typeSwitch(scope, prop, propertyKnown, {
     [TYPES.number]: () => typeSwitch(scope, obj, known, indexedMemberGetBC),
     default: () => typeSwitch(scope, obj, known, genericMemberGetBC)
@@ -6212,7 +6299,8 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
   const name = decl.id.name;
   const topLevel = !!decl._topLevel || decl.type === 'Program';
   const directCallOnly =
-    !scope.topLevel &&
+    // top-level functions are globals, but a module's are renamed
+    (!scope.topLevel || (name.includes('#m') && !globalThis.precompile)) &&
     decl.type === 'FunctionDeclaration' &&
     directCallOnlyFunctionNode(decl);
   if (decl.type.startsWith('Class')) {
@@ -6881,7 +6969,7 @@ export default (program, opts = {}) => {
   irFinalizers.length = 0;
 
   // a unit's last ic chunk only needs its sites
-  for (const unit in icSites) data[icSites[unit].chunk].length = ((icSites[unit].site - 1) % 256 + 1) * 48;
+  for (const unit in icSites) data[icSites[unit].chunk].length = ((icSites[unit].site - 1) % 256 + 1) * IC_SLOT;
 
   if (builtinGlobalInits.length !== 0) topLevelFunc.body.unshift(...builtinGlobalInits);
 
