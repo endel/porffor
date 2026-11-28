@@ -9,7 +9,7 @@ globalThis.process = process;
 
 import fs from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 globalThis.precompile = true;
@@ -49,7 +49,7 @@ const compile = async (file, _funcs) => {
   let first = source.slice(0, source.indexOf('\n'));
 
   if (first.startsWith('export default')) {
-    source = await (await import('file://' + file)).default({ TYPES, TYPE_NAMES, ERROR_NAMES });
+    source = await (await import(pathToFileURL(file).href)).default({ TYPES, TYPE_NAMES, ERROR_NAMES });
     first = source.slice(0, source.indexOf('\n'));
   }
 
@@ -569,7 +569,7 @@ export const BuiltinFuncs = x => {
 }`;
 };
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   fs.writeFileSync(join(__dirname, 'builtins_precompiled.js'), await precompile());
 }
 
