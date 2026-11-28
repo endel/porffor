@@ -1,7 +1,7 @@
 import parse from './syntax/parse.js';
 import compile from './compile.js';
 import render, { STREAM_FUNCS } from './render.js';
-import { buildDirOf, hashId } from './modules.js';
+import { buildDirOf, hashId, absolute } from './modules.js';
 import './prefs.js';
 
 const fs = (typeof process?.version !== 'undefined' ? (await import('node:fs')) : undefined);
@@ -264,7 +264,7 @@ export default (code, module = Prefs.module, opts = {}) => {
 
   if (target === 'native') {
     outFile ??= file.split('/').at(-1).split('.')[0];
-    const buildDir = buildDirOf(globalThis.file[0] === '/' ? globalThis.file : process.cwd() + '/' + globalThis.file);
+    const buildDir = buildDirOf(absolute(globalThis.file));
     const lock = split || Prefs.run ? lockBuild(buildDir) : null;
     const native = () => {
       // clang where installed unless given: gcc builds are much slower
