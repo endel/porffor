@@ -4385,6 +4385,9 @@ ${st}u8* PORF_SET_ONCE porf_mem;
 // js functions take and return a jsval's number in a float register and its type in a general one
 #if defined(__clang__) && defined(__aarch64__)
 #define PORF_CC __attribute__((swiftcall))
+#elif defined(__clang__) && defined(_WIN32) && defined(__x86_64__)
+// windows' own convention passes and returns a 16-byte struct through memory: unix's keeps both halves in registers
+#define PORF_CC __attribute__((sysv_abi))
 #else
 #define PORF_CC
 #endif
