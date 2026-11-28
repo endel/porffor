@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { isatty } from 'node:tty';
 import { spawnSync } from 'node:child_process';
 import runtimeImports, { globals as runtimeGlobals } from './node/sources.js';
-import { hashId, isEsmSource } from '../compiler/modules.js';
+import { hashId, isEsmSource, absolute, toPosix } from '../compiler/modules.js';
 import parseSource from '../compiler/parser/index.js';
 import '../compiler/prefs.js';
 globalThis.version = 'alpha 1 (ba4813d 2026-07-15)';
@@ -164,13 +164,13 @@ if (evalSource != null) {
   await import('./repl.js');
   process.exit(0);
 } else {
-  const path = `${args[scriptAt][0] === '/' ? '' : cwd + '/'}${args[scriptAt]}`;
+  const path = absolute(args[scriptAt]);
   entry = [ path, path + '.js', path + '/index.js' ].find(x => fs.statSync(x, { throwIfNoEntry: false })?.isFile());
   if (!entry) {
     console.error(`Error: Cannot find module '${path}'\n    at Module._resolveFilename (node:internal/modules/cjs/loader) {\n  code: 'MODULE_NOT_FOUND',\n  requireStack: []\n}`);
     process.exit(1);
   }
-  entry = fs.realpathSync(entry);
+  entry = toPosix(fs.realpathSync(entry));
   source = fs.readFileSync(entry, 'utf8');
   rest = args.slice(scriptAt + 1);
 }

@@ -1,6 +1,6 @@
 import './prefs.js';
 import parse from './parser/index.js';
-import link, { usedNames } from './modules.js';
+import link, { usedNames, absolute } from './modules.js';
 import lowerTs from './typescript.js';
 
 const dynamicIntl = node => {
@@ -68,7 +68,7 @@ const parseProgram = (input, entry = null, evalContext = null) => {
   const linked = entry && !globalThis.precompile && (Prefs.module || usesGlobals || /\bimport\s*\(/.test(input));
   let ast;
   try {
-    ast = linked ? link(input, file[0] === '/' ? file : process.cwd() + '/' + file, { ts: types, scripts: entry.scripts, script: !Prefs.module, cjs, runtimeImports: entry.runtimeImports, runtimeGlobals: globals }) : parse(input, { module: !!Prefs.module, ts: types, eval: evalContext });
+    ast = linked ? link(input, absolute(file), { ts: types, scripts: entry.scripts, script: !Prefs.module, cjs, runtimeImports: entry.runtimeImports, runtimeGlobals: globals }) : parse(input, { module: !!Prefs.module, ts: types, eval: evalContext });
   } catch (e) {
     // like node, a script file with a top-level return is cjs ([eval] and [stdin] are not)
     if (!entry?.file || entry.file.endsWith(']') || Prefs.module || !e.message.startsWith("'return' outside of function")) throw e;

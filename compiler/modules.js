@@ -4,15 +4,28 @@ import lowerTs from './typescript.js';
 
 const fs = (typeof process?.version !== 'undefined' ? (await import('node:fs')) : undefined);
 
-const dirname = p => p.slice(0, p.lastIndexOf('/')) || '/';
+// windows paths are kept with forward slashes, a drive (C:/) standing where posix has the root
+const WINDOWS = typeof process !== 'undefined' && process.platform === 'win32';
+export const toPosix = WINDOWS ? p => p.replaceAll('\\', '/') : p => p;
+const drive = p => WINDOWS && /^[A-Za-z]:/.test(p) ? p.slice(0, 2) : '';
+const isAbsolute = p => p[0] === '/' || (drive(p) !== '' && (p[2] === '/' || p[2] === '\\'));
+const fileUrl = p => (p[0] === '/' ? 'file://' : 'file:///') + p;
+const dirname = p => {
+  const root = drive(p), dir = p.slice(0, p.lastIndexOf('/'));
+  return dir.length > root.length ? dir : root + '/';
+};
 const joinPath = (dir, rel) => {
+  rel = toPosix(rel);
+  const full = isAbsolute(rel) ? rel : dir + '/' + rel, root = drive(full);
   const parts = [];
-  for (const x of (rel[0] === '/' ? rel : dir + '/' + rel).split('/')) {
+  for (const x of full.slice(root.length).split('/')) {
     if (x === '..') parts.pop();
     else if (x !== '.' && x !== '') parts.push(x);
   }
-  return '/' + parts.join('/');
+  return root + '/' + parts.join('/');
 };
+// a path as given on the command line, from the working directory
+export const absolute = p => joinPath(toPosix(process.cwd()), p);
 const isFile = p => { try { return fs.statSync(p).isFile(); } catch { return false; } };
 const isDir = p => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 const readJson = p => JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -100,8 +113,9 @@ const findPackage = (dir, name) => {
     const pkgDir = dir + '/node_modules/' + name;
     // like node, a package without package.json still resolves its files
     if (isDir(pkgDir)) return pkgDir;
-    if (dir === '/') return null;
-    dir = dirname(dir);
+    const up = dirname(dir);
+    if (up === dir) return null;
+    dir = up;
   }
 };
 
@@ -150,9 +164,11 @@ const resolveExports = (exports, subpath, conditions) => {
 };
 
 const nearestPackage = dir => {
-  for (;; dir = dirname(dir)) {
+  for (;;) {
     if (isFile(dir + '/package.json')) return dir;
-    if (dir === '/') return null;
+    const up = dirname(dir);
+    if (up === dir) return null;
+    dir = up;
   }
 };
 
@@ -182,10 +198,10 @@ const resolve = (spec, from, cjs, runtime, aliased = false) => {
     if (spec !== name && !(spec.startsWith(name + '/') && (empty || !/^\.{0,2}\//.test(to)))) continue;
     if (empty) return EMPTY_MODULE;
     // paths are from the working directory, packages from the importer like the specifier they replace
-    return resolve(to + spec.slice(name.length), /^\.{0,2}\//.test(to) ? process.cwd() + '/' : from, cjs, runtime, true);
+    return resolve(to + spec.slice(name.length), /^\.{0,2}\//.test(to) ? absolute('.') + '/' : from, cjs, runtime, true);
   }
   // esm specifiers are urls
-  if (spec.startsWith('file://')) spec = spec.slice(7).replace(/[?#].*/, '');
+  if (spec.startsWith('file://')) spec = spec.slice(drive(spec.slice(8)) ? 8 : 7).replace(/[?#].*/, '');
   if (!cjs && /^\.{0,2}\//.test(spec)) spec = decodeURIComponent(spec);
   if (spec.startsWith('node:')) {
     if (Prefs.safe) throw new Error(`porffor: node builtin modules are not allowed in --safe (${spec})`);
@@ -209,7 +225,7 @@ const resolve = (spec, from, cjs, runtime, aliased = false) => {
   const conditions = [ 'porffor', runtime ? 'node' : 'worker', cjs ? 'require' : 'import', 'module-sync', 'default', ...(Prefs.conditions ? String(Prefs.conditions).split(',') : []) ];
   let out = null;
   // trailing slashes, . and .. only name directories
-  if (spec[0] === '.' || spec[0] === '/') out = (/(?:^|\/)\.{0,2}$/.test(spec) ? resolveDir : resolveFile)(joinPath(dirname(from), spec));
+  if (spec[0] === '.' || isAbsolute(spec)) out = (/(?:^|[\\/])\.{0,2}$/.test(spec) ? resolveDir : resolveFile)(joinPath(dirname(from), spec));
   else if (spec[0] === '#') {
     const pkgDir = nearestPackage(dirname(from));
     const target = pkgDir && resolveMap(readJson(pkgDir + '/package.json').imports ?? {}, spec, conditions);
@@ -236,7 +252,7 @@ const resolve = (spec, from, cjs, runtime, aliased = false) => {
   }
   if (!out) throw Object.assign(new Error(`porffor: cannot resolve '${spec}' from ${from}`), { notFound: true });
   // modules are their real path like in node, so symlinked paths (pnpm, /tmp on macos) share one instance
-  return fs.realpathSync(out);
+  return toPosix(fs.realpathSync(out));
 };
 
 // data: urls are [mime][;base64],data
@@ -984,7 +1000,7 @@ export default (entrySource, entryFile, opts = {}) => {
     // data: urls are javascript or json, esm imports check their type attribute against the module's format
     const mime = file.startsWith('data:') ? file.slice(5, file.search(/[,;]/)) : null;
     const json = file.endsWith('.json') || mime === 'application/json';
-    const url = file.startsWith('data:') ? file : 'file://' + file;
+    const url = file.startsWith('data:') ? file : fileUrl(file);
     const formatError = mime != null && mime !== 'text/javascript' && mime !== 'application/json' ? { error: `Unknown module format: ${mime} for URL ${file}`, errorType: 'TypeError', code: 'ERR_UNKNOWN_MODULE_FORMAT' } :
       !node.attributes || file.startsWith(RUNTIME_ROOT) ? null :
       type != null && type !== 'json' && type !== 'text' ? { error: `Import attribute "type" with value "${type}" is not supported`, errorType: 'TypeError', code: 'ERR_IMPORT_ATTRIBUTE_UNSUPPORTED' } :
@@ -1509,7 +1525,7 @@ export default (entrySource, entryFile, opts = {}) => {
 
   // --include=dir,...: files only a computed require reaches (eg build output), plain scripts also as vm sources
   for (const dir of Prefs.include ? String(Prefs.include).split(',') : []) {
-    const root = joinPath(process.cwd(), dir);
+    const root = absolute(dir);
     for (const f of fs.readdirSync(root, { recursive: true })) {
       if (!/\.[cm]?js$/.test(f)) continue;
       const file = joinPath(root, f);
@@ -1826,7 +1842,7 @@ export default (entrySource, entryFile, opts = {}) => {
     }
     // data: modules have no file
     const data = mod.file.startsWith('data:');
-    const url = data ? mod.file : 'file://' + encodeURI(mod.file).replace(/[?#]/g, encodeURIComponent);
+    const url = data ? mod.file : fileUrl(encodeURI(mod.file).replace(/[?#]/g, encodeURIComponent));
     if (mod.metaUsed) mod.body.unshift(varDecl('var', `#meta#m${mod.id}`, { type: 'ObjectExpression', properties: [
       property(ident('__proto__'), literal(null)),
       ...(data ? [] : [ property(ident('dirname'), literal(dirname(mod.file))), property(ident('filename'), literal(mod.file)) ]),
