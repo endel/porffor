@@ -236,10 +236,12 @@ export class Module {
   // skips dirs that are themselves node_modules
   static _nodeModulePaths(from) {
     const paths = [];
-    for (let dir = resolvePath(from); dir !== '/'; dir = dirname(dir)) {
+    // up to the directory that is its own parent: '/', or wherever a Windows path (which never reaches '/') ends
+    let dir = resolvePath(from);
+    for (let parent = dirname(dir); parent !== dir; dir = parent, parent = dirname(dir)) {
       if (basename(dir) !== 'node_modules') paths.push(dir + '/node_modules');
     }
-    paths.push('/node_modules');
+    paths.push(dir === '/' ? '/node_modules' : dir + '/node_modules');
     return paths;
   }
 
