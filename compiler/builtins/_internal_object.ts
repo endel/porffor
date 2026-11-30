@@ -1321,8 +1321,13 @@ export const __Porffor_object_get = (_obj: any, key: any): any => {
 
     // todo/opt: put this behind comptime flag if only __proto__ is used
     if (hash == 212292208) if (Porffor.strcmp(key, '__proto__')) {
-      // get prototype
-      return obj;
+      // get prototype: Object.prototype's accessor, so only for what inherits from it
+      // (new F().__proto__ is undefined when F.prototype = Object.create(null))
+      let p: any = obj;
+      while (p != null) {
+        if (p == __Object_prototype) return obj;
+        p = Porffor.object.getPrototypeWithHidden(p, Porffor.type(p));
+      }
     }
 
     if (Porffor.comptime.flag`hasFunc.Proxy`) {
