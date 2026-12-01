@@ -8,7 +8,7 @@ import {
   Call, CallDynamic, Try, Throw, ThrowNew, Await, Yield,
   Alloc, GcBarrier, ArrGet, ArrSet, ArrLenSet, LenGet, LenSet, RawC, FuncIdx, FuncRec
 } from './ir.js';
-import { BuiltinFuncs, BuiltinVars, fullPrototypes } from './builtins.js';
+import { BuiltinFuncs, BuiltinVars, InlineCalls, fullPrototypes } from './builtins.js';
 import { TYPES, TYPE_FLAGS, TYPE_NAMES, TYPED_ARRAY_TYPES, ITERATOR_TYPES } from './types.js';
 import semantic, { knownValue, unknownValue, storageInt } from './semantic.js';
 import parse from './parse.js';
@@ -2458,6 +2458,12 @@ const generateCall = (scope, decl) => {
 
     stmt(scope, CLASS_FIELD_INIT_MARKER);
     return res;
+  }
+
+  // a builtin with a form for the call site, unless the program put its own function there
+  if (name && Object.hasOwn(InlineCalls, name) && name in builtinFuncs && !decl._new && !decl.optional && !decl._funcIdx && !decl.callee._resolvedVariable && !objectHackAssigned.has(name)) {
+    const inlined = InlineCalls[name](scope, decl, { generate, numValue, valNumber, reuse });
+    if (inlined) return inlined;
   }
 
   if (name && name in builtinFuncs && builtinFuncs[name].comptime && !decl._noComptime) {
