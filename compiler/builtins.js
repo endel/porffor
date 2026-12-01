@@ -1,6 +1,6 @@
 import * as PrecompiledBuiltins from './builtins_precompiled.js';
 import { TYPES, TYPE_NAMES, ERROR_NAMES } from './types.js';
-import { Bin, Un, T, K, Const, JvConst, Box, JvType, JvNum, JvPtr, Convert, Reinterpret, CONVERT_SIGNED, N_KIND, N_TYPE, N_A, N_B, Local, Assign, Call, CallDynamic, If, TypeSwitch, Return, RawC, BlockStmt, Store } from './ir.js';
+import { Bin, Un, T, K, Const, JvConst, Box, JvType, JvNum, JvPtr, Convert, Reinterpret, CONVERT_SIGNED, CONVERT_RANGE_KNOWN, N_KIND, N_TYPE, N_A, N_B, Local, Assign, Call, CallDynamic, If, TypeSwitch, Return, RawC, BlockStmt, Store } from './ir.js';
 import './prefs.js';
 
 const f64FromBytes = bytes => {
@@ -541,7 +541,7 @@ export const BuiltinVars = ({ builtinFuncs }) => {
 export const fullPrototypes = new Set();
 
 // Math calls computed at the call: no boxed call into the builtin, and for min and max no array made of the
-// arguments. Each takes (scope, call, { generate, numValue, valNumber, reuse }) and returns null for a call it leaves alone.
+// arguments. Each takes (scope, call, { generate, numValue, valNumber, reuse, toUint32 }) and returns null for a call it leaves alone.
 const mathArgs = (scope, decl, most, { generate, numValue, reuse }) => {
   const args = decl.arguments;
   if (args.length === 0 || args.length > most || args.some(x => x.type === 'SpreadElement')) return null;
@@ -562,6 +562,15 @@ for (const name of [ 'min', 'max' ]) {
     return nums && helpers.valNumber(nums.reduce((a, b) => Call(`porf_math_${name}`, [ a, b ], T.f64)));
   };
 }
+// Math.imul of two: ToUint32 of each (nothing for an int32 already, as `x | 0` and constants are), one wrapping
+// multiply, the low 32 bits read signed. Hashes call it in their inner loops
+InlineCalls.__Math_imul = (scope, decl, helpers) => {
+  if (decl.arguments.length !== 2) return null;
+  const nums = mathArgs(scope, decl, 2, helpers);
+  if (!nums) return null;
+  const [ a, b ] = nums.map(x => helpers.toUint32(scope, x));
+  return helpers.valNumber(Convert(T.f64, Convert(T.i32, Bin('*', T.u32, a, b), CONVERT_RANGE_KNOWN | CONVERT_SIGNED), CONVERT_SIGNED));
+};
 
 export const BuiltinFuncs = () => {
   const _ = Object.create(null);

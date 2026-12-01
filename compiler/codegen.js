@@ -2462,7 +2462,7 @@ const generateCall = (scope, decl) => {
 
   // a builtin with a form for the call site, unless the program put its own function there
   if (name && Object.hasOwn(InlineCalls, name) && name in builtinFuncs && !decl._new && !decl.optional && !decl._funcIdx && !decl.callee._resolvedVariable && !objectHackAssigned.has(name)) {
-    const inlined = InlineCalls[name](scope, decl, { generate, numValue, valNumber, reuse });
+    const inlined = InlineCalls[name](scope, decl, { generate, numValue, valNumber, reuse, toUint32 });
     if (inlined) return inlined;
   }
 
