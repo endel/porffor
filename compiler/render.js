@@ -607,7 +607,9 @@ export default ({ funcs, data = [], dataUnits = [], globals = [], entry = null, 
           case '!': return [`!${rx(v, P_UNARY)}`, P_UNARY];
           case '~': return [`~${rx(v, P_UNARY)}`, P_UNARY];
           case 'abs': usesMath = true; return [`fabs(${rx(v, P_COMMA)})`, P_POSTFIX];
-          case 'floor': case 'ceil': case 'trunc': case 'sqrt':
+          case 'floor': case 'ceil': case 'trunc':
+            usesMath = true; return [`porf_${op}(${rx(v, P_COMMA)})`, P_POSTFIX];
+          case 'sqrt':
             usesMath = true; return [`${op}(${rx(v, P_COMMA)})`, P_POSTFIX];
           case 'round': usesMath = true; return [`porf_round(${rx(v, P_COMMA)})`, P_POSTFIX];
           case 'nearest': usesMath = true; return [`porf_nearest(${rx(v, P_COMMA)})`, P_POSTFIX];
@@ -4642,7 +4644,19 @@ static inline u32 porf_rotl32(u32 x, u32 k) { k &= 31u; return (x << k) | (x >> 
 static inline u32 porf_rotr32(u32 x, u32 k) { k &= 31u; return (x >> k) | (x << ((0u - k) & 31u)); }
 static inline u64 porf_rotl64(u64 x, u64 k) { k &= 63ull; return (x << k) | (x >> ((0ull - k) & 63ull)); }
 static inline u64 porf_rotr64(u64 x, u64 k) { k &= 63ull; return (x >> k) | (x << ((0ull - k) & 63ull)); }
-static inline f64 porf_round(f64 d) { f64 r = floor(d); if (d - r >= 0.5) r += 1.0; return copysign(r, d); }
+// Math.floor, ceil and trunc. One instruction with SSE4.1 or on arm; baseline x86-64 has none, and libm's is a call.
+// There, a double of 2^52 or more (or NaN, or an infinity) is its own answer, and below that a truncating convert
+// and a step: an integral d comes back as itself, -0 included
+#if defined(__SSE4_1__) || defined(__aarch64__) || !(defined(__x86_64__) || defined(_M_X64))
+static inline f64 porf_floor(f64 d) { return floor(d); }
+static inline f64 porf_ceil(f64 d) { return ceil(d); }
+static inline f64 porf_trunc(f64 d) { return trunc(d); }
+#else
+static inline f64 porf_floor(f64 d) { if (!(fabs(d) < 4503599627370496.0)) return d; f64 t = (f64)(i64)d; return t == d ? d : t > d ? t - 1.0 : t; }
+static inline f64 porf_ceil(f64 d) { if (!(fabs(d) < 4503599627370496.0)) return d; f64 t = (f64)(i64)d; return t == d ? d : copysign(t < d ? t + 1.0 : t, d); }
+static inline f64 porf_trunc(f64 d) { return fabs(d) < 4503599627370496.0 ? copysign((f64)(i64)d, d) : d; }
+#endif
+static inline f64 porf_round(f64 d) { f64 r = porf_floor(d); if (d - r >= 0.5) r += 1.0; return copysign(r, d); }
 static inline f64 porf_nearest(f64 d) { f64 r = round(d); if (fabs(d - trunc(d)) == 0.5 && ((i64)r & 1)) r -= d < 0 ? -1.0 : 1.0; return r; }
 // Math.min and Math.max of two: NaN if either is, and -0 below +0
 static inline f64 porf_math_min(f64 a, f64 b) { return a != a || b != b ? NAN : a < b ? a : b < a ? b : signbit(a) ? a : b; }
