@@ -46,12 +46,12 @@ const hostLength = name => {
 
 const compile = async (file, _funcs) => {
   let source = fs.readFileSync(file, 'utf8');
-  let first = source.slice(0, source.indexOf('\n'));
-
-  if (first.startsWith('export default')) {
-    source = await (await import(pathToFileURL(file).href)).default({ TYPES, TYPE_NAMES, ERROR_NAMES });
-    first = source.slice(0, source.indexOf('\n'));
-  }
+  if (source.startsWith('export default')) source = await (await import(pathToFileURL(file).href)).default({ TYPES, TYPE_NAMES, ERROR_NAMES });
+  // a checkout with CRLF line endings (git's default on Windows) compiles to the same builtins as one with LF.
+  // Left in, the \r ends the first line's last flag (--closures\r is no flag), and with that alone put right the
+  // output is still not the same bytes
+  source = source.replaceAll('\r\n', '\n');
+  const first = source.slice(0, source.indexOf('\n'));
 
   let args = ['--module', '--fast-length', '--parse-types', '--opt-types', '--no-closures', '--never-fallback-builtin-proto', '--no-ic'];
   if (!defaultPrefs) {

@@ -540,6 +540,29 @@ export const BuiltinVars = ({ builtinFuncs }) => {
 
 export const fullPrototypes = new Set();
 
+// Math calls computed at the call: no boxed call into the builtin, and for min and max no array made of the
+// arguments. Each takes (scope, call, { generate, numValue, valNumber, reuse }) and returns null for a call it leaves alone.
+const mathArgs = (scope, decl, most, { generate, numValue, reuse }) => {
+  const args = decl.arguments;
+  if (args.length === 0 || args.length > most || args.some(x => x.type === 'SpreadElement')) return null;
+  // + is ToNumber, and nothing at all for a known number. Held in temps: C leaves the order of a call's arguments open
+  const nums = args.map(x => numValue(generate(scope, { type: 'UnaryExpression', operator: '+', prefix: true, argument: x })));
+  return nums.length === 1 ? nums : nums.map(x => reuse(scope, x));
+};
+export const InlineCalls = {};
+for (const op of [ 'floor', 'ceil', 'trunc', 'round', 'abs', 'sqrt' ]) {
+  InlineCalls[`__Math_${op}`] = (scope, decl, helpers) => {
+    const nums = mathArgs(scope, decl, 1, helpers);
+    return nums && helpers.valNumber(Un(op, T.f64, nums[0]));
+  };
+}
+for (const name of [ 'min', 'max' ]) {
+  InlineCalls[`__Math_${name}`] = (scope, decl, helpers) => {
+    const nums = mathArgs(scope, decl, 4, helpers);
+    return nums && helpers.valNumber(nums.reduce((a, b) => Call(`porf_math_${name}`, [ a, b ], T.f64)));
+  };
+}
+
 export const BuiltinFuncs = () => {
   const _ = Object.create(null);
   // libm-backed Math: jsval params so public methods do ToNumber, boxed returns for builtin callers
