@@ -1252,6 +1252,21 @@ const performOp = (scope, op, left, right, leftType, rightType, noBigint = false
     return boolBox(r);
   }
 
+  // - * / % on a value of unknown type: numbers inline, anything else one shared call (ToNumeric, BigInts, the mixing
+  // error), instead of a BigInt check, then a number check and a ToNumeric call for each side inline at every operator
+  const maybeNum = (x, known) => known == null || known === TYPES.number || isRawNum(x);
+  if ((op === '-' || op === '*' || op === '/' || op === '%') && !globalThis.precompile && !scope.name?.startsWith?.('#shared_') &&
+    maybeNum(left, knownLeft) && maybeNum(right, knownRight) && ((knownLeft == null && !isRawNum(left)) || (knownRight == null && !isRawNum(right)))) {
+    const unknownL = knownLeft == null && !isRawNum(left), unknownR = knownRight == null && !isRawNum(right);
+    const l = reuse(scope, unknownL ? coerceValue(left, T.jsval) : numValue(left));
+    const r = reuse(scope, unknownR ? coerceValue(right, T.jsval) : numValue(right));
+    const func = sharedFunc(`((a, b) => a ${op} b)`);
+    const num = x => x[N_TYPE] === T.jsval ? JvNum(x) : x;
+    const box = x => x[N_TYPE] === T.jsval ? x : Box(x, Const(T.i32, TYPES.number));
+    const fast = unknownL && unknownR ? Bin('&&', T.i32, JvIsNum(l), JvIsNum(r)) : JvIsNum(unknownL ? l : r);
+    return Select(fast, Box(numericOp(scope, op, num(l), num(r)), Const(T.i32, TYPES.number)), Call(func.index, [ box(l), box(r) ], func.retType));
+  }
+
   const bigOp = bigintOps[op];
   if (bigOp !== undefined && !noBigint && mayHaveBigInt) {
     const binop = (l, r) => builtinCall(scope, '__Porffor_bigint_binop', [ Const(T.i32, bigOp), l, r ]);
