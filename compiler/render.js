@@ -5897,7 +5897,8 @@ static inline int porf_is_prim_type(i32 t) {
     t == ${TYPES.bytestring} || t == ${TYPES.bigint} || t == ${TYPES.symbol};
 }
 
-${sti}i32 porf_loose_eq(jsval a, jsval b) {
+${sti}i32 porf_loose_eq(jsval a, jsval b);
+${st}PORF_NOINLINE i32 porf_loose_eq_slow(jsval a, jsval b) {
   const i32 ta = porf_jv_type(a), tb = porf_jv_type(b);
   if (ta == ${TYPES.number} && tb == ${TYPES.number}) return a.val == b.val;
   const int an = ta == ${TYPES.undefined} || (ta == ${TYPES.object} && (u32)a.val == 0);
@@ -5916,6 +5917,13 @@ ${bigints ? `  if (ta == ${TYPES.bigint} && tb == ${TYPES.bigint}) return porf_b
     if (ta == tb) return porf_jv_eq(a, b);
   }
   return 2;
+}
+
+// two numbers, or two objects (null among them), inline: a split build called all of it
+${sti}__attribute__((always_inline)) i32 porf_loose_eq(jsval a, jsval b) {
+  if (porf_jv_type(a) == ${TYPES.number} && porf_jv_type(b) == ${TYPES.number}) return a.val == b.val;
+  if (porf_jv_type(a) == ${TYPES.object} && porf_jv_type(b) == ${TYPES.object}) return (u32)a.val == (u32)b.val;
+  return porf_loose_eq_slow(a, b);
 }
 
 // == inside builtins: pointer/zero checks (x == 0) must not coerce, strings only equal 0 when empty
