@@ -1910,10 +1910,13 @@ ${st}PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
     }
     if (split) for (const [ , sym ] of thunked) emit(`PORF_CC jsval ${sym}(${dynThunkParams});\n`);
     const thunkArgs = [ 'ra', 'thisv', ...dynRegs().map((_, j) => `a${j}`) ].join(', ');
-    emit(`${st}PORF_NOINLINE PORF_CC jsval porf_thk(${dynThunkParams}) {\n  switch (*(u32*)(MEM + (u32)ra)) {\n`);
-    for (const [ i, sym ] of thunked) emit(`    case ${i}u: return ${sym}(${thunkArgs});\n`);
-    if (slow.length > 0) emit(`    ${slow.map(i => `case ${i}u:`).join(' ')} return porf_thk_slow(${thunkArgs});\n`);
-    emit(`  }\n  return porf_thk_bad(${thunkArgs});\n}\n\n`);
+    // each case picks its function, and the one call after the switch makes it: a call in every case had its own
+    // copies of the arguments, a 95 KB frame for 700 functions that ___chkstk_ms touched page by page on every
+    // dynamic call (Windows probes any frame past a page)
+    emit(`${st}PORF_NOINLINE PORF_CC jsval porf_thk(${dynThunkParams}) {\n  jsval (PORF_CC *fn)(${dynThunkParams});\n  switch (*(u32*)(MEM + (u32)ra)) {\n`);
+    for (const [ i, sym ] of thunked) emit(`    case ${i}u: fn = ${sym}; break;\n`);
+    if (slow.length > 0) emit(`    ${slow.map(i => `case ${i}u:`).join(' ')} fn = porf_thk_slow; break;\n`);
+    emit(`    default: fn = porf_thk_bad; break;\n  }\n  return fn(${thunkArgs});\n}\n\n`);
 
     for (let n = 0; n <= DYN_REGS; n++) {
       const regs = Array.from({ length: DYN_REGS }, (_, j) => j < n ? `a${j}` : 'JV_UNDEFINED');
