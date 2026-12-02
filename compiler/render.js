@@ -420,8 +420,10 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
   // The room is zeros, which the image leaves out (zero runs are not stored): it costs address space below the heap,
   // not bytes in the binary.
   const block = n => n <= 4096 ? 4096 : 2 ** Math.ceil(Math.log2(n));
-  // a block laid out afresh: its items and a quarter more, to a power of two; the region of blocks, half as much again
-  const room = items => block(items.reduce((acc, x) => acc + x[1], 0) * 1.25);
+  // a block laid out afresh: its items and a quarter more, to a power of two; the region of blocks, half as much again.
+  // builtins' has as much again as its items: every string in the program is there, so every edit adds to it, and when it
+  // outgrows its room it is laid out afresh, and every unit naming one of its strings compiles again
+  const room = (items, u) => block(items.reduce((acc, x) => acc + x[1], 0) * (u === 'builtins' ? 2 : 1.25));
   // A function record goes in the block of the unit its function came from, a module's function emitted into main
   // too (its name ends in #m<unit>): main's block moves with every build
   const unitIds = new Set(unitOrder);
@@ -516,7 +518,7 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
           }
         }
         // new, or out of room: laid out afresh after the last block, with as much room again
-        const size = room(items), kept = {};
+        const size = room(items, u), kept = {};
         if (end + size > last.limit) return null;
         let at = 0;
         for (const [ key, size, set ] of items) {
@@ -536,7 +538,7 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
       let end = 4096;
       for (const zero of [ false, true ]) for (const u of unitOrder) {
         if (u === 'main') continue;
-        const items = blockItems(u, zero), size = room(items), kept = {};
+        const items = blockItems(u, zero), size = room(items, u), kept = {};
         let at = 0;
         for (const [ key, size, set ] of items) {
           set(end + at);
