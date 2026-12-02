@@ -317,7 +317,7 @@ const f64Lit = value => {
   return `porf_bits_to_f64(0x${hex}ull)`;
 };
 
-export default ({ funcs, data = [], dataUnits = [], globals = [], entry = null, prefs = {}, usedTypes = null, units = null, bigints = true }) => {
+export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [], entry = null, prefs = {}, usedTypes = null, units = null, bigints = true }) => {
   // split: one C file per unit sharing a header, link-time constants as externs
   const split = !!prefs.split;
   const st = split ? '' : 'static ';
@@ -405,21 +405,155 @@ export default ({ funcs, data = [], dataUnits = [], globals = [], entry = null, 
   const dataOffsets = [], fnrecOff = [];
   const zeroed = data.map(seg => !seg.staticArray && seg.every(b => b === 0));
   let off = 16; // 0 reserved (null), small pad
-  // units packed, padding between them would grow the image
-  const placeData = zero => {
-    for (const u of unitOrder) {
-      for (let i = 0; i < data.length; i++) {
-        if (dataUnits[i] !== u || zeroed[i] !== zero) continue;
-        dataOffsets[i] = off;
-        off += align8(data[i].length);
-      }
-      if (!zero) for (let i = fnBase[u], n = funcsByUnit.get(u)?.length ?? 0; n > 0; i++, n--) {
-        fnrecOff[i] = off;
-        off += 8;
-      }
-    }
+  // Split, every unit has the offsets of the data it refers to as numbers, its own and other units', and a build
+  // system compiles again each unit whose text changed. Packed in order, one string more in a unit (or one unit more)
+  // moves every unit after it, so they all would. So in split mode:
+  // - each unit's data and function records are in a block of their own, its zeroed data in another, each a power of
+  //   two in size and 4KB at least, with room to grow: a unit that grows within its block moves no one else
+  // - the blocks of all units but main come first, builtins' among them (every unit refers into it); main (the link
+  //   unit) and the functions' names, which change with most builds, after them: only main refers to those
+  // - with prefs.layout, a file where the last build's layout is kept and this one's is written: every item (a
+  //   segment by its key or content, a record by its function) stays at its offset in its block, a new one goes after
+  //   the block's last, and every block stays where it was, until one outgrows its room and is laid out afresh
+  //   elsewhere. A build then moves nothing it did not change: a unit no one edited keeps its text, and is not compiled
+  //   again
+  // The room is zeros, which the image leaves out (zero runs are not stored): it costs address space below the heap,
+  // not bytes in the binary.
+  const block = n => n <= 4096 ? 4096 : 2 ** Math.ceil(Math.log2(n));
+  // a block laid out afresh: its items and a quarter more, to a power of two; the region of blocks, half as much again
+  const room = items => block(items.reduce((acc, x) => acc + x[1], 0) * 1.25);
+  // A function record goes in the block of the unit its function came from, a module's function emitted into main
+  // too (its name ends in #m<unit>): main's block moves with every build
+  const unitIds = new Set(unitOrder);
+  const recordUnit = f => {
+    const u = unitOf(f);
+    if (!split || u !== 'main') return u;
+    const m = /#m([0-9a-z]+)$/.exec(f.name);
+    return m && unitIds.has(m[1]) ? m[1] : u;
   };
-  placeData(false);
+  const recordsOf = new Map();
+  for (let i = 0; i < linkFuncs.length; i++) {
+    const u = recordUnit(linkFuncs[i]);
+    if (!recordsOf.has(u)) recordsOf.set(u, []);
+    recordsOf.get(u).push(i);
+  }
+  // two 32-bit FNV-1a hashes of different seeds: 64 bits, for keys too long to keep as they are
+  const hash64 = codes => {
+    let a = 0x811c9dc5, b = 0x9e3779b9;
+    for (let k = 0; k < codes.length; k++) {
+      const c = typeof codes === 'string' ? codes.charCodeAt(k) : codes[k] & 0xff;
+      a = Math.imul(a ^ c, 16777619) >>> 0;
+      b = Math.imul(b ^ c, 0x01000193) >>> 0;
+      b = (b ^ (b >>> 15)) >>> 0;
+    }
+    return `${a.toString(36)}.${b.toString(36)}`;
+  };
+  // a segment's own key where it has one (a string's is its text), else its content's hash: a static array's with the
+  // strings and arrays in it by their keys, not their indices, which move with every segment before them
+  const segKeys = [];
+  const segKey = i => segKeys[i] ??= dataKeys[i] ?? (data[i].staticArray
+    ? `#a${data[i].length}:${hash64(JSON.stringify(data[i].staticArray.map(it => it.str !== undefined ? [ 's', segKey(it.str) ] : it.arr !== undefined ? [ 'a', segKey(it.arr) ] : it)))}`
+    : `#h${data[i].length}:${hash64(data[i])}`);
+  // a block's items: [ key, size, set(offset) ]: segments by segKey, records by their function's symbol. Long keys are
+  // kept as their hash, and a key met twice in a block gets a count, so no two items are ever given one offset
+  const blockItems = (u, zero) => {
+    const items = [], seen = new Map();
+    const unique = key => {
+      if (key.length > 48) key = `#${key.length}:${hash64(key)}`;
+      const n = seen.get(key) ?? 0;
+      seen.set(key, n + 1);
+      return n === 0 ? key : `${key}#${n}`;
+    };
+    for (let i = 0; i < data.length; i++) {
+      if (dataUnits[i] !== u || zeroed[i] !== zero) continue;
+      items.push([ unique(segKey(i)), align8(data[i].length), at => { dataOffsets[i] = at; } ]);
+    }
+    if (!zero) for (const i of recordsOf.get(u) ?? []) items.push([ unique(`#f:${fnSym(linkFuncs[i])}`), 8, at => { fnrecOff[i] = at; } ]);
+    return items;
+  };
+  const placeItems = (items, base) => {
+    let at = 0;
+    for (const [ , size, set ] of items) {
+      set(base + at);
+      at += size;
+    }
+    return at;
+  };
+
+  let layout = null;
+  if (split) {
+    const fs = globalThis.process?.getBuiltinModule?.('node:fs');
+    let last = null;
+    if (prefs.layout && fs?.existsSync(prefs.layout)) {
+      try {
+        last = JSON.parse(fs.readFileSync(prefs.layout, 'utf8'));
+      } catch {}
+      if (last?.v !== 1) last = null;
+    }
+    // each block from the last layout where it can be: [ start, size, used, { key: [ offset, size ] } ]
+    const tryLast = () => {
+      const blocks = {};
+      let end = last.end;
+      for (const zero of [ false, true ]) for (const u of unitOrder) {
+        if (u === 'main') continue;
+        const name = zero ? u + '#z' : u, was = last.blocks[name], items = blockItems(u, zero);
+        if (was) {
+          const kept = {}, fresh = [];
+          for (const item of items) {
+            const old = was[3][item[0]];
+            if (old && old[1] === item[1]) kept[item[0]] = old;
+              else fresh.push(item);
+          }
+          let used = was[2];
+          for (const [ key, size ] of fresh) {
+            kept[key] = [ used, size ];
+            used += size;
+          }
+          if (used <= was[1]) {
+            for (const item of items) item[2](was[0] + kept[item[0]][0]);
+            blocks[name] = [ was[0], was[1], used, kept ];
+            continue;
+          }
+        }
+        // new, or out of room: laid out afresh after the last block, with as much room again
+        const size = room(items), kept = {};
+        if (end + size > last.limit) return null;
+        let at = 0;
+        for (const [ key, size, set ] of items) {
+          set(end + at);
+          kept[key] = [ at, size ];
+          at += size;
+        }
+        blocks[name] = [ end, size, at, kept ];
+        end += size;
+      }
+      return { v: 1, blocks, end, limit: last.limit };
+    };
+    if (last) layout = tryLast();
+    if (!layout) {
+      // afresh: blocks in order, each with room as large as itself, and the region with as much again for new ones
+      const blocks = {};
+      let end = 4096;
+      for (const zero of [ false, true ]) for (const u of unitOrder) {
+        if (u === 'main') continue;
+        const items = blockItems(u, zero), size = room(items), kept = {};
+        let at = 0;
+        for (const [ key, size, set ] of items) {
+          set(end + at);
+          kept[key] = [ at, size ];
+          at += size;
+        }
+        blocks[zero ? u + '#z' : u] = [ end, size, at, kept ];
+        end += size;
+      }
+      layout = { v: 1, blocks, end, limit: (end + (end >> 1) + 0xfffff) & ~0xfffff };
+    }
+    off = layout.limit;
+    off += placeItems(blockItems('main', false), off);
+    if (prefs.layout && fs) fs.writeFileSync(prefs.layout, JSON.stringify(layout));
+  } else {
+    for (const u of unitOrder) off += placeItems(blockItems(u, false), off);
+  }
   // tree-shaken funcs' record, its index traps
   const shakenRec = off;
   off += 8;
@@ -450,9 +584,9 @@ export default ({ funcs, data = [], dataUnits = [], globals = [], entry = null, 
     off += align8(bytes.length);
   }
   const imageEnd = off;
-  // split: zero segments start on a megabyte so their offsets rarely move
-  if (split) off = (off + 0xfffff) & ~0xfffff;
-  placeData(true);
+  // split, the other units' zeroed data is in their blocks above: only main's is left
+  if (split) off += placeItems(blockItems('main', true), off);
+  else for (const u of unitOrder) off += placeItems(blockItems(u, true), off);
   const staticEnd = off;
 
   // per-unit output and what it references (externs and prototypes in split mode)
@@ -1550,13 +1684,15 @@ export default ({ funcs, data = [], dataUnits = [], globals = [], entry = null, 
       writeBytes(off, seg);
     }
 
-    // the arena starts zeroed: long zero runs (inline cache slots) are left out of the image
+    // the arena starts zeroed: long zero runs (inline cache slots) are left out of the image. Split, shorter ones too:
+    // builtins' data is scattered by hash, and a zero byte is four characters of C in the image, a run's entry 14
+    const gap = split ? 32 : 256;
     const runs = [];
     for (let i = 0; i < image.length;) {
       while (i < image.length && image[i] === 0) i++;
       if (i === image.length) break;
       let end = i, zeros = 0;
-      for (; end < image.length && zeros < 256; end++) zeros = image[end] === 0 ? zeros + 1 : 0;
+      for (; end < image.length && zeros < gap; end++) zeros = image[end] === 0 ? zeros + 1 : 0;
       runs.push([ i, end - zeros ]);
       i = end;
     }
@@ -1761,12 +1897,19 @@ ${st}PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
         newtv: 'JV_UNDEFINED',
         arg: j => j < DYN_REGS ? `a${j}` : 'JV_UNDEFINED'
       });
-      emit(`${st}PORF_CC jsval porf_thk_${i}(${dynThunkParams}) { (void)ra; (void)thisv; ${regsVoid} ${body} }\n`);
-      thunked.push(i);
+      // split, a function's thunk is in its own unit and named after it: it changes when the function does. In main,
+      // as porf_thk_<index>, all 17000 of a large program's were compiled again on every build, and renamed whenever a
+      // function came or went before them
+      const sym = split ? `${fnSym(f)}_thk` : `porf_thk_${i}`;
+      if (split) cur = partsOf(unitOf(f));
+      emit(`${st}PORF_CC jsval ${sym}(${dynThunkParams}) { (void)ra; (void)thisv; ${regsVoid} ${body} }\n`);
+      if (split) cur = partsOf('main');
+      thunked.push([ i, sym ]);
     }
+    if (split) for (const [ , sym ] of thunked) emit(`PORF_CC jsval ${sym}(${dynThunkParams});\n`);
     const thunkArgs = [ 'ra', 'thisv', ...dynRegs().map((_, j) => `a${j}`) ].join(', ');
     emit(`${st}PORF_NOINLINE PORF_CC jsval porf_thk(${dynThunkParams}) {\n  switch (*(u32*)(MEM + (u32)ra)) {\n`);
-    for (const i of thunked) emit(`    case ${i}u: return porf_thk_${i}(${thunkArgs});\n`);
+    for (const [ i, sym ] of thunked) emit(`    case ${i}u: return ${sym}(${thunkArgs});\n`);
     if (slow.length > 0) emit(`    ${slow.map(i => `case ${i}u:`).join(' ')} return porf_thk_slow(${thunkArgs});\n`);
     emit(`  }\n  return porf_thk_bad(${thunkArgs});\n}\n\n`);
 

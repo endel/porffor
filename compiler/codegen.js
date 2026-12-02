@@ -241,10 +241,12 @@ const i32Bytes = x => [ x & 0xff, (x >>> 8) & 0xff, (x >>> 16) & 0xff, (x >>> 24
 // static data lives in its user's unit so each unit's text is self-contained
 const unitOf = scope => scope.internal ? 'builtins' : scope.unit ?? 'main';
 const dataSeg = (unit, key, bytes) => {
+  // split into units, strings are one copy, builtins', for every unit: keys match by pointer, and a string's place is
+  // the same whichever unit came to it first (render places builtins' data by its content)
   if (!modular) unit = 'main';
+    else if (key?.startsWith('#str:')) unit = 'builtins';
   if (key != null) {
-    // a builtin's copy of a string too, so keys match by pointer
-    const cached = dataCache.get(unit + '\0' + key) ?? (key.startsWith('#str:') ? dataCache.get('builtins\0' + key) : undefined);
+    const cached = dataCache.get(unit + '\0' + key);
     if (cached !== undefined) return cached;
   }
   const id = data.push(bytes) - 1;
@@ -506,7 +508,7 @@ const materializeFunctionValue = (scope, func, markReferenced = true) => {
 
 // one record per activation: shared within it, fresh next call (cache resets to undefined)
 const cachedFunctionValue = (scope, func, markReferenced = true) => {
-  const cache = local(scope, `#func_cache_${func.start ?? func.index}`, T.jsval);
+  const cache = local(scope, `#func_cache_${unitStableId(func)}`, T.jsval);
   emitIf(scope, Bin('!=', T.i32, JvType(cache), Const(T.i32, TYPES.function)),
     () => assign(scope, cache, makeFunctionValue(scope, func, markReferenced)));
   return cache;
@@ -2683,6 +2685,11 @@ const sharedFunc = (src, strict = true) => {
   const cacheKey = strict ? src : '#sloppy:' + src;
   if (sharedFuncs.has(cacheKey)) return sharedFuncs.get(cacheKey);
   const fn = semantic(parse(src)).body[0].expression;
+  // named after its source: all are at offset 1 of theirs, and #anonymous_1, #anonymous_1_, ... in the order they
+  // were made would rename the others whenever one came or went, in every unit that calls one
+  let h = 0x811c9dc5;
+  for (let k = 0; k < cacheKey.length; k++) h = Math.imul(h ^ cacheKey.charCodeAt(k), 16777619) >>> 0;
+  fn.id = { type: 'Identifier', name: `#shared_${h.toString(36)}` };
   fn.body._sharedDispatch = true;
   fn.strict = strict;
   fn._noClosureEnv = true;
@@ -5564,6 +5571,9 @@ const declareClass = (scope, decl) => {
     _superClassExpr: decl.superClass ? classSuperExpr() : null,
     _baseClassFieldInit: !decl.superClass && body.some(x => ((x.type === 'PropertyDefinition' || x.type === 'AccessorProperty') && !x.static) || x.decorators.length > 0),
     _noFuncIndex: !expr && decl.decorators.length > 0 && decl._variable.scope.type === 'Program',
+    // a module's class is its unit's, not main's: in main, every constructor in the program was compiled again on
+    // every build
+    _unit: decl._unit ?? decl._hoistedUnit,
     ...(constructor ? { _closureSource: constructor } : {})
   };
 
@@ -5794,7 +5804,7 @@ const generateClass = (scope, decl) => {
     // computed keys are evaluated once
     let keyNode = () => !storage && generate(func, key);
     if (computed) {
-      const keyGlobal = `#class_computed_prop${scope.start ?? scope.index}` + uniqId(scope);
+      const keyGlobal = `#class_computed_prop${unitStableId(scope)}` + uniqId(scope);
       allocVar(scope, keyGlobal, true);
       assign(scope, Global(keyGlobal, T.jsval), k);
       keyNode = () => Global(keyGlobal, T.jsval);
@@ -5950,6 +5960,19 @@ const generateTaggedTemplate = (scope, decl) => {
 let anonymousId = 0;
 const anonymousName = decl => globalThis.precompile || decl.start == null ? `#${globalThis.precompile ? 'builtin_' : ''}anonymous${anonymousId++}` : `#anonymous_${decl.start}`;
 const uniqId = scope => '_' + (scope.uniqId = (scope.uniqId ?? 0) + 1);
+// a function's name for globals made for it, the same whatever other units hold: its unit and its place in the source,
+// or its turn among its unit's functions without one. Its index counts every function before it in the program, so a
+// function added in one unit would rename the globals of every unit after it, and they would all compile again
+let unitFuncCounts = new Map();
+const unitStableId = scope => {
+  if (scope.start != null) return `${scope.start}_${scope.unit ?? ''}`;
+  if (scope.unitLocalId == null) {
+    const unit = scope.unit ?? '', n = unitFuncCounts.get(unit) ?? 0;
+    unitFuncCounts.set(unit, n + 1);
+    scope.unitLocalId = `n${n}_${unit}`;
+  }
+  return scope.unitLocalId;
+};
 let objectHackers = [], allObjectHackers = [];
 // builtin members the program writes (eg RegExp.prototype.exec = f) stay real member accesses
 let objectHackAssigned = new Set();
@@ -6798,6 +6821,7 @@ export default (program, opts = {}) => {
   topLevelFunc = null;
   onFinalize(() => resolveMemberDemands(topLevelFunc));
   currentFuncIndex = 0;
+  unitFuncCounts = new Map();
   icSites = Object.create(null);
   sharedFuncs = new Map();
   usedTypes = new Set([ TYPES.undefined, TYPES.number, TYPES.boolean, TYPES.function ]);
