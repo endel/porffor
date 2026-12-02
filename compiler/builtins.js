@@ -712,13 +712,8 @@ return porf_box_num(copysign(nearbyint(a / ulp) * ulp, n));`, false)
     body: [
       Assign(Local('xNum', T.f64), nativeMathArg('x')),
       Assign(Local('yNum', T.f64), nativeMathArg('y')),
-      RawC(`f64 xd = trunc(xNum);
-xd -= floor(xd / 4294967296.0) * 4294967296.0;
-if (xd < 0.0) xd += 4294967296.0;
-f64 yd = trunc(yNum);
-yd -= floor(yd / 4294967296.0) * 4294967296.0;
-if (yd < 0.0) yd += 4294967296.0;
-return porf_box_num((f64)(i32)((u32)xd * (u32)yd));`, false)
+      // ToUint32 of each: NaN and the infinities are 0, where casting them to u32 is undefined behaviour
+      RawC('return porf_box_num((f64)(i32)(porf_to_uint32(xNum) * porf_to_uint32(yNum)));', false)
     ]
   };
 
