@@ -2354,7 +2354,8 @@ export const __Porffor_object_set_icMiss = (_obj: any, key: any, value: any, has
       const found: i32 = __Porffor_object_find(_obj, key, hash);
       if (found == size + 1) {
         // appended without a setter: cache the transition while the chain stays flagged
-        if (__Porffor_object_icFlagChain(_obj) && !__Porffor_object_chainHasKey(_obj, key, hash)) {
+        // the chain walked only for a key some accessor might have: most keys none ever did
+        if (__Porffor_object_icFlagChain(_obj) && (!__Porffor_object_mayHaveAccessorKey(hash) || !__Porffor_object_chainHasKey(_obj, key, hash))) {
           let p: i32 = slot + 16;
           if (Porffor.fastAnd(Porffor.IR.loadI32(p, 0) != shape, Porffor.IR.loadI32(p, 0) != 0)) p = slot + 28;
           Porffor.IR.storeI32(p, 0, shape);
