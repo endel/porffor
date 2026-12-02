@@ -1790,7 +1790,8 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
     `${st}jsval porf_call_dynamic(jsval fn, jsval thisv, jsval newtv, i32 argc, jsbits* argv);\n`,
     `${st}jsval porf_call_dynamic_arr(jsval fn, jsval thisv, jsval newtv, jsval arr);\n`
   ];
-  if (usesDynReg) for (let n = 0; n <= DYN_REGS; n++) linkProtos.push(`${split ? '' : 'static inline '}PORF_CC jsval porf_call${n}(${dynCallParams(n)});\n`);
+  // split, the header gets their inline definitions with the thunk table
+  if (usesDynReg && !split) for (let n = 0; n <= DYN_REGS; n++) linkProtos.push(`static inline PORF_CC jsval porf_call${n}(${dynCallParams(n)});\n`);
   if (usesSyncAsync) linkProtos.push(`${st}jsval porf_async_call_sync(u32 idx, jsval callee, u32 env, jsval thisv, jsval newtv, i32 argc, jsbits* argv);\n`);
   if (usesCoro) {
     // coroutine entry points called from user code / builtins above their definitions
@@ -1910,31 +1911,44 @@ ${st}PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
     }
     if (split) for (const [ , sym ] of thunked) emit(`PORF_CC jsval ${sym}(${dynThunkParams});\n`);
     const thunkArgs = [ 'ra', 'thisv', ...dynRegs().map((_, j) => `a${j}`) ].join(', ');
-    // each case picks its function, and the one call after the switch makes it: a call in every case had its own
-    // copies of the arguments, a 95 KB frame for 700 functions that ___chkstk_ms touched page by page on every
-    // dynamic call (Windows probes any frame past a page)
-    emit(`${st}PORF_NOINLINE PORF_CC jsval porf_thk(${dynThunkParams}) {\n  jsval (PORF_CC *fn)(${dynThunkParams});\n  switch (*(u32*)(MEM + (u32)ra)) {\n`);
-    for (const [ i, sym ] of thunked) emit(`    case ${i}u: fn = ${sym}; break;\n`);
-    if (slow.length > 0) emit(`    ${slow.map(i => `case ${i}u:`).join(' ')} fn = porf_thk_slow; break;\n`);
-    emit(`    default: fn = porf_thk_bad; break;\n  }\n  return fn(${thunkArgs});\n}\n\n`);
+    // a table of each function's thunk, not a switch: porf_callN, inline at every call site, indexes it, so each
+    // site's indirect call is predicted for that site, where the switch's one jump served every dynamic call in the
+    // program (and its cases, a call each, once made a 95 KB frame that ___chkstk_ms probed page by page)
+    const entries = linkFuncs.map(() => 'porf_thk_bad');
+    for (const [ i, sym ] of thunked) entries[i] = sym;
+    for (const i of slow) entries[i] = 'porf_thk_slow';
+    const tableDecl = `jsval (PORF_CC *const porf_thk_table[${linkFuncs.length}])(${dynThunkParams})`;
+    emit(`${st}${tableDecl} = {\n  ${entries.join(',\n  ')}\n};\n\n`);
+    emit(`${st}PORF_NOINLINE PORF_CC jsval porf_thk(${dynThunkParams}) {\n  return porf_thk_table[*(u32*)(MEM + (u32)ra)](${thunkArgs});\n}\n\n`);
 
-    for (let n = 0; n <= DYN_REGS; n++) {
-      const regs = Array.from({ length: DYN_REGS }, (_, j) => j < n ? `a${j}` : 'JV_UNDEFINED');
-      emit(`${split ? '' : 'static inline '}PORF_CC jsval porf_call${n}(${dynCallParams(n)}) {
-  if (porf_jv_type(fn) != ${TYPES.function}) {
-    ${proxyCall ? `if (porf_jv_type(fn) == ${TYPES.proxy}) {
-      jsbits argv[${n || 1}] = { ${n ? regs.slice(0, n).map(x => `porf_pack(${x})`).join(', ') : '0'} };
-      return porf_call_dynamic(fn, thisv, JV_UNDEFINED, ${n}, argv);
-    }` : ''}
-    porf_throw_new(${TYPES.typeerror}, 0);
+    // calling what is not a function: a proxy, else a TypeError
+    const notFnParams = [ 'jsval fn', 'jsval thisv', 'i32 n', ...dynRegs() ].join(', ');
+    emit(`${st}PORF_NOINLINE PORF_CC jsval porf_call_notfn(${notFnParams}) {
+  ${proxyCall ? `if (porf_jv_type(fn) == ${TYPES.proxy}) {
+    jsbits argv[${DYN_REGS}] = { ${dynRegs().map((_, j) => `porf_pack(a${j})`).join(', ')} };
+    return porf_call_dynamic(fn, thisv, JV_UNDEFINED, n, argv);
   }
+  ` : ''}(void)thisv; (void)n; ${regsVoid}
+  porf_throw_new(${TYPES.typeerror}, 0);
+}
+
+`);
+
+    const callDefs = [];
+    for (let n = 0; n <= DYN_REGS; n++) {
+      const regs = Array.from({ length: DYN_REGS }, (_, j) => j < n ? `a${j}` : 'JV_UNDEFINED').join(', ');
+      callDefs.push(`static inline __attribute__((always_inline)) PORF_CC jsval porf_call${n}(${dynCallParams(n)}) {
+  if (porf_jv_type(fn) != ${TYPES.function}) return porf_call_notfn(fn, thisv, ${n}, ${regs});
   const u32 rec = (u32)fn.val;
   const u32 idx = *(u32*)(MEM + rec);
   if (idx >= ${linkFuncs.length}u) porf_unreachable("bad function index");
-  return porf_thk((u64)rec | ((u64)${n} << 32), thisv, ${regs.join(', ')});
+  return porf_thk_table[idx]((u64)rec | ((u64)${n} << 32), thisv, ${regs});
 }
 `);
     }
+    // split, every unit inlines them from the header
+    if (split) linkProtos.push(`extern ${tableDecl};\nPORF_CC jsval porf_call_notfn(${notFnParams});\n`, ...callDefs);
+      else emit(callDefs.join(''));
   }
 
   // fn values are records [fnIdx u32][env u32], funcs a thunk fully serves fall through to it
