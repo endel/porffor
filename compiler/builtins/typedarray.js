@@ -728,7 +728,27 @@ export const __TypedArray_prototype_set = function (this: any, source: any, offs
   const targetOffset: i32 = targetOffsetNum;
   const len: i32 = srcLength;
   const big: boolean = __Porffor_typedArray_isBig(t);
-  for (let k: i32 = 0; k < len; k++) {
+  let k: i32 = 0;
+  // an array of numbers into floats, stored straight from its entries (three.js's mat4array.set(matrix.elements),
+  // twice a mesh a frame); from the first element that is not a number (a hole, an object whose valueOf could
+  // change either array) on, the generic loop below
+  if (Porffor.fastAnd(srcType == Porffor.TYPES.array, Porffor.fastOr(t == Porffor.TYPES.float32array, t == Porffor.TYPES.float64array))) {
+    const data: i32 = Porffor.IR.loadI32(this, 4) + 4;
+    if (t == Porffor.TYPES.float32array) {
+      for (; k < len; k++) {
+        const v: any = (source as any[])[k];
+        if (Porffor.type(v) != Porffor.TYPES.number) break;
+        Porffor.IR.storeF32(data + (targetOffset + k) * 4, 0, v);
+      }
+    } else {
+      for (; k < len; k++) {
+        const v: any = (source as any[])[k];
+        if (Porffor.type(v) != Porffor.TYPES.number) break;
+        Porffor.IR.storeF64(data + (targetOffset + k) * 8, 0, v);
+      }
+    }
+  }
+  for (; k < len; k++) {
     const v: any = source[k];
     this[targetOffset + k] = Porffor.fastAnd(Porffor.type(v) == Porffor.TYPES.number, !big) ? v : __Porffor_typedArray_coerce(t, v);
   }
