@@ -2086,7 +2086,10 @@ const createThisArg = (scope, decl, calleeVal = null) => {
       knownSlotCount = capacity;
     }
 
-    const proto = calleeVal ? generateMember(scope, memberNode(decl.callee, identNode('prototype'), false), calleeVal) : generate(scope, getObjProp(decl.callee, 'prototype'));
+    // callee.prototype through a cache per site (__Porffor_object_newProtoCached) when the callee is at hand
+    const fnVal = calleeVal ?? (decl.callee?.type === 'Identifier' ? generate(scope, decl.callee) : null);
+    const proto = fnVal ? builtinCall(scope, '__Porffor_object_newProtoCached', [ fnVal, Const(T.i32, newProtoSites++) ])
+      : generate(scope, getObjProp(decl.callee, 'prototype'));
     return reuse(scope, builtinCall(scope, '__Porffor_object_newFromProto', [ Const(T.i32, knownSlotCount), proto ]));
   }
 
@@ -2701,6 +2704,8 @@ const inOptionalChain = node => {
 
 // one function for a dispatch many sites would otherwise inline, whose own body takes the inline path
 let sharedFuncs;
+// sites of new F(), each a pair in __Porffor_object_newProtoCached's cache
+let newProtoSites = 0;
 const sharedFunc = (src, strict = true) => {
   const cacheKey = strict ? src : '#sloppy:' + src;
   if (sharedFuncs.has(cacheKey)) return sharedFuncs.get(cacheKey);
@@ -6856,6 +6861,7 @@ export default (program, opts = {}) => {
   unitFuncCounts = new Map();
   icSites = Object.create(null);
   sharedFuncs = new Map();
+  newProtoSites = 0;
   usedTypes = new Set([ TYPES.undefined, TYPES.number, TYPES.boolean, TYPES.function ]);
   globalInfer = Object.create(null);
 

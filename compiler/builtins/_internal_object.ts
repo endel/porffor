@@ -137,6 +137,34 @@ export const __Porffor_object_new = (capacity: i32 = 4): object => {
 let newProtoLast: i32 = 0;
 let newProtoShape: i32 = 0;
 
+// new F(): F.prototype kept per site as [F, prototype] pairs, in an array a global holds (a gc root: F stays alive,
+// so its record is not reused while cached). Only a prototype that cannot change is kept: non-writable and
+// non-configurable data, as every class's is. A function's properties are in its underlying object, found through
+// a hash table, and new Vec() read Vec.prototype that way every time
+let newProtos: any = 0;
+export const __Porffor_object_newProtoCached = (fn: any, site: i32): any => {
+  const at: i32 = site * 2;
+  if (Porffor.type(fn) == Porffor.TYPES.function) if (Porffor.IR.ptr(newProtos) != 0) {
+    const cached: any = (newProtos as any[])[at];
+    if (Porffor.type(cached) == Porffor.TYPES.function) if (Porffor.IR.ptr(cached) == Porffor.IR.ptr(fn)) return (newProtos as any[])[at + 1];
+  }
+
+  const proto: any = fn.prototype;
+  if (Porffor.type(fn) == Porffor.TYPES.function) {
+    const u: any = __Porffor_object_underlying(fn);
+    if (Porffor.fastAnd(Porffor.type(u) == Porffor.TYPES.object, Porffor.IR.ptr(u) != 0)) {
+      const slot: i32 = __Porffor_object_find(u, 'prototype', __Porffor_object_hash('prototype'));
+      // not an accessor (0b0001), configurable (0b0010) or writable (0b1000)
+      if (slot != 0) if ((__Porffor_object_slotFlags(u, slot - 1) & 0b1011) == 0) {
+        if (Porffor.IR.ptr(newProtos) == 0) newProtos = Porffor.array.new(64);
+        (newProtos as any[])[at] = fn;
+        (newProtos as any[])[at + 1] = proto;
+      }
+    }
+  }
+  return proto;
+};
+
 // a fresh object of a constructor's prototype, for new: what setPrototype would make of a fresh object, without its
 // walk (the prototype's root shape, the last one kept: a loop makes many of one class). A prototype that is not a
 // plain object goes through setPrototype
