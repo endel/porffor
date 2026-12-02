@@ -2071,10 +2071,8 @@ const createThisArg = (scope, decl, calleeVal = null) => {
       knownSlotCount = capacity;
     }
 
-    const obj = reuse(scope, builtinCall(scope, '__Porffor_object_new', [ Const(T.i32, knownSlotCount) ]));
     const proto = calleeVal ? generateMember(scope, memberNode(decl.callee, identNode('prototype'), false), calleeVal) : generate(scope, getObjProp(decl.callee, 'prototype'));
-    exprStmt(scope, builtinCall(scope, '__Porffor_object_setPrototype', [ obj, proto ]));
-    return obj;
+    return reuse(scope, builtinCall(scope, '__Porffor_object_newFromProto', [ Const(T.i32, knownSlotCount), proto ]));
   }
 
   // primitive receivers of builtin prototype methods get boxed (ToObject)

@@ -133,6 +133,36 @@ export const __Porffor_object_new = (capacity: i32 = 4): object => {
   return obj;
 };
 
+// the last prototype newFromProto made an object of, and its root shape
+let newProtoLast: i32 = 0;
+let newProtoShape: i32 = 0;
+
+// a fresh object of a constructor's prototype, for new: what setPrototype would make of a fresh object, without its
+// walk (the prototype's root shape, the last one kept: a loop makes many of one class). A prototype that is not a
+// plain object goes through setPrototype
+export const __Porffor_object_newFromProto = (capacity: i32, proto: any): object => {
+  const obj: object = __Porffor_object_new(capacity);
+  if (Porffor.fastOr(Porffor.type(proto) != Porffor.TYPES.object, Porffor.IR.ptr(proto) == 0)) {
+    __Porffor_object_setPrototype(obj, proto);
+    return obj;
+  }
+  let shape: i32 = newProtoShape;
+  if (Porffor.IR.ptr(proto) != newProtoLast) {
+    shape = __Porffor_object_shapeTransition(2, proto, Porffor.IR.ptr(proto), 0);
+    newProtoLast = Porffor.IR.ptr(proto);
+    newProtoShape = shape;
+  }
+  if (shape == 0) {
+    __Porffor_object_setPrototype(obj, proto);
+    return obj;
+  }
+  Porffor.IR.storeU16(obj, 6, shape);
+  Porffor.IR.storeI32(obj, 8, proto);
+  Porffor.IR.storeU8(obj, 5, Porffor.TYPES.object);
+  Porffor.IR.gcBarrierValue(obj, Porffor.TYPES.object, proto);
+  return obj;
+};
+
 export const __Porffor_object_entriesPtr = (obj: any): i32 => {
   return Porffor.IR.loadI32(obj, 12);
 };
