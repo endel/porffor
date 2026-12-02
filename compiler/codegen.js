@@ -2404,7 +2404,14 @@ const generateCall = (scope, decl) => {
           Object.keys(protoBC).length > 1 && !decl.arguments.some(x => x?.type === 'SpreadElement')) {
           const params = decl.arguments.map((_, i) => 'a' + i);
           const func = sharedFunc(`((${[ 'r', ...params ].join(', ')}) => r.${protoName}(${params.join(', ')}))`);
-          return Call(func.index, [ targetTmp, ...args.map(x => coerceValue(generate(scope, x), T.jsval)) ], func.retType);
+          // a plain object is none of the builtin owners (their types are their own), so its call is the generic one:
+          // made here, with this site's read cache, not the shared function's, which every site of the name shares
+          // (v.set(), v.add() on three.js's vectors went through Map's and Set's dispatch, polymorphic over all shapes)
+          const out = tmp(scope, T.jsval);
+          emitIf(scope, Bin('==', T.i32, JvType(targetTmp), Const(T.i32, TYPES.object)),
+            () => assign(scope, out, coerceValue(generate(scope, fallbackCall), T.jsval)),
+            () => assign(scope, out, Call(func.index, [ targetTmp, ...args.map(x => coerceValue(generate(scope, x), T.jsval)) ], func.retType)));
+          return out;
         }
 
         const entries = Object.keys(protoBC).map(x => [ +x, protoBC[x] ]).sort((a, b) => a[0] - b[0]);
