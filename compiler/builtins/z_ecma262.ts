@@ -343,7 +343,23 @@ export const __ecma262_ToString = (argument: unknown): any => {
 
 // 7.1.19 ToPropertyKey (argument)
 // https://tc39.es/ecma262/#sec-topropertykey
+// integer keys' strings, direct mapped by their low bits as [number, string] pairs: three.js indexes plain objects by
+// GL constants and ids, and ToString made a new string for every read and write
+let numKeys: any = 0;
+
 export const __ecma262_ToPropertyKey = (argument: any): any => {
+  // the type first on its own: fastAnd evaluates every operand, and a symbol's comparison throws
+  if (Porffor.type(argument) == Porffor.TYPES.number) if (Porffor.fastAnd(argument >= 0, argument <= 2147483647, Math.trunc(argument) == argument)) {
+    if (Porffor.IR.ptr(numKeys) == 0) numKeys = Porffor.array.new(512);
+    const i: i32 = argument;
+    const at: i32 = (i & 255) * 2;
+    if ((numKeys as any[])[at] === argument) return (numKeys as any[])[at + 1];
+    const key: any = __ecma262_ToString(argument);
+    (numKeys as any[])[at] = argument;
+    (numKeys as any[])[at + 1] = key;
+    return key;
+  }
+
   // 1. Let key be ? ToPrimitive(argument, string).
   // only run ToPrimitive if pure object for perf
   let key: any = argument;
