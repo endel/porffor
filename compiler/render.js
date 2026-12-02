@@ -5913,7 +5913,7 @@ ${sti}i32 porf_loose_eq_raw(jsval a, jsval b) {
 }
 
 // === : numbers as f64, strings by content, else identity
-${sti}i32 porf_strict_eq(jsval a, jsval b) {
+${sti}__attribute__((always_inline)) i32 porf_strict_eq(jsval a, jsval b) {
   if (porf_jv_is_num(a)) return porf_jv_is_num(b) && a.val == b.val;
   const i32 ta = porf_jv_type(a), tb = porf_jv_type(b);
   if ((ta == ${TYPES.bytestring} || ta == ${TYPES.string}) && (tb == ${TYPES.bytestring} || tb == ${TYPES.string})) return porf_str_eq(a, b);
