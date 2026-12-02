@@ -1193,6 +1193,13 @@ export const __Porffor_object_slotWriteAccessor = (obj: any, i: i32, get: i32, s
 // a setter, read-only prop or proxy up a prototype chain is only possible for marked keys
 export const __Porffor_object_mayHaveSetter = (hash: i32): boolean => {
   if (Porffor.comptime.flag`hasFunc.Proxy`) return true;
+  return __Porffor_object_mayHaveAccessorKey(hash);
+};
+
+// whether any accessor was ever defined with a key of this hash (Proxy aside): for a chain known to hold only plain
+// objects, as one icFlagChain flags. node's process.env is a Proxy, so every program that reads it has Proxy, and
+// mayHaveSetter's answer for every key is yes: an added property's transition was never cached
+export const __Porffor_object_mayHaveAccessorKey = (hash: i32): boolean => {
   let bit: i32 = 0;
   Porffor.c`bit = (porf_accessor_keys[((u32)hash >> 5) & 63] >> ((u32)hash & 31)) & 1;`;
   return bit != 0;
@@ -2302,7 +2309,7 @@ export const __Porffor_object_set_icMiss = (_obj: any, key: any, value: any, has
       const found: i32 = __Porffor_object_find(_obj, key, hash);
       if (found == size + 1) {
         // appended without a setter: cache the transition while the chain stays flagged
-        if (!__Porffor_object_mayHaveSetter(hash) && __Porffor_object_icFlagChain(_obj)) {
+        if (!__Porffor_object_mayHaveAccessorKey(hash) && __Porffor_object_icFlagChain(_obj)) {
           let p: i32 = slot + 16;
           if (Porffor.fastAnd(Porffor.IR.loadI32(p, 0) != shape, Porffor.IR.loadI32(p, 0) != 0)) p = slot + 28;
           Porffor.IR.storeI32(p, 0, shape);
