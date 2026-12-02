@@ -5016,7 +5016,7 @@ ${st}u32 porf_arr_grow(u32 a, i32 need) {
   return ent;
 }
 
-${sti}void porf_arr_set(u32 a, u32 i, jsval v) {
+${sti}__attribute__((always_inline)) void porf_arr_set(u32 a, u32 i, jsval v) {
   const i32 len = PORF_ARR_LEN(a);
   if (i >= (u32)PORF_ARR_CAP(a)) porf_arr_grow(a, (i32)i + 1);
   if (i >= (u32)len) PORF_ARR_LEN(a) = (i32)i + 1;
