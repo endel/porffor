@@ -1475,9 +1475,10 @@ export const __Porffor_object_getWithReceiver = (obj: any, key: any, receiver: a
   return obj[key];
 };
 
-// per-site get caches, 12 words, empty words 0 (dictionaries never cache):
-//  0-3: own data hits, direct mapped by shape & 3, each (shape << 16) | slot index
-//  4-7, 8-11: prototype hits [receiver shape, holder (0: absent), (holder shape << 16) | holder slot index, epoch]
+// per-site get caches, 20 words then the key's hash (word 20), empty words 0 (dictionaries never cache):
+//  0-3: own data hits, direct mapped by (shape ^ shape >> 2) & 3 (ids of literals that differ by a key are often 2 apart), each (shape << 16) | slot index
+//  4-7, 8-11, 12-15, 16-19: prototype hits [receiver shape, holder (0: absent), (holder shape << 16) | holder slot
+//   index, epoch], four as a site of four layouts reading a key some of them lack needs
 //   holder shape only for data slots of shaped holders, epoch -1 for the receiver's own prototype, else icEpoch
 // icMega: misses shared by all sites, the same 4 words (epoch -2: own) then the key pointer, as keys can share a hash
 let icMega: i32 = 0;
@@ -1509,7 +1510,7 @@ export const __Porffor_object_icEntry = (obj: i32, p: i32, hash: i32): i32 => {
 export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => {
   if (Porffor.fastAnd(Porffor.type(_obj) == Porffor.TYPES.object, Porffor.IR.ptr(_obj) != 0)) {
     const shape: i32 = Porffor.IR.loadU16(_obj, 6);
-    const own: i32 = Porffor.IR.loadI32(slot + (shape & 3) * 4, 0);
+    const own: i32 = Porffor.IR.loadI32(slot + ((shape ^ (shape >> 2)) & 3) * 4, 0);
     if (Porffor.fastAnd(shape != 0, ((own >> 16) & 0xffff) == shape)) {
       const values: i32 = Porffor.IR.loadI32(_obj, 12);
       const i: i32 = own & 0xffff;
@@ -1517,7 +1518,13 @@ export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => 
     }
 
     let p: i32 = slot + 16;
-    if (Porffor.IR.loadI32(p, 0) != shape) p = slot + 32;
+    if (Porffor.IR.loadI32(p, 0) != shape) {
+      p = slot + 32;
+      if (Porffor.IR.loadI32(p, 0) != shape) {
+        p = slot + 48;
+        if (Porffor.IR.loadI32(p, 0) != shape) p = slot + 64;
+      }
+    }
     if (Porffor.fastAnd(shape != 0, Porffor.IR.loadI32(p, 0) == shape)) {
       const holder: i32 = Porffor.IR.loadI32(p, 4);
       const at: i32 = Porffor.IR.loadI32(p, 8);
@@ -1551,14 +1558,14 @@ export const __Porffor_object_get_icSlow = (_obj: any, key: any, slot: i32): any
     const shape: i32 = Porffor.IR.loadU16(obj, 6);
     if (shape != 0) {
       const values: i32 = Porffor.IR.loadI32(obj, 12);
-      const own: i32 = Porffor.IR.loadI32(slot + (shape & 3) * 4, 0);
+      const own: i32 = Porffor.IR.loadI32(slot + ((shape ^ (shape >> 2)) & 3) * 4, 0);
       if (((own >> 16) & 0xffff) == shape) {
         const i: i32 = own & 0xffff;
         return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
       }
 
       const shapeKey: i32 = shape | tag;
-      for (let p: i32 = slot + 16; p < slot + 48; p += 16) {
+      for (let p: i32 = slot + 16; p < slot + 80; p += 16) {
         if (Porffor.IR.loadI32(p, 0) != shapeKey) continue;
 
         // the receiver's own prototype, still of the shape holding a data value there
@@ -1588,7 +1595,7 @@ export const __Porffor_object_get_icSlow = (_obj: any, key: any, slot: i32): any
             let holder: i32 = Porffor.IR.loadI32(p, 4);
             if (epoch == -2) {
               holder = obj;
-              if ((__Porffor_object_slotFlags(Porffor.as(obj, Porffor.TYPES.object), i - 1) & 0b0001) == 0) Porffor.IR.storeI32(slot + (shape & 3) * 4, 0, (shape << 16) | (i - 1));
+              if ((__Porffor_object_slotFlags(Porffor.as(obj, Porffor.TYPES.object), i - 1) & 0b0001) == 0) Porffor.IR.storeI32(slot + ((shape ^ (shape >> 2)) & 3) * 4, 0, (shape << 16) | (i - 1));
             } else __Porffor_object_icStoreProto(slot, shapeKey, holder, Porffor.IR.loadI32(p, 8), epoch);
             if (i == -1) return undefined;
             return __Porffor_object_slotRead(Porffor.as(holder, Porffor.TYPES.object), i - 1, _obj);
@@ -1627,7 +1634,7 @@ export const __Porffor_object_get_icMiss = (_obj: any, key: any, hash: i32, slot
   const own: i32 = __Porffor_object_find(o, key, hash);
   if (own != 0) {
     if (shape != 0) {
-      if ((__Porffor_object_slotFlags(o, own - 1) & 0b0001) == 0) Porffor.IR.storeI32(slot + (shape & 3) * 4, 0, (shape << 16) | (own - 1));
+      if ((__Porffor_object_slotFlags(o, own - 1) & 0b0001) == 0) Porffor.IR.storeI32(slot + ((shape ^ (shape >> 2)) & 3) * 4, 0, (shape << 16) | (own - 1));
       __Porffor_object_icStoreMega(shapeKey, hash, Porffor.IR.ptr(key), 0, own - 1, -2);
     }
     return __Porffor_object_slotRead(o, own - 1, _obj);
@@ -1700,10 +1707,14 @@ export const __Porffor_object_icStoreMega = (shape: i32, hash: i32, keyPtr: i32,
   Porffor.IR.storeI32(p, 16, keyPtr);
 };
 
-// the first entry if it is the receiver shape's or empty, else the second
+// the first entry that is the receiver shape's or empty, else the last
 export const __Porffor_object_icStoreProto = (slot: i32, shape: i32, holder: i32, i: i32, epoch: i32): void => {
   let p: i32 = slot + 16;
-  if (Porffor.fastAnd(Porffor.IR.loadI32(p, 0) != shape, Porffor.IR.loadI32(p, 0) != 0)) p = slot + 32;
+  while (p < slot + 64) {
+    const held: i32 = Porffor.IR.loadI32(p, 0);
+    if (Porffor.fastOr(held == shape, held == 0)) break;
+    p += 16;
+  }
   Porffor.IR.storeI32(p, 0, shape);
   Porffor.IR.storeI32(p, 4, holder);
   Porffor.IR.storeI32(p, 8, i);
@@ -2312,7 +2323,7 @@ export const __Porffor_object_setWithReceiver = (obj: any, key: any, value: any,
 };
 
 // per-site set caches, 12 words, empty words 0:
-//  0-3: own writable data hits, direct mapped by shape & 3, each (shape << 16) | slot index
+//  0-3: own writable data hits, direct mapped as reads are, each (shape << 16) | slot index
 //  4-6, 7-9: appends [from shape, to shape, epoch], held while the prototype chain stays flagged
 export const __Porffor_object_set_ic = (_obj: any, key: i32, value: any, slot: i32, strict: i32): any => {
   if (Porffor.type(_obj) == Porffor.TYPES.object) {
@@ -2320,7 +2331,7 @@ export const __Porffor_object_set_ic = (_obj: any, key: i32, value: any, slot: i
       const shape: i32 = Porffor.IR.loadU16(_obj, 6);
       if (shape != 0) {
         const values: i32 = Porffor.IR.loadI32(_obj, 12);
-        const own: i32 = Porffor.IR.loadI32(slot + (shape & 3) * 4, 0);
+        const own: i32 = Porffor.IR.loadI32(slot + ((shape ^ (shape >> 2)) & 3) * 4, 0);
         if (((own >> 16) & 0xffff) == shape) {
           const i: i32 = own & 0xffff;
           Porffor.IR.storeF64(__Porffor_object_valueAt(values, i), 0, value);
@@ -2356,10 +2367,10 @@ export const __Porffor_object_set_ic = (_obj: any, key: i32, value: any, slot: i
 
 // site's key hash, cached past its entries (0: not yet)
 export const __Porffor_object_icHash = (key: any, slot: i32): i32 => {
-  let hash: i32 = Porffor.IR.loadI32(slot, 48);
+  let hash: i32 = Porffor.IR.loadI32(slot, 80);
   if (hash == 0) {
     hash = __Porffor_object_hash(key);
-    Porffor.IR.storeI32(slot, 48, hash);
+    Porffor.IR.storeI32(slot, 80, hash);
   }
   return hash;
 };
@@ -2391,7 +2402,7 @@ export const __Porffor_object_set_icMiss = (_obj: any, key: any, value: any, has
           Porffor.IR.storeI32(p, 8, icEpoch);
         }
       } else if (found != 0) {
-        if ((__Porffor_object_slotFlags(_obj, found - 1) & 0b1001) == 0b1000) Porffor.IR.storeI32(slot + (after & 3) * 4, 0, (after << 16) | (found - 1));
+        if ((__Porffor_object_slotFlags(_obj, found - 1) & 0b1001) == 0b1000) Porffor.IR.storeI32(slot + ((after ^ (after >> 2)) & 3) * 4, 0, (after << 16) | (found - 1));
       }
     }
   }
