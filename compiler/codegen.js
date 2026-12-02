@@ -3693,11 +3693,13 @@ const generateAssign = (scope, decl, valueUnused = false) => {
         if (Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object)) return icSet(scope, obj, key, value, icSlot(scope), object.type === 'ThisExpression');
         return builtinCall(scope, setBuiltin + '_withHash', [ obj, key, value, Const(T.i32, hash) ]);
       };
+      const cached = hash != null && Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object);
       if (op === '+' && knownType(scope, getNodeType(scope, decl.right)) !== TYPES.number) return ropeMemberAppend(scope, obj, key, hash, decl.right, setBuiltin === '__Porffor_object_setStrict', set);
-      return set(op === '=' ? simpleValue
-        : performOp(scope, op,
-            hash != null ? builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]) : builtinCall(scope, '__Porffor_object_get', [ obj, key ]),
-            generate(scope, decl.right), null, getNodeType(scope, decl.right)));
+      // the old value of x.y op= through a read cache too, as a plain read: this.x *= s read it uncached
+      const get = () => hash == null ? builtinCall(scope, '__Porffor_object_get', [ obj, key ])
+        : cached ? icGet(scope, obj, key, icSlot(scope), true)
+        : builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
+      return set(op === '=' ? simpleValue : performOp(scope, op, get(), generate(scope, decl.right), null, getNodeType(scope, decl.right)));
     };
 
     const arraySet = () => {
