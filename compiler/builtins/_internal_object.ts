@@ -1479,7 +1479,8 @@ export const __Porffor_object_getWithReceiver = (obj: any, key: any, receiver: a
 //  0-3: own data hits, direct mapped by (shape ^ shape >> 2) & 3 (ids of literals that differ by a key are often 2 apart), each (shape << 16) | slot index
 //  4-7, 8-11, 12-15, 16-19: prototype hits [receiver shape, holder (0: absent), (holder shape << 16) | holder slot
 //   index, epoch], four as a site of four layouts reading a key some of them lack needs
-//   holder shape only for data slots of shaped holders, epoch -1 for the receiver's own prototype, else icEpoch
+//   holder shape for data slots of shaped holders and accessors on the receiver's own prototype; epoch -1 for data
+//   on the receiver's own prototype, -3 for an accessor there, else icEpoch
 // icMega: misses shared by all sites, the same 4 words (epoch -2: own) then the key pointer, as keys can share a hash
 let icMega: i32 = 0;
 
@@ -1504,6 +1505,11 @@ export const __Porffor_object_icEntry = (obj: i32, p: i32, hash: i32): i32 => {
   if (Porffor.fastAnd(proto != 0, (Porffor.IR.loadU8(proto, 4) & 0b10000) == 0)) return 0;
   if (holder == 0) return -1;
   return i + 1;
+};
+
+export const __Porffor_object_icGetter = (get: i32, receiver: any): any => {
+  if (get == 0) return undefined;
+  return Porffor.callThis(Porffor.as(get, Porffor.TYPES.function), receiver);
 };
 
 // own hits, data on the receiver's own prototype and absent keys: small enough to need no saved registers
@@ -1537,6 +1543,10 @@ export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => 
       }
       // absent from the whole chain while no prototype on it changed
       if (Porffor.fastAnd(holder == 0, epoch == icEpoch, Porffor.fastOr(proto == 0, (Porffor.IR.loadU8(proto, 4) & 0b10000) != 0))) return undefined;
+      // a getter on the receiver's own prototype, still of the shape that held it: the getter read now, not cached
+      // (called in a function of its own, last: a call in get_ic itself would make every read through it save registers)
+      if (Porffor.fastAnd(epoch == -3, Porffor.fastOr(holder == proto, proto == 0), Porffor.IR.loadU16(holder, 6) == ((at >> 16) & 0xffff)))
+        return __Porffor_object_icGetter(Porffor.IR.loadI32(__Porffor_object_valueAt(Porffor.IR.loadI32(holder, 12), at & 0xffff), 0), _obj);
     }
   }
 
@@ -1663,7 +1673,14 @@ export const __Porffor_object_get_icMiss = (_obj: any, key: any, hash: i32, slot
       }
       let at: i32 = found - 1;
       const holderShape: i32 = Porffor.IR.loadU16(obj, 6);
-      if (Porffor.fastAnd(holderShape != 0, (__Porffor_object_slotFlags(obj, found - 1) & 0b0001) == 0)) at |= holderShape << 16;
+      if (holderShape != 0) {
+        if ((__Porffor_object_slotFlags(obj, found - 1) & 0b0001) == 0) at |= holderShape << 16;
+          // an accessor on the receiver's own prototype (a class's getter): epoch -3, which get_ic calls
+          else if (epoch == -1) {
+            at |= holderShape << 16;
+            epoch = -3;
+          }
+      }
       __Porffor_object_icStoreMega(shapeKey, hash, Porffor.IR.ptr(key), Porffor.IR.ptr(obj), at, epoch);
       __Porffor_object_icStoreProto(slot, shapeKey, Porffor.IR.ptr(obj), at, epoch);
       return __Porffor_object_slotRead(obj, found - 1, _obj);
