@@ -3734,16 +3734,26 @@ const generateAssign = (scope, decl, valueUnused = false) => {
 
     const memberSetBC = canFastComputedIndex ? [ ...indexedMemberSetBC, ...genericMemberSetBC ] : genericMemberSetBC;
 
-    // unknown receivers outside loops share one dispatch
+    // unknown receivers outside loops share one dispatch, array stores inline except in code that runs once
     if (op === '=' && decl.left.computed && objectKnown == null && objectKnownValue !== null && (propertyKnown == null || propertyKnown === TYPES.number) &&
       !scope.loops && !globalThis.precompile && !Prefs.d && !decl._sharedDispatch) {
       const func = sharedFunc('((o, k, v) => o[k] = v)', !!scope.strict);
-      const res = Call(func.index, [ coerceValue(obj, T.jsval), coerceValue(prop, T.jsval), coerceValue(simpleValue, T.jsval) ], func.retType);
-      if (valueUnused) {
-        exprStmt(scope, res);
-        return valUndefined();
+      if (runsOnce(scope)) {
+        const res = Call(func.index, [ coerceValue(obj, T.jsval), coerceValue(prop, T.jsval), coerceValue(simpleValue, T.jsval) ], func.retType);
+        if (valueUnused) {
+          exprStmt(scope, res);
+          return valUndefined();
+        }
+        return res;
       }
-      return res;
+
+      const o = reuse(scope, coerceValue(obj, T.jsval)), k = reuse(scope, coerceValue(prop, T.jsval)), v = reuse(scope, coerceValue(simpleValue, T.jsval));
+      const shared = () => exprStmt(scope, Call(func.index, [ o, k, v ], func.retType));
+      emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, JvType(o), Const(T.i32, TYPES.array)), JvIsNum(k)), () => {
+        const { idx, valid } = denseArrayIndexKey(scope, k);
+        emitIf(scope, valid, () => stmt(scope, ArrSet(reuse(scope, JvPtr(o)), idx, v)), shared);
+      }, shared);
+      return valueUnused ? valUndefined() : v;
     }
 
     let res;
@@ -5435,10 +5445,10 @@ const generateMember = (scope, decl, objValue = null) => {
 
   if (!decl.computed && decl.property.name === 'length') return lengthMemberGet();
 
-  // unknown receivers share one dispatch, loops keep array and string reads inline
+  // unknown receivers share one dispatch: array reads stay inline except in code that runs once, string reads in loops
   if (decl.computed && known == null && (propertyKnown == null || propertyKnown === TYPES.number) && !globalThis.precompile && !Prefs.d && !decl._sharedDispatch) {
     const func = sharedFunc('((o, k) => o[k])');
-    if (!scope.loops) return Call(func.index, [ obj, coerceValue(prop, T.jsval) ], func.retType);
+    if (runsOnce(scope)) return Call(func.index, [ obj, coerceValue(prop, T.jsval) ], func.retType);
 
     const o = reuse(scope, coerceValue(obj, T.jsval)), k = reuse(scope, coerceValue(prop, T.jsval));
     const res = tmp(scope, T.jsval);
@@ -5447,7 +5457,7 @@ const generateMember = (scope, decl, objValue = null) => {
     emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, t, Const(T.i32, TYPES.array)), JvIsNum(k)), () => {
       const { idx, valid } = denseArrayIndexKey(scope, k);
       emitIf(scope, valid, () => assign(scope, res, arrayIndexGet(scope, reuse(scope, JvPtr(o)), idx)), shared);
-    }, () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, Bin('|', T.i32, t, Const(T.i32, 0b10000000)), Const(T.i32, TYPES.bytestring)), JvIsNum(k)),
+    }, !scope.loops ? shared : () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, Bin('|', T.i32, t, Const(T.i32, 0b10000000)), Const(T.i32, TYPES.bytestring)), JvIsNum(k)),
       () => assign(scope, res, builtinCall(scope, '__Porffor_string_get', [ o, k ])), shared));
     return res;
   }
