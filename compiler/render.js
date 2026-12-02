@@ -5846,7 +5846,7 @@ static inline int porf_cmp_numish(jsval v) {
   return t == ${TYPES.number} || t == ${TYPES.boolean} || t == ${TYPES.undefined} || (t == ${TYPES.object} && (u32)v.val == 0);
 }
 
-${sti}i32 porf_cmp(jsval a, jsval b) {
+${st}PORF_NOINLINE i32 porf_cmp_slow(jsval a, jsval b) {
   const i32 ta = porf_jv_type(a), tb = porf_jv_type(b);
 ${bigints ? `  if (ta == ${TYPES.bigint} && tb == ${TYPES.bigint}) return porf_bigint_cmp(a, b);
 ` : ''}  if ((ta == ${TYPES.bytestring} || ta == ${TYPES.string}) && (tb == ${TYPES.bytestring} || tb == ${TYPES.string})) {
@@ -5869,6 +5869,12 @@ ${bigints ? `  if (ta == ${TYPES.bigint} && tb == ${TYPES.bigint}) return porf_b
   const f64 x = porf_to_num(a), y = porf_to_num(b);
   if (x != x || y != y) return 2;
   return x < y ? -1 : x > y ? 1 : 0;
+}
+
+// two numbers inline, the rest a call: a split build called all of it, 2% of a three.js scene's frame
+${sti}__attribute__((always_inline)) i32 porf_cmp(jsval a, jsval b) {
+  if (porf_jv_is_num(a) && porf_jv_is_num(b)) return a.val < b.val ? -1 : a.val > b.val ? 1 : a.val == b.val ? 0 : 2;
+  return porf_cmp_slow(a, b);
 }
 
 // loose ==: 0/1, or 2 when coercion is needed: codegen falls back to __Porffor_looseEq
