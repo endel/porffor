@@ -5166,7 +5166,7 @@ const generateObject = (scope, decl) => {
 const icHit = (scope, o, slot) => {
   const ptr = reuse(scope, Select(Bin('==', T.i32, JvType(o), Const(T.i32, TYPES.object)), JvPtr(o), Const(T.u32, 0)));
   const shape = reuse(scope, Select(Bin('!=', T.u32, ptr, Const(T.u32, 0)), Load('u16', ptr, 6), Const(T.u32, 0)));
-  const word = Bin('&', T.u32, Bin('^', T.u32, shape, Bin('>>', T.u32, shape, Const(T.u32, 2))), Const(T.u32, 3));
+  const word = Bin('&', T.u32, shape, Const(T.u32, 3));
   const own = reuse(scope, Load('u32', Bin('+', T.u32, slot, Bin('*', T.u32, word, Const(T.u32, 4))), 0));
   // only loaded on a shape hit
   const i = Bin('&', T.u32, own, Const(T.u32, 0xffff));
