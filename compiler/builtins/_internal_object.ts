@@ -647,6 +647,23 @@ export const __Porffor_object_icFlagChain = (obj: any): boolean => {
   }
 };
 
+// whether a prototype of a plain object has the key, its chain walked as icFlagChain walks it: a store that adds the
+// key is cached only when none does (an accessor there would take the store), and stays cached while the chain does
+// not change (a change to a flagged prototype moves icEpoch)
+export const __Porffor_object_chainHasKey = (obj: any, key: any, hash: i32): boolean => {
+  const protoType: i32 = Porffor.IR.loadU8(obj, 5);
+  let proto: any = protoType == Porffor.TYPES.undefined ? __Object_prototype : Porffor.as(Porffor.IR.loadI32(obj, 8), Porffor.TYPES.object);
+  let last: any = proto;
+  while (true) {
+    if (Porffor.fastOr(Porffor.type(proto) != Porffor.TYPES.object, Porffor.IR.ptr(proto) == 0)) return false;
+    if (__Porffor_object_find(proto, key, hash) != 0) return true;
+    proto = __Porffor_object_getPrototype(proto);
+    if (Porffor.type(proto) == Porffor.TYPES.undefined) proto = __Object_prototype;
+    if (Porffor.IR.ptr(proto) == Porffor.IR.ptr(last)) return false;
+    last = proto;
+  }
+};
+
 export const __Porffor_object_indexSlot = (index: i32, n: i32): i32 => index + (n >> 3) * 20 + (n & 7) * 2;
 
 export const __Porffor_object_rebuildIndex = (obj: any): void => {
@@ -1196,9 +1213,7 @@ export const __Porffor_object_mayHaveSetter = (hash: i32): boolean => {
   return __Porffor_object_mayHaveAccessorKey(hash);
 };
 
-// whether any accessor was ever defined with a key of this hash (Proxy aside): for a chain known to hold only plain
-// objects, as one icFlagChain flags. node's process.env is a Proxy, so every program that reads it has Proxy, and
-// mayHaveSetter's answer for every key is yes: an added property's transition was never cached
+// whether any accessor was ever defined with a key of this hash, Proxy aside
 export const __Porffor_object_mayHaveAccessorKey = (hash: i32): boolean => {
   let bit: i32 = 0;
   Porffor.c`bit = (porf_accessor_keys[((u32)hash >> 5) & 63] >> ((u32)hash & 31)) & 1;`;
@@ -2309,7 +2324,7 @@ export const __Porffor_object_set_icMiss = (_obj: any, key: any, value: any, has
       const found: i32 = __Porffor_object_find(_obj, key, hash);
       if (found == size + 1) {
         // appended without a setter: cache the transition while the chain stays flagged
-        if (!__Porffor_object_mayHaveAccessorKey(hash) && __Porffor_object_icFlagChain(_obj)) {
+        if (__Porffor_object_icFlagChain(_obj) && !__Porffor_object_chainHasKey(_obj, key, hash)) {
           let p: i32 = slot + 16;
           if (Porffor.fastAnd(Porffor.IR.loadI32(p, 0) != shape, Porffor.IR.loadI32(p, 0) != 0)) p = slot + 28;
           Porffor.IR.storeI32(p, 0, shape);
