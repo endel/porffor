@@ -5167,7 +5167,12 @@ const icHit = (scope, o, slot) => {
   const ptr = reuse(scope, Select(Bin('==', T.i32, JvType(o), Const(T.i32, TYPES.object)), JvPtr(o), Const(T.u32, 0)));
   const shape = reuse(scope, Select(Bin('!=', T.u32, ptr, Const(T.u32, 0)), Load('u16', ptr, 6), Const(T.u32, 0)));
   const word = Bin('&', T.u32, shape, Const(T.u32, 3));
-  const own = reuse(scope, Load('u32', Bin('+', T.u32, slot, Bin('*', T.u32, word, Const(T.u32, 4))), 0));
+  const first = reuse(scope, Load('u32', Bin('+', T.u32, slot, Bin('*', T.u32, word, Const(T.u32, 4))), 0));
+  // a shape that collided with another in word shape & 3 is in word (shape ^ shape >> 2) & 3: read there too, inline
+  // (on birds three in four calls into get_ic were hits there, from sites seeing two shapes)
+  const second = Bin('&', T.u32, Bin('^', T.u32, shape, Bin('>>', T.u32, shape, Const(T.u32, 2))), Const(T.u32, 3));
+  const own = reuse(scope, Select(Bin('==', T.u32, Bin('>>', T.u32, first, Const(T.u32, 16)), shape), first,
+    Load('u32', Bin('+', T.u32, slot, Bin('*', T.u32, second, Const(T.u32, 4))), 0)));
   // only loaded on a shape hit
   const i = Bin('&', T.u32, own, Const(T.u32, 0xffff));
   const group = Bin('>>', T.u32, i, Const(T.u32, 3));
