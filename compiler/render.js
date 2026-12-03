@@ -736,6 +736,14 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
           if (node[N_B][N_KIND] === K.Bin && BIN_PREC[node[N_B][N_A]] === P_ADD) l = `(${l})`;
           if (node[N_C][N_KIND] === K.Bin && BIN_PREC[node[N_C][N_A]] === P_ADD) r = `(${r})`;
         }
+        // a right shift is logical or arithmetic by the operation's type, whatever C type its operand has (an
+        // inline cache word in an i32 temporary shifted as u32 sign-extended for shapes past 32767: no inline hit)
+        if (op === '>>') {
+          const want = node[N_TYPE], have = node[N_B][N_TYPE];
+          const unsigned = x => x === T.u32 || x === T.ptr;
+          if (unsigned(want) && have === T.i32) l = `(u32)${rx(node[N_B], P_CAST)}`;
+            else if (want === T.i32 && unsigned(have)) l = `(i32)${rx(node[N_B], P_CAST)}`;
+        }
         // shifts: C UB on overshift; IR guarantees masked shift via codegen
         return [`${l} ${op} ${r}`, prec];
       }
