@@ -2813,3 +2813,38 @@ export const __Porffor_object_class_set = (obj: any, key: any, set: any): void =
   Porffor.IR.gcBarrierValue(obj, Porffor.TYPES.object, get);
   Porffor.IR.gcBarrierValue(obj, Porffor.TYPES.object, set);
 };
+
+// training builds (PORF_TYPE_PROFILE=1 at compile time): what each property read site returned, by type, keyed by its
+// inline cache slot. PORTH_TYPE_PROFILE=<seconds> counts from then; every 2^24 reads the sites' summary is printed
+export const __Porffor_typeProfile = (site: i32, value: any): void => {
+  Porffor.c`{
+    static int on = -1; static double after = 0; static unsigned long long total;
+    static unsigned sites[65536]; static unsigned masks[65536]; static unsigned long long counts[65536];
+    if (on < 0) { const char* s = getenv("PORTH_TYPE_PROFILE"); on = s != 0; after = s ? atof(s) * 1000.0 : 0; }
+    if (on && porf_performance_now() >= after) {
+      const unsigned t = (unsigned)porf_jv_type(value);
+      unsigned h = ((unsigned)site * 2654435761u) >> 16;
+      for (int n = 0; n < 65536; n++, h = (h + 1) & 65535u) {
+        if (sites[h] == 0) { sites[h] = (unsigned)site; masks[h] = 0; counts[h] = 0; }
+        if (sites[h] == (unsigned)site) { masks[h] |= 1u << (t == 1 ? 1 : t == 0 ? 0 : t == 2 ? 2 : t == 7 ? 3 : t == 72 ? 4 : t == 6 ? 5 : (t & 0x80) ? 6 : t >= 0x40 && t < 0x50 ? 7 : 8); counts[h]++; break; }
+      }
+      if ((++total & ((1u << 24) - 1)) == 0) {
+        // reads at sites that only ever gave numbers, only objects (incl. arrays, functions), anything else
+        unsigned long long num = 0, obj = 0, mixednum = 0, other = 0; unsigned nsites = 0, numsites = 0;
+        for (int i = 0; i < 65536; i++) {
+          if (sites[i] == 0 || counts[i] == 0) continue;
+          nsites++;
+          const unsigned m = masks[i];
+          if (m == (1u << 1)) { num += counts[i]; numsites++; }
+            else if ((m & ~((1u << 3) | (1u << 4) | (1u << 5))) == 0) obj += counts[i];
+            else if (m & (1u << 1)) mixednum += counts[i];
+            else other += counts[i];
+          counts[i] = 0; masks[i] = 0;
+        }
+        const double all = (double)(num + obj + mixednum + other);
+        fprintf(stderr, "porth: type profile, %u sites read (%u number-only): numbers only %.1f%%, objects only %.1f%%, numbers and others %.1f%%, other %.1f%%\n",
+          nsites, numsites, 100.0 * num / all, 100.0 * obj / all, 100.0 * mixednum / all, 100.0 * other / all);
+      }
+    }
+  }`;
+};

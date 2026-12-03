@@ -5201,7 +5201,14 @@ const icGet = (scope, obj, key, slot, inline) => {
   if (!inline) return builtinCall(scope, '__Porffor_object_get_ic', [ obj, JvPtr(key), slot ]);
   const o = reuse(scope, coerceValue(obj, T.jsval)), s = reuse(scope, slot);
   const [ value, type, hit ] = icHit(scope, o, s);
-  return Select(hit, Box(Load('f64', value, 8), Load('u8', type, 0)), builtinCall(scope, '__Porffor_object_get_ic', [ o, JvPtr(key), s ]));
+  const read = Select(hit, Box(Load('f64', value, 8), Load('u8', type, 0)), builtinCall(scope, '__Porffor_object_get_ic', [ o, JvPtr(key), s ]));
+  // PORF_TYPE_PROFILE=1 at compile time (training builds): each site's results recorded by type, keyed by its slot
+  if (process.env.PORF_TYPE_PROFILE && !globalThis.precompile) {
+    const res = reuse(scope, read);
+    exprStmt(scope, builtinCall(scope, '__Porffor_typeProfile', [ s, res ]));
+    return res;
+  }
+  return read;
 };
 const icSet = (scope, obj, key, value, slot, inline) => {
   if (!inline) return builtinCall(scope, '__Porffor_object_set_ic', [ obj, JvPtr(key), value, slot, Const(T.i32, scope.strict ? 1 : 0) ]);
