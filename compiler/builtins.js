@@ -730,6 +730,10 @@ return porf_box_num(copysign(nearbyint(a / ulp) * ulp, n));`, false)
       const result = Local('result', T.u64);
 
       return [
+        // PORF_RANDOM_SEED=<n>: mulberry32 from n instead, the same numbers a page gets from that generator written in JS
+        // (a benchmark's two runs, or a browser's and a build's, play the same game); its 32 bits land where
+        // __Math_random's 53 come from, so it returns exactly x / 2^32 as the JS one does
+        RawC('{ static int seeded = -1; static u32 st; if (seeded < 0) { const char* s = getenv("PORF_RANDOM_SEED"); seeded = s && *s; if (seeded) st = (u32)strtoul(s, NULL, 10); } if (seeded) { u32 t = (st += 0x6D2B79F5u); t = (t ^ (t >> 15)) * (t | 1u); t ^= t + (t ^ (t >> 7)) * (t | 61u); return (u64)(t ^ (t >> 14)) << 32; } }'),
         // seeded from the os on first use
         If(Bin('==', T.u64, Bin('|', T.u64, state0, state1), Const(T.u64, 0)), [
           RawC('if (getentropy(&state0, sizeof state0) || getentropy(&state1, sizeof state1)) abort(); state1 |= 1')
