@@ -4662,6 +4662,25 @@ ${st}void porf_gc_collect(int minor) {
   porf_gc_process_weakmaps();
   porf_gc_drain_mark_queue();
   { static int verify = -1; if (verify < 0) verify = getenv("PORF_GC_VERIFY") != NULL; if (verify && !minor) porf_gc_verify_marks(); }
+  // PORF_GC_WATCH=<block>[,<holder>] (diagnostic): each collection that frees the block, minor or full, and whether
+  // the holder (a block that should keep it) was marked in it
+  {
+    static int watching = -1; static u32 watch = 0, holder = 0; static int collection = 0;
+    if (watching < 0) { const char* s = getenv("PORF_GC_WATCH"); watching = s != NULL; if (s) { watch = (u32)strtoul(s, NULL, 10); const char* c = strchr(s, ','); if (c) holder = (u32)strtoul(c + 1, NULL, 10); } }
+    collection++;
+    if (watching && watch >= porf_heap_base && watch < porf_heap_top) {
+      const u32 g = porf_gc_gran(watch);
+      const int alloc = porf_gc_bit(PORF_GC_B_ALLOC, g) != 0u, mark = porf_gc_bit(PORF_GC_B_MARK, g) != 0u, young = porf_gc_bit(PORF_GC_B_YOUNG, g) != 0u;
+      if (alloc && !mark && (!minor || young)) {
+        fprintf(stderr, "porffor: gc watch: collection %d (%s) frees %u (kind %u, words %08x %08x)", collection, minor ? "minor" : "full", watch, (unsigned)porf_gc_kinds[g], *(u32*)(MEM + watch), *(u32*)(MEM + watch + 4));
+        if (holder >= porf_heap_base && holder < porf_heap_top) {
+          const u32 h = porf_gc_gran(holder);
+          fprintf(stderr, "; holder %u: alloc %d, marked %d, young %d, card %d", holder, porf_gc_bit(PORF_GC_B_ALLOC, h) != 0u, porf_gc_bit(PORF_GC_B_MARK, h) != 0u, porf_gc_bit(PORF_GC_B_YOUNG, h) != 0u, (int)porf_gc_cards[holder >> 9]);
+        }
+        fprintf(stderr, "\\n");
+      }
+    }
+  }
 
   u64 promoted = 0, live_bytes = 0;
   if (minor) {
