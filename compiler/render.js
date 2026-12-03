@@ -2555,7 +2555,9 @@ static u32* porf_gc_weakmaps = NULL;
 static i32 porf_gc_weakmaps_len = 0;
 static i32 porf_gc_weakmaps_cap = 0;
 
-struct porf_gc_mark_item { u32 body; i32 type; };
+struct porf_gc_mark_item { u32 body; i32 type; u32 from; i32 from_type; };
+// diagnostic: the block whose scan reached each queued one (1: the stack), for the closure env check
+static u32 porf_gc_holder = 0, porf_gc_scan_from = 0; static i32 porf_gc_holder_type = 0, porf_gc_scan_from_type = 0;
 static struct porf_gc_mark_item* porf_gc_mark_queue = NULL;
 static i32 porf_gc_mark_queue_len = 0;
 static i32 porf_gc_mark_queue_cap = 0;
@@ -3188,7 +3190,7 @@ static void porf_gc_enqueue_mark(i32 body, i32 type) {
     porf_gc_mark_queue = grown;
     porf_gc_mark_queue_cap = new_cap;
   }
-  porf_gc_mark_queue[porf_gc_mark_queue_len++] = (struct porf_gc_mark_item){ (u32)body, type };
+  porf_gc_mark_queue[porf_gc_mark_queue_len++] = (struct porf_gc_mark_item){ (u32)body, type, porf_gc_holder, porf_gc_holder_type };
 }
 
 static int porf_gc_mark_body(i32 body) {
@@ -3506,6 +3508,19 @@ static void porf_gc_scan_body(i32 body, i32 type) {
       const u32 parent = *(u32*)(MEM + body);
       if (parent != 0) porf_gc_mark_js((f64)parent, ${TYPES.__porffor_closureenv});
       const u32 count = *(u32*)(MEM + body + 4);
+      // an environment whose slots would run past its block: not one any more (diagnostic report, then stop)
+      if ((u64)body + 8u + (u64)count * 16u > (u64)porf_heap_top || (porf_gc_is_block_start(body) && 8u + (u64)count * 16u > porf_gc_block_size(body))) {
+        fprintf(stderr, "porffor: gc: closure env at %u with %u slots (block start %d, size %u, kind %u, young %d, minor %d, heap %u..%u)\\n",
+          (unsigned)body, (unsigned)count, porf_gc_is_block_start(body), porf_gc_is_block_start(body) ? porf_gc_block_size(body) : 0u,
+          (unsigned)porf_gc_kind(body), porf_gc_is_young(body), porf_gc_minor_mode, porf_heap_base, porf_heap_top);
+        { const u32 h = porf_gc_scan_from;
+          fprintf(stderr, "porffor: gc: reached from %u as type %d (1: the stack)", (unsigned)h, (int)porf_gc_scan_from_type);
+          if (h > 1u) fprintf(stderr, ": block start %d, size %u, kind %u, young %d, words %08x %08x %08x %08x",
+            porf_gc_is_block_start((i32)h), porf_gc_is_block_start((i32)h) ? porf_gc_block_size((i32)h) : 0u, (unsigned)porf_gc_kind((i32)h), porf_gc_is_young((i32)h),
+            *(u32*)(MEM + h), *(u32*)(MEM + h + 4), *(u32*)(MEM + h + 8), *(u32*)(MEM + h + 12));
+          fprintf(stderr, "\\n"); }
+        abort();
+      }
       for (u32 i = 0; i < count; i++) {
         const u32 slot = body + 8u + i * 16u;
         const u8 tag = *(u8*)(MEM + slot + 8);
@@ -3729,7 +3744,7 @@ static void porf_gc_mark_js_now(f64 value, i32 type) {
 #else
 #define porf_gc_prefetch(p) __builtin_prefetch(p)
 #endif
-struct porf_gc_ring_item { f64 value; i32 type; };
+struct porf_gc_ring_item { f64 value; i32 type; u32 from; i32 from_type; };
 static struct porf_gc_ring_item porf_gc_ring[PORF_GC_RING];
 static u32 porf_gc_ring_head = 0, porf_gc_ring_len = 0;
 static int porf_gc_prefetching = 0;
@@ -3747,22 +3762,26 @@ static void porf_gc_mark_js(f64 value, i32 type) {
   }
   if (porf_gc_ring_len == PORF_GC_RING) {
     const struct porf_gc_ring_item item = porf_gc_ring[porf_gc_ring_head];
-    porf_gc_ring[porf_gc_ring_head] = (struct porf_gc_ring_item){ value, type };
+    porf_gc_ring[porf_gc_ring_head] = (struct porf_gc_ring_item){ value, type, porf_gc_holder, porf_gc_holder_type };
     porf_gc_ring_head = (porf_gc_ring_head + 1u) & (PORF_GC_RING - 1u);
-    porf_gc_mark_js_now(item.value, item.type);
+    { const u32 h = porf_gc_holder; const i32 ht = porf_gc_holder_type; porf_gc_holder = item.from; porf_gc_holder_type = item.from_type;
+      porf_gc_mark_js_now(item.value, item.type); porf_gc_holder = h; porf_gc_holder_type = ht; }
     return;
   }
-  porf_gc_ring[(porf_gc_ring_head + porf_gc_ring_len++) & (PORF_GC_RING - 1u)] = (struct porf_gc_ring_item){ value, type };
+  porf_gc_ring[(porf_gc_ring_head + porf_gc_ring_len++) & (PORF_GC_RING - 1u)] = (struct porf_gc_ring_item){ value, type, porf_gc_holder, porf_gc_holder_type };
 }
 static void porf_gc_drain_mark_queue(void) {
   for (;;) {
     if (porf_gc_mark_queue_len > 0) {
       const struct porf_gc_mark_item item = porf_gc_mark_queue[--porf_gc_mark_queue_len];
+      porf_gc_scan_from = item.from; porf_gc_scan_from_type = item.from_type;
+      porf_gc_holder = item.body; porf_gc_holder_type = item.type;
       porf_gc_scan_body((i32)item.body, item.type);
     } else if (porf_gc_ring_len > 0) {
       const struct porf_gc_ring_item item = porf_gc_ring[porf_gc_ring_head];
       porf_gc_ring_head = (porf_gc_ring_head + 1u) & (PORF_GC_RING - 1u);
       porf_gc_ring_len--;
+      porf_gc_holder = item.from; porf_gc_holder_type = item.from_type;
       porf_gc_mark_js_now(item.value, item.type);
     } else break;
   }
@@ -4104,6 +4123,7 @@ static void porf_gc_cons_mark_block(i32 body) {
 }
 static void porf_gc_cons_candidate(u32 c) {
   if (c < porf_heap_base || c >= porf_heap_top) return;
+  porf_gc_holder = 1u; porf_gc_holder_type = 0;
   const u32 pg = c >> PORF_GC_SPAGE_SHIFT;
   const u8 k = porf_gc_page_kind[pg];
   u32 base;
@@ -4417,6 +4437,8 @@ static void porf_gc_clear_marks(u32 lo, u32 hi) {
 
 ${st}void porf_gc_collect(int minor) {
   if (porf_heap_base == 0) return;
+  // PORF_GC_NO_MINOR=1 (diagnostic): every collection a full one
+  { static int no_minor = -1; if (no_minor < 0) no_minor = getenv("PORF_GC_NO_MINOR") != NULL; if (no_minor) minor = 0; }
   memset(porf_str_builder_caps, 0, sizeof(porf_str_builder_caps));
   for (i32 ci = 0; ci < PORF_GC_NCLASSES; ci++) porf_gc_publish_window(ci);
   porf_gc_minor_mode = minor;
