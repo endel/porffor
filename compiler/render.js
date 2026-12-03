@@ -769,8 +769,16 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
         throw new Error(`render: unknown unary op ${op}`);
       }
 
-      case K.Select:
-        return [`${rx(node[N_A], P_LOR)} ? ${rx(node[N_B], P_TERNARY)} : ${rx(node[N_C], P_TERNARY)}`, P_TERNARY];
+      case K.Select: {
+        const cond = rx(node[N_A], P_LOR), a = rx(node[N_B], P_TERNARY), b = rx(node[N_C], P_TERNARY);
+        // an arm that calls out (a builtin, a shared dispatch: the generic path of a number check, an inline cache's
+        // miss) is the unlikely one: said so, the compiler lays the other out as the straight line
+        const calls = s => /\b(?:p_builtins___|p__main__23shared_)\w*\(/.test(s);
+        const ca = calls(a), cb = calls(b);
+        if (cb && !ca) return [`__builtin_expect(!!(${cond}), 1) ? ${a} : ${b}`, P_TERNARY];
+        if (ca && !cb) return [`__builtin_expect(!!(${cond}), 0) ? ${a} : ${b}`, P_TERNARY];
+        return [`${cond} ? ${a} : ${b}`, P_TERNARY];
+      }
 
       case K.Convert: {
         const to = node[N_TYPE], from = node[N_A], v = node[N_B], flags = node[N_C];
@@ -952,11 +960,32 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
         return;
 
       case K.If: {
-        emit(`${ind()}if (${rx(node[N_A], P_COMMA)}) {\n`);
-        depth++; renderStmts(node[N_B]); depth--;
-        if (node[N_C] && node[N_C].length) {
+        // each branch rendered first: one that calls out (a builtin, a shared dispatch) where the other does not is
+        // the unlikely one, as for selects (blocks too long to look through get no hint)
+        const capture = stmts => {
+          const saved = emitBuf;
+          emitBuf = [];
+          depth++; renderStmts(stmts); depth--;
+          const out = emitBuf.join('');
+          emitBuf = saved;
+          return out;
+        };
+        const cond = rx(node[N_A], P_COMMA);
+        const thenS = capture(node[N_B]);
+        const elseS = node[N_C] && node[N_C].length ? capture(node[N_C]) : null;
+        const calls = s => s.length < 4000 && /\b(?:p_builtins___|p__main__23shared_)\w*\(/.test(s);
+        const short = s => s == null || s.length < 4000;
+        let head = cond;
+        if (short(thenS) && short(elseS)) {
+          const ct = calls(thenS), ce = elseS != null && calls(elseS);
+          if (ce && !ct) head = `__builtin_expect(!!(${cond}), 1)`;
+            else if (ct && !ce) head = `__builtin_expect(!!(${cond}), 0)`;
+        }
+        emit(`${ind()}if (${head}) {\n`);
+        emit(thenS);
+        if (elseS != null) {
           emit(`${ind()}} else {\n`);
-          depth++; renderStmts(node[N_C]); depth--;
+          emit(elseS);
         }
         emit(`${ind()}}\n`);
         return;
