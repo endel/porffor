@@ -3702,7 +3702,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       const key = reuse(scope, keyOf());
       const set = value => {
         if (hash == null) return builtinCall(scope, setBuiltin, [ obj, key, value ]);
-        if (Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object)) return icSet(scope, obj, key, value, icSlot(scope), object.type === 'ThisExpression');
+        if (Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object)) return icSet(scope, obj, key, value, icSlot(scope), true);
         return builtinCall(scope, setBuiltin + '_withHash', [ obj, key, value, Const(T.i32, hash) ]);
       };
       const cached = hash != null && Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object);
@@ -3740,13 +3740,13 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       return builtinCall(scope, '__Porffor_typedArray_setIndex', [ obj, prop, v ]);
     };
 
-    // unknown receivers inline only Uint8Array (Buffer), other typed arrays share one call
+    // unknown receivers inline every typed array of numbers (a game's vertex and record buffers: Float32Array,
+    // Uint16Array, Int8Array... as views of one buffer), the BigInt ones share one call
     const indexedMemberSetBC = [
       [ TYPES.array, arraySet ],
       ...(sharesTypedArrays(scope, objectKnown) ? [
-        [ TYPES.uint8array, taSet(TYPES.uint8array) ],
-        [ TYPES.float32array, taSet(TYPES.float32array) ],
-        [ TYPED_ARRAY_TYPES.filter(t => t !== TYPES.uint8array && t !== TYPES.float32array), taSetCall ]
+        ...numberTypedArrays.map(t => [ t, taSet(t) ]),
+        [ TYPED_ARRAY_TYPES.filter(t => !numberTypedArrays.includes(t)), taSetCall ]
       ] : TYPED_ARRAY_TYPES.map(t => [ t, taSet(t) ]))
     ];
 
@@ -3783,8 +3783,13 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, ot, Const(T.i32, TYPES.array)), JvIsNum(k)), () => {
         const { idx, valid } = denseArrayIndexKey(scope, k);
         emitIf(scope, valid, () => stmt(scope, ArrSet(reuse(scope, JvPtr(o)), idx, v)), shared);
-      }, () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, ot, Const(T.i32, TYPES.float32array)), JvIsNum(k)),
-        () => typedArraySet(scope, o, k, TYPES.float32array, v), shared));
+      }, () => {
+        // typed arrays of numbers inline too (Float32Array first: a game's vertices), each a compare on the type
+        const order = [ TYPES.float32array, ...numberTypedArrays.filter(x => x !== TYPES.float32array) ];
+        const next = n => n === order.length ? shared() : emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, ot, Const(T.i32, order[n])), JvIsNum(k)),
+          () => typedArraySet(scope, o, k, order[n], v), () => next(n + 1));
+        next(0);
+      });
       return valueUnused ? valUndefined() : v;
     }
 
@@ -4074,7 +4079,9 @@ const generateUpdate = (scope, decl, valueUnused = false) => {
     // ToNumeric, then step by 1n for bigints
     const old = tmp(scope, T.jsval);
     tmpName = old[N_A];
-    assign(scope, old, coerceValue(generate(scope, { type: 'CallExpression', callee: identNode('__ecma262_ToNumeric'), arguments: [ target ] }), T.jsval));
+    // a number is its own ToNumeric: the call only for anything else
+    const value = reuse(scope, coerceValue(generate(scope, target), T.jsval));
+    assign(scope, old, Select(JvIsNum(value), value, coerceValue(builtinCall(scope, '__ecma262_ToNumeric', [ value ]), T.jsval)));
     one = {
       type: 'ConditionalExpression',
       test: { type: 'BinaryExpression', operator: '===', left: { type: 'UnaryExpression', operator: 'typeof', prefix: true, argument: identNode(tmpName) }, right: { type: 'Literal', value: 'bigint' } },
@@ -4971,6 +4978,9 @@ const typedArrayElements = {
   [TYPES.biguint64array]: [ 'i64', 8, false ]
 };
 
+// typed arrays whose elements are numbers, inlined at sites that do not know the receiver's type
+const numberTypedArrays = TYPED_ARRAY_TYPES.filter(t => typedArrayElements[t] != null && typedArrayElements[t][0] !== 'i64');
+
 const typedArrayElementAddr = (obj, idx, size) =>
   Bin('+', T.u32, Load('u32', JvPtr(obj), 4), size === 1 ? idx : Bin('*', T.u32, idx, Const(T.u32, size)));
 
@@ -5472,11 +5482,10 @@ const generateMember = (scope, decl, objValue = null) => {
       return res;
     } ],
     [ [ TYPES.string, TYPES.bytestring ], () => builtinCall(scope, '__Porffor_string_get', [ obj, prop ]) ],
-    // unknown receivers inline only Uint8Array (Buffer), other typed arrays share one call
+    // unknown receivers inline every typed array of numbers, the BigInt ones share one call
     ...(sharesTypedArrays(scope, known) ? [
-      [ TYPES.uint8array, () => typedArrayGet(scope, obj, prop, TYPES.uint8array) ],
-      [ TYPES.float32array, () => typedArrayGet(scope, obj, prop, TYPES.float32array) ],
-      [ TYPED_ARRAY_TYPES.filter(t => t !== TYPES.uint8array && t !== TYPES.float32array), () => builtinCall(scope, '__Porffor_typedArray_getIndex', [ obj, prop ]) ]
+      ...numberTypedArrays.map(t => [ t, () => typedArrayGet(scope, obj, prop, t) ]),
+      [ TYPED_ARRAY_TYPES.filter(t => !numberTypedArrays.includes(t)), () => builtinCall(scope, '__Porffor_typedArray_getIndex', [ obj, prop ]) ]
     ] : TYPED_ARRAY_TYPES.map(t => [ t, () => typedArrayGet(scope, obj, prop, t) ])),
     ...genericMemberGetBC
   ];
