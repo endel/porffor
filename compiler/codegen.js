@@ -10,7 +10,7 @@ import {
 } from './ir.js';
 import { BuiltinFuncs, BuiltinVars, InlineCalls, fullPrototypes } from './builtins.js';
 import { TYPES, TYPE_FLAGS, TYPE_NAMES, TYPED_ARRAY_TYPES, ITERATOR_TYPES } from './types.js';
-import semantic, { knownValue, unknownValue, storageInt } from './semantic.js';
+import semantic, { knownValue, unknownValue, storageInt, numberMathName } from './semantic.js';
 import parse from './parse.js';
 import { patternNames } from './modules.js';
 import temporalPolyfillSource from './intl/temporal.js';
@@ -6576,6 +6576,13 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
   funcs.push(func);
   funcsByIndex[func.index] = func;
 
+  // found to return only numbers and only called directly (inferDirectCallParamTypes): an f64 comes back
+  if (decl._directReturnType === TYPES.number && !(typedInput && decl.returnType) && !func.generator && !func.async && process.env.PORF_NO_RETURN_TYPES == null) {
+    func.retType = T.f64;
+    func.constr = false;
+    typeUsed(func, TYPES.number);
+    func.returnType = TYPES.number;
+  }
   if (typedInput && decl.returnType) {
     // unwrap Promise<T> for async functions
     const { type, types, irType } = extractTypeAnnotation(decl.returnType, func.async && !func.generator);
@@ -6732,6 +6739,13 @@ const generateBlock = (scope, decl) => {
 const staticDirectArgType = node => {
   if (!node) return null;
   if (typeof node._type === 'number') return node._type;
+  if (node.type === 'CallExpression' && !node.optional && node.callee.type === 'Identifier') {
+    // Math's functions (the parser made them __Math_x where Math is the global), and functions found to return numbers
+    if (node.callee.name.startsWith('__Math_') && !node.callee._resolvedVariable) return numberMathName(node.callee.name.slice(7)) ? TYPES.number : null;
+    const fn = node.callee._resolvedVariable?.node;
+    const decl = fn?.type === 'FunctionDeclaration' ? fn : fn?._declarator?.init;
+    return decl?._directReturnType ?? null;
+  }
   if (node.type === 'Literal') {
     if (node.bigint != null) return TYPES.bigint;
     if (node.value === null) return TYPES.object;
@@ -6817,6 +6831,16 @@ const inferDirectCallParamTypes = root => {
         }
         if (valid && inferred != null) {
           param._directInferredType = inferred;
+          changed = true;
+        }
+      }
+      // every return a number and the end never reached: its callers get an f64, not a boxed value
+      if (decl._directReturnType == null && !decl.generator && !decl.async) {
+        const body = decl.body;
+        const numbers = body?.type !== 'BlockStatement' ? staticDirectArgType(body) === TYPES.number
+          : body.body.at(-1)?.type === 'ReturnStatement' && (decl._returnNodes ?? []).every(r => r.argument && staticDirectArgType(r.argument) === TYPES.number);
+        if (numbers) {
+          decl._directReturnType = TYPES.number;
           changed = true;
         }
       }

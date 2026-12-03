@@ -157,6 +157,38 @@ const undefinedCheckTarget = (left, right) => {
   if (right?.type === 'Identifier' && left?.type === 'Identifier' && left.name === 'undefined') return right;
 };
 
+// Math's functions return a number whatever they are given (a BigInt argument throws), and calls to them compile to
+// porffor's own builtins: a local written only from them and other numbers can live in an f64. Not where a binding
+// named Math (or Number...) shadows the global
+const numberMath = new Set([ 'abs', 'acos', 'acosh', 'asin', 'asinh', 'atan', 'atan2', 'atanh', 'cbrt', 'ceil', 'clz32', 'cos', 'cosh',
+  'exp', 'expm1', 'floor', 'fround', 'f16round', 'hypot', 'imul', 'log', 'log10', 'log1p', 'log2', 'max', 'min', 'pow', 'random', 'round',
+  'sign', 'sin', 'sinh', 'sqrt', 'tan', 'tanh', 'trunc' ]);
+export const numberMathName = name => numberMath.has(name);
+const numberFunctions = new Set([ 'Number', 'parseInt', 'parseFloat', '__Number', '__parseInt', '__parseFloat' ]);
+const mathCallName = node => {
+  if (node.type !== 'CallExpression' || node.optional) return null;
+  const c = node.callee;
+  // the parser has made Math.x(...) a call to the builtin __Math_x by now, where Math is the global
+  if (c.type === 'Identifier') return c.name.startsWith('__Math_') && !resolveVariable(c.name) ? c.name.slice(7) : null;
+  if (c.type !== 'MemberExpression' || c.computed || c.optional || c.object.type !== 'Identifier' || c.object.name !== 'Math' || c.property.type !== 'Identifier') return null;
+  return resolveVariable('Math') ? null : c.property.name;
+};
+// a function declaration (or a const arrow) whose analysis found every return a number and its end never reached
+const returnsNumber = node => {
+  if (node.type !== 'CallExpression' || node.optional || node.callee.type !== 'Identifier') return false;
+  const variable = node.callee._resolvedVariable ?? resolveVariable(node.callee.name);
+  const fn = variable?.node;
+  if (fn?.type === 'FunctionDeclaration') return fn._semReturnsNumber === true && !fn._reassigned;
+  const init = fn?._declarator?.init;
+  return variable?.kind === 'const' && (init?.type === 'ArrowFunctionExpression' || init?.type === 'FunctionExpression') && init._semReturnsNumber === true;
+};
+const numberCall = node => {
+  if (returnsNumber(node)) return true;
+  const name = mathCallName(node);
+  if (name != null) return numberMath.has(name);
+  return node.type === 'CallExpression' && !node.optional && node.callee.type === 'Identifier' && numberFunctions.has(node.callee.name) && !resolveVariable(node.callee.name);
+};
+
 const storageExpressionType = node => {
   if (!node) return null;
   if (node._type != null) return typeof node._type === 'number' ? node._type : null;
@@ -208,6 +240,7 @@ const storageExpressionType = node => {
   }
 
   if (node.type === 'SequenceExpression') return storageExpressionType(node.expressions.at(-1));
+  if (node.type === 'CallExpression' && numberCall(node)) return TYPES.number;
   if (node.type === 'TemplateLiteral') return TYPES.bytestring;
   if (node.type === 'ObjectExpression') return TYPES.object;
   if (node.type === 'ArrayExpression') return TYPES.array;
@@ -232,6 +265,8 @@ const storageExpressionInt = (node, deps) => {
     return op === '' ? storageExpressionInt(node.right, deps) : [ '|', '&', '^', '<<', '>>' ].includes(op);
   }
   if (node.type === 'SequenceExpression') return storageExpressionInt(node.expressions.at(-1), deps);
+  // an int32 whatever the arguments
+  if (node.type === 'CallExpression') { const name = mathCallName(node); return name === 'imul' || name === 'clz32'; }
   return false;
 };
 
@@ -676,6 +711,11 @@ const annotate = (node, parent = null, key = null) => {
     }
   }
 
+  if (node.type === 'ReturnStatement') {
+    const func = scopes[scopes.lastFuncs.at(-1)];
+    if (func) (func._returnNodes ??= []).push(node);
+  }
+
   switch (node.type) {
     case 'FunctionDeclaration':
     case 'FunctionExpression':
@@ -695,6 +735,12 @@ const annotate = (node, parent = null, key = null) => {
       paramsFunc = null;
       annotate(node.body, node, 'body');
       paramsFunc = previousParamsFunc;
+      // every return a number and the end never reached: calls to it are numbers (as its locals are typed, here)
+      if (!node.generator && !node.async) {
+        const body = node.body;
+        node._semReturnsNumber = body.type !== 'BlockStatement' ? storageExpressionType(body) === TYPES.number
+          : body.body.at(-1)?.type === 'ReturnStatement' && (node._returnNodes ?? []).every(r => r.argument && storageExpressionType(r.argument) === TYPES.number);
+      }
       scopes.pop();
       scopes.lastFuncs.pop();
       return;
