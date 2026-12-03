@@ -4469,6 +4469,61 @@ static void porf_gc_clear_marks(u32 lo, u32 hi) {
     porf_gc_meta[(((w >> 3) << 5) | ((w & 7u) << 2)) + PORF_GC_B_MARK] = 0;
 }
 
+// PORF_GC_VERIFY=1 (diagnostic): after a full collection's marking, every marked object's and array's references
+// into the heap must be marked too; the first that is not is reported (holder, key, referent) and the program stops
+static int porf_gc_verify_count = 0;
+static void porf_gc_verify_ref(u32 holder, const char* what, u32 i, f64 value, i32 type) {
+  if (!porf_gc_type_can_reference(type)) return;
+  const i32 vb = porf_gc_value_body(value, type);
+  if (!porf_gc_in_heap(vb) || !porf_gc_is_block_start(vb) || porf_gc_is_marked_js(value, type)) return;
+  fprintf(stderr, "porffor: gc verify (full collection %d): %s at %u (young %d), slot %u, holds type %d at %u, unmarked (young %d, kind %u)",
+    porf_gc_verify_count, what, holder, porf_gc_is_young((i32)holder), i, (int)type, (unsigned)vb, porf_gc_is_young(vb), (unsigned)porf_gc_kinds[porf_gc_gran(vb)]);
+  if (*(u16*)(MEM + holder + 6) != 0 && what[0] == 'o') {
+    PORF_CC i32 p_builtins___Porffor_object_shapeDescriptors(i32);
+    const u32 desc = (u32)p_builtins___Porffor_object_shapeDescriptors((i32)*(u16*)(MEM + holder + 6));
+    const u32 count = desc ? *(u32*)(MEM + desc) : 0u;
+    fprintf(stderr, "; keys:");
+    for (u32 k = 0; k < count && k < 40u; k++) {
+      const u32 key = *(u32*)(MEM + desc + 8u + k * 12u);
+      const u32 kp = *(u32*)(MEM + desc + 8u + k * 12u + 4u);
+      (void)key;
+      if (*(u8*)(MEM + desc + 8u + k * 12u + 9u) == ${TYPES.bytestring} && kp) fprintf(stderr, " %s%.*s", k == i ? "*" : "", (int)(*(u32*)(MEM + kp) < 40u ? *(u32*)(MEM + kp) : 40u), (const char*)(MEM + kp + 4));
+    }
+  }
+  fprintf(stderr, "\\n");
+  abort();
+}
+static void porf_gc_verify_marks(void) {
+  porf_gc_verify_count++;
+  for (u32 g = porf_gc_gran(porf_heap_base); g < porf_gc_gran(porf_heap_top); g++) {
+    if (porf_gc_bit(PORF_GC_B_ALLOC, g) == 0u || porf_gc_bit(PORF_GC_B_MARK, g) == 0u) continue;
+    const u32 body = g << 4;
+    const u8 kind = porf_gc_kinds[g];
+    if (kind == ${TYPES.object}) {
+      if (!porf_gc_object_shape_valid((i32)body)) continue;
+      const u32 size = *(u16*)(MEM + body), entries = *(u32*)(MEM + body + 12);
+      if (entries == 0) continue;
+      if (*(u16*)(MEM + body + 6) != 0) {
+        for (u32 i = 0; i < size; i++) {
+          const u32 at = entries + (i >> 3) * 72u;
+          porf_gc_verify_ref(body, "object", i, *(f64*)(MEM + at + 8u + (i & 7u) * 8u), *(u8*)(MEM + at + (i & 7u)));
+        }
+      } else {
+        for (u32 i = 0; i < size; i++) porf_gc_verify_ref(body, "dictionary", i, *(f64*)(MEM + entries + i * 20u + 8u), *(u8*)(MEM + entries + i * 20u + 17u));
+      }
+    } else if (kind == ${TYPES.array}) {
+      const i32 len = PORF_ARR_LEN(body), cap = PORF_ARR_CAP(body);
+      const u32 ent = PORF_ARR_ENT(body);
+      for (i32 i = 0; i < len && i < cap; i++) {
+        const jsbits b = *(jsbits*)(MEM + ent + ((u64)i << 3));
+        if (b == 0) continue;
+        const jsval v = porf_unpack(b);
+        porf_gc_verify_ref(body, "array", (u32)i, v.val, v.type);
+      }
+    }
+  }
+}
+
 ${st}void porf_gc_collect(int minor) {
   if (porf_heap_base == 0) return;
   // PORF_GC_NO_MINOR=1 (diagnostic): every collection a full one
@@ -4509,6 +4564,7 @@ ${st}void porf_gc_collect(int minor) {
   porf_gc_holder = 7u; porf_gc_holder_type = 0;
   porf_gc_process_weakmaps();
   porf_gc_drain_mark_queue();
+  { static int verify = -1; if (verify < 0) verify = getenv("PORF_GC_VERIFY") != NULL; if (verify && !minor) porf_gc_verify_marks(); }
 
   u64 promoted = 0, live_bytes = 0;
   if (minor) {
