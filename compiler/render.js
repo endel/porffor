@@ -4605,7 +4605,13 @@ static void porf_gc_verify_marks(void) {
       if (*(u16*)(MEM + body + 6) != 0) {
         for (u32 i = 0; i < size; i++) {
           const u32 at = entries + (i >> 3) * 72u;
-          porf_gc_verify_ref(body, "object", i, *(f64*)(MEM + at + 8u + (i & 7u) * 8u), *(u8*)(MEM + at + (i & 7u)));
+          const u8 type = *(u8*)(MEM + at + (i & 7u));
+          // an accessor (type 255): its getter and setter, each a function
+          if (type == 255u) {
+            const u32 get = *(u32*)(MEM + at + 8u + (i & 7u) * 8u), set = *(u32*)(MEM + at + 8u + (i & 7u) * 8u + 4u);
+            if (get != 0u) porf_gc_verify_ref(body, "object", i, (f64)get, ${TYPES.function});
+            if (set != 0u) porf_gc_verify_ref(body, "object", i, (f64)set, ${TYPES.function});
+          } else porf_gc_verify_ref(body, "object", i, *(f64*)(MEM + at + 8u + (i & 7u) * 8u), type);
         }
       } else {
         for (u32 i = 0; i < size; i++) porf_gc_verify_ref(body, "dictionary", i, *(f64*)(MEM + entries + i * 20u + 8u), *(u8*)(MEM + entries + i * 20u + 17u));
