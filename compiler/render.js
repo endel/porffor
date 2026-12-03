@@ -3565,6 +3565,17 @@ static void porf_gc_scan_body(i32 body, i32 type) {
       break;
     case ${TYPES.function}: {
       const i32 env = *(u32*)(MEM + body + 4);
+      // diagnostic: a function whose env's block was not made (or last reached) as an env: report who holds the function
+      if (env != 0 && porf_gc_in_heap(env) && porf_gc_is_block_start(env) && porf_gc_kinds[porf_gc_gran(env)] != ${TYPES.__porffor_closureenv}) {
+        const u32 h = porf_gc_scan_from;
+        fprintf(stderr, "porffor: gc: function at %u (index %u) has env %u whose block is kind %u (young %d); held by %u as type %d",
+          (unsigned)body, *(u32*)(MEM + body), (unsigned)env, (unsigned)porf_gc_kinds[porf_gc_gran(env)], porf_gc_is_young(env), (unsigned)h, (int)porf_gc_scan_from_type);
+        if (h > 7u) fprintf(stderr, ": block start %d, size %u, kind %u, young %d, words %08x %08x %08x %08x %08x %08x",
+          porf_gc_is_block_start((i32)h), porf_gc_is_block_start((i32)h) ? porf_gc_block_size((i32)h) : 0u, (unsigned)porf_gc_kind((i32)h), porf_gc_is_young((i32)h),
+          *(u32*)(MEM + h), *(u32*)(MEM + h + 4), *(u32*)(MEM + h + 8), *(u32*)(MEM + h + 12), *(u32*)(MEM + h + 16), *(u32*)(MEM + h + 20));
+        fprintf(stderr, " (minor %d)\\n", porf_gc_minor_mode);
+        abort();
+      }
       if (env != 0) porf_gc_mark_js((f64)env, ${TYPES.__porffor_closureenv});
       break;
     }
@@ -4171,6 +4182,7 @@ static void porf_gc_mark_cons_roots(void) {
 // array entries take per-slot cards (porf_arr_set), object entries their owner's
 static void porf_gc_scan_card_object(u32 base, u32 from, u32 to) {
   const u8 kind = porf_gc_kinds[porf_gc_gran(base)];
+  porf_gc_holder = base; porf_gc_holder_type = kind;
   if (kind == PORF_GC_KIND_ARRAY_ENTRIES) {
     const u32 bs = porf_gc_block_size((i32)base);
     u32 lo = from > base ? from : base;
@@ -4457,15 +4469,22 @@ ${st}void porf_gc_collect(int minor) {
   porf_gc_mark_queue_len = 0;
   porf_gc_weakmaps_len = 0;
   porf_gc_boxed_marks_len = 0;
+  // diagnostic holders: 3 native roots, 1 the stack, 4 the exception, 2 globals, 5 cards, 6 raw globals, 7 weak maps
+  porf_gc_holder = 3u; porf_gc_holder_type = 0;
   porf_gc_mark_native_roots();
   porf_gc_mark_cons_roots();
+  porf_gc_holder = 4u; porf_gc_holder_type = 0;
   porf_gc_mark_js(porf_exception.val, porf_exception.type);
   porf_gc_mark_js(porf_iter_open.val, porf_iter_open.type);
+  porf_gc_holder = 2u; porf_gc_holder_type = 0;
   porf_gc_mark_global_roots();
   porf_gc_drain_mark_queue();
+  porf_gc_holder = 5u; porf_gc_holder_type = 0;
   if (minor) porf_gc_scan_cards();
+  porf_gc_holder = 6u; porf_gc_holder_type = 0;
   porf_gc_mark_global_raw_roots();
   porf_gc_drain_mark_queue();
+  porf_gc_holder = 7u; porf_gc_holder_type = 0;
   porf_gc_process_weakmaps();
   porf_gc_drain_mark_queue();
 
