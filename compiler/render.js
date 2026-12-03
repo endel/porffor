@@ -3574,6 +3574,26 @@ static void porf_gc_scan_body(i32 body, i32 type) {
           porf_gc_is_block_start((i32)h), porf_gc_is_block_start((i32)h) ? porf_gc_block_size((i32)h) : 0u, (unsigned)porf_gc_kind((i32)h), porf_gc_is_young((i32)h),
           *(u32*)(MEM + h), *(u32*)(MEM + h + 4), *(u32*)(MEM + h + 8), *(u32*)(MEM + h + 12), *(u32*)(MEM + h + 16), *(u32*)(MEM + h + 20));
         fprintf(stderr, " (minor %d)\\n", porf_gc_minor_mode);
+        // a shaped object holding it: its keys, the one whose value is this function marked
+        if (h > 7u && porf_gc_scan_from_type == ${TYPES.object} && *(u16*)(MEM + h + 6) != 0) {
+          PORF_CC i32 p_builtins___Porffor_object_shapeDescriptors(i32);
+          const u32 shape = *(u16*)(MEM + h + 6), size = *(u16*)(MEM + h), values = *(u32*)(MEM + h + 12);
+          const u32 desc = (u32)p_builtins___Porffor_object_shapeDescriptors((i32)shape);
+          const u32 count = desc ? *(u32*)(MEM + desc) : 0u;
+          fprintf(stderr, "porffor: gc: holder shape %u, %u keys:", shape, count);
+          for (u32 i = 0; i < count && i < 40u; i++) {
+            const u32 d = desc + 8u + i * 12u, key = *(u32*)(MEM + d + 4), ktype = *(u8*)(MEM + d + 9);
+            const u32 len = key ? *(u32*)(MEM + key) : 0u;
+            int mine = 0;
+            if (i < size) {
+              const u32 at = values + (i >> 3) * 72u;
+              mine = *(u8*)(MEM + at + (i & 7u)) == ${TYPES.function} && (u32)*(f64*)(MEM + at + 8u + (i & 7u) * 8u) == (u32)body;
+            }
+            if (ktype == ${TYPES.bytestring}) fprintf(stderr, " %s%.*s", mine ? "*" : "", (int)(len < 40u ? len : 40u), (const char*)(MEM + key + 4));
+              else fprintf(stderr, " %s(key type %u)", mine ? "*" : "", ktype);
+          }
+          fprintf(stderr, "\\n");
+        }
         abort();
       }
       if (env != 0) porf_gc_mark_js((f64)env, ${TYPES.__porffor_closureenv});
@@ -4420,6 +4440,8 @@ static void porf_gc_cycle(i64 allocated) {
   const u32 cap = porf_gc_last_live_bytes >= 8388608ull ? 33554432u : near_live < 8388608ull ? (u32)near_live : 8388608u;
   if (ms < 50 && porf_gc_nursery_bytes * 2u <= cap) porf_gc_nursery_bytes <<= 1;
     else if ((ms > 1000 || porf_gc_nursery_bytes > cap) && porf_gc_nursery_bytes > 1048576u) porf_gc_nursery_bytes >>= 1;
+  // PORF_GC_NURSERY=<bytes> (diagnostic): a fixed nursery, small to collect often
+  { static i64 fixed = -1; if (fixed < 0) { const char* s = getenv("PORF_GC_NURSERY"); fixed = s ? atoll(s) : 0; } if (fixed > 0) porf_gc_nursery_bytes = (u32)fixed; }
   // only full gcs while the heap is small or most allocations survive
   const int full = porf_gc_last_live_bytes < 8388608ull || porf_gc_survival > 50;
   porf_gc_collect(!full);
