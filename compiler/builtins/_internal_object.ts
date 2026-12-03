@@ -1537,6 +1537,20 @@ export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => 
       return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
     }
 
+    // a site seeing more shapes than its words hold (records made from one literal and a spread of another): the
+    // shared cache has the key's own slot by shape, under the hash the site keeps, a data slot read here
+    const hash: i32 = Porffor.IR.loadI32(slot, 80);
+    if (Porffor.fastAnd(hash != 0, icMega != 0, shape != 0)) {
+      const m: i32 = icMega + (__Porffor_object_hashAvalanche(hash ^ (shape << 15)) & 4095) * 20;
+      if (Porffor.fastAnd(Porffor.IR.loadI32(m, 0) == shape, Porffor.IR.loadI32(m, 16) == key, Porffor.IR.loadI32(m, 12) == -2)) {
+        const i: i32 = Porffor.IR.loadI32(m, 8) & 0xffff;
+        if ((Porffor.IR.loadU8(__Porffor_object_shapeDescriptors(shape) + 8 + i * 12, 8) & 0b0001) == 0) {
+          const values: i32 = Porffor.IR.loadI32(_obj, 12);
+          return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
+        }
+      }
+    }
+
     let p: i32 = slot + 16;
     if (Porffor.IR.loadI32(p, 0) != shape) {
       p = slot + 32;
@@ -1637,8 +1651,11 @@ export const __Porffor_object_get_icSlow = (_obj: any, key: any, slot: i32): any
         const i: i32 = word & 0xffff;
         if (i >= size) continue;
         const d: i32 = desc + 8 + i * 12;
-        if (Porffor.fastAnd(Porffor.IR.loadI32(d, 0) == hash, (Porffor.IR.loadU8(d, 8) & 0b0001) == 0))
+        if (Porffor.fastAnd(Porffor.IR.loadI32(d, 0) == hash, (Porffor.IR.loadU8(d, 8) & 0b0001) == 0)) {
+          // kept in the shared cache too, which get_ic reads before coming here again
+          if (tag == 0) __Porffor_object_icStoreMega(shape, hash, Porffor.IR.ptr(key), 0, i, -2);
           return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
+        }
       }
     }
   }
