@@ -381,6 +381,10 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
   const dynCallParams = n => [ 'jsval fn', 'jsval thisv', ...dynRegs(n) ].join(', ');
   const dynThunkParams = [ 'u64 ra', 'jsval thisv', ...dynRegs() ].join(', ');
   let usesDynReg = false;
+  // dynamic calls with more arguments than registers: through a table of thunks that unpack their array for one
+  // function each (porf_callW), not porf_call_dynamic, whose porf_invoke switches over every signature at one jump
+  let usesDynWide = false;
+  const dynWideThunkParams = 'u64 ra, jsval thisv, jsbits* argv';
 
   let usesMath = false;
   let usesCoro = false;
@@ -873,6 +877,10 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
         }
         const argv = args.length === 0 ? '(jsbits[]){JV_UNDEFINED_BITS}'
           : `(jsbits[]){ ${args.map(packArg).join(', ')} }`;
+        if (!newTarget) {
+          usesDynReg = usesDynWide = true;
+          return [`porf_callW(${rx(node[N_A], P_COMMA)}, ${rx(node[N_B], P_COMMA)}, ${args.length}, ${argv})`, P_POSTFIX];
+        }
         return [`porf_call_dynamic(${rx(node[N_A], P_COMMA)}, ${rx(node[N_B], P_COMMA)}, ${newt}, ${args.length}, ${argv})`, P_POSTFIX];
       }
 
@@ -1792,6 +1800,7 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
   ];
   // split, the header gets their inline definitions with the thunk table
   if (usesDynReg && !split) for (let n = 0; n <= DYN_REGS; n++) linkProtos.push(`static inline PORF_CC jsval porf_call${n}(${dynCallParams(n)});\n`);
+  if (usesDynWide && !split) linkProtos.push(`static inline jsval porf_callW(jsval fn, jsval thisv, i32 argc, jsbits* argv);\n`);
   if (usesSyncAsync) linkProtos.push(`${st}jsval porf_async_call_sync(u32 idx, jsval callee, u32 env, jsval thisv, jsval newtv, i32 argc, jsbits* argv);\n`);
   if (usesCoro) {
     // coroutine entry points called from user code / builtins above their definitions
@@ -1921,6 +1930,48 @@ ${st}PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
     emit(`${st}${tableDecl} = {\n  ${entries.join(',\n  ')}\n};\n\n`);
     emit(`${st}PORF_NOINLINE PORF_CC jsval porf_thk(${dynThunkParams}) {\n  return porf_thk_table[*(u32*)(MEM + (u32)ra)](${thunkArgs});\n}\n\n`);
 
+    // wide calls (more arguments than registers, argc in ra's high half): a function with more parameters than
+    // registers unpacks the array in a thunk of its own; one with fewer takes its register thunk's first arguments
+    // (the rest it would not see); any other (rest parameters, arguments, coroutines) the full path
+    let wideTableDecl = null;
+    if (usesDynWide) {
+      emit(`${st}PORF_CC jsval porf_thkw_slow(${dynWideThunkParams}) {
+  return porf_call_dynamic(porf_box((f64)(u32)ra, ${TYPES.function}), thisv, JV_UNDEFINED, (i32)(ra >> 32), argv);
+}
+${st}PORF_CC jsval porf_thkw_regs(${dynWideThunkParams}) {
+  return porf_thk_table[*(u32*)(MEM + (u32)ra)](ra, thisv, ${dynRegs().map((_, j) => `porf_unpack(argv[${j}])`).join(', ')});
+}
+${st}PORF_CC jsval porf_thkw_bad(${dynWideThunkParams}) {
+  (void)ra; (void)thisv; (void)argv;
+  porf_unreachable("uncompiled function");
+  return JV_UNDEFINED;
+}
+`);
+      const wideEntries = entries.map(e => e === 'porf_thk_bad' ? 'porf_thkw_bad' : e === 'porf_thk_slow' ? 'porf_thkw_slow' : 'porf_thkw_regs');
+      const wide = [];
+      for (const [ i ] of thunked) {
+        const f = linkFuncs[i];
+        // (a wide call is never a construct: new.target is undefined, as in the register thunks)
+        if (f.params.filter(p => p.name[0] !== '#').length <= DYN_REGS) continue;
+        const body = dynInvokeCall(f, {
+          env: '(*(u32*)(MEM + (u32)ra + 4))',
+          thisv: 'thisv',
+          callee: `porf_box((f64)(u32)ra, ${TYPES.function})`,
+          newtv: 'JV_UNDEFINED',
+          arg: j => `((i32)(ra >> 32) > ${j} ? porf_unpack(argv[${j}]) : JV_UNDEFINED)`
+        });
+        const sym = split ? `${fnSym(f)}_thkw` : `porf_thkw_${i}`;
+        if (split) cur = partsOf(unitOf(f));
+        emit(`${st}PORF_CC jsval ${sym}(${dynWideThunkParams}) { (void)ra; (void)thisv; (void)argv; ${body} }\n`);
+        if (split) cur = partsOf('main');
+        wide.push([ i, sym ]);
+        wideEntries[i] = sym;
+      }
+      if (split) for (const [ , sym ] of wide) emit(`PORF_CC jsval ${sym}(${dynWideThunkParams});\n`);
+      wideTableDecl = `jsval (PORF_CC *const porf_thkw_table[${linkFuncs.length}])(${dynWideThunkParams})`;
+      emit(`${st}${wideTableDecl} = {\n  ${wideEntries.join(',\n  ')}\n};\n\n`);
+    }
+
     // calling what is not a function: a proxy, else a TypeError
     const notFnParams = [ 'jsval fn', 'jsval thisv', 'i32 n', ...dynRegs() ].join(', ');
     emit(`${st}PORF_NOINLINE PORF_CC jsval porf_call_notfn(${notFnParams}) {
@@ -1946,8 +1997,16 @@ ${st}PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
 }
 `);
     }
+    if (usesDynWide) callDefs.push(`static inline __attribute__((always_inline)) jsval porf_callW(jsval fn, jsval thisv, i32 argc, jsbits* argv) {
+  if (porf_jv_type(fn) != ${TYPES.function}) return porf_call_dynamic(fn, thisv, JV_UNDEFINED, argc, argv);
+  const u32 rec = (u32)fn.val;
+  const u32 idx = *(u32*)(MEM + rec);
+  if (idx >= ${linkFuncs.length}u) porf_unreachable("bad function index");
+  return porf_thkw_table[idx]((u64)rec | ((u64)(u32)argc << 32), thisv, argv);
+}
+`);
     // split, every unit inlines them from the header
-    if (split) linkProtos.push(`extern ${tableDecl};\nPORF_CC jsval porf_call_notfn(${notFnParams});\n`, ...callDefs);
+    if (split) linkProtos.push(`extern ${tableDecl};\n${wideTableDecl ? `extern ${wideTableDecl};\n` : ''}PORF_CC jsval porf_call_notfn(${notFnParams});\n`, ...callDefs);
       else emit(callDefs.join(''));
   }
 

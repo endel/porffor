@@ -3745,7 +3745,8 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       [ TYPES.array, arraySet ],
       ...(sharesTypedArrays(scope, objectKnown) ? [
         [ TYPES.uint8array, taSet(TYPES.uint8array) ],
-        [ TYPED_ARRAY_TYPES.filter(t => t !== TYPES.uint8array), taSetCall ]
+        [ TYPES.float32array, taSet(TYPES.float32array) ],
+        [ TYPED_ARRAY_TYPES.filter(t => t !== TYPES.uint8array && t !== TYPES.float32array), taSetCall ]
       ] : TYPED_ARRAY_TYPES.map(t => [ t, taSet(t) ]))
     ];
 
@@ -3778,10 +3779,12 @@ const generateAssign = (scope, decl, valueUnused = false) => {
 
       const o = reuse(scope, coerceValue(obj, T.jsval)), k = reuse(scope, coerceValue(prop, T.jsval)), v = reuse(scope, coerceValue(simpleValue, T.jsval));
       const shared = () => exprStmt(scope, Call(func.index, [ o, k, v ], func.retType));
-      emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, JvType(o), Const(T.i32, TYPES.array)), JvIsNum(k)), () => {
+      const ot = reuse(scope, JvType(o));
+      emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, ot, Const(T.i32, TYPES.array)), JvIsNum(k)), () => {
         const { idx, valid } = denseArrayIndexKey(scope, k);
         emitIf(scope, valid, () => stmt(scope, ArrSet(reuse(scope, JvPtr(o)), idx, v)), shared);
-      }, shared);
+      }, () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, ot, Const(T.i32, TYPES.float32array)), JvIsNum(k)),
+        () => typedArraySet(scope, o, k, TYPES.float32array, v), shared));
       return valueUnused ? valUndefined() : v;
     }
 
@@ -4943,8 +4946,10 @@ const generateArray = (scope, decl, name = '$undeclared', staticAlloc = false) =
 const toPropertyKey = (scope, key, computed = false) =>
   computed ? builtinCall(scope, '__ecma262_ToPropertyKey', [ key[N_TYPE] === T.jsval ? key : valNumber(key) ]) : key;
 
-// unknown receivers share typed array access, but not in typed array builtins
-const sharesTypedArrays = (scope, known) => known == null && !(globalThis.precompile && /^__(TypedArray_prototype|Porffor_typedArray)_/.test(scope.name));
+// unknown receivers share typed array access, but not in typed array builtins, nor in the shared dispatch functions
+// (one of each in a program, which unknown receivers outside arrays call: a typed array there was a second call)
+const sharesTypedArrays = (scope, known) => known == null && !/^#shared_/.test(scope.name) &&
+  !(globalThis.precompile && /^__(TypedArray_prototype|Porffor_typedArray)_/.test(scope.name));
 
 // views on resizable buffers have length -1 and compute it from their buffer
 const typedArrayLength = (scope, obj, slow = '__Porffor_typedArray_length') => {
@@ -5470,7 +5475,8 @@ const generateMember = (scope, decl, objValue = null) => {
     // unknown receivers inline only Uint8Array (Buffer), other typed arrays share one call
     ...(sharesTypedArrays(scope, known) ? [
       [ TYPES.uint8array, () => typedArrayGet(scope, obj, prop, TYPES.uint8array) ],
-      [ TYPED_ARRAY_TYPES.filter(t => t !== TYPES.uint8array), () => builtinCall(scope, '__Porffor_typedArray_getIndex', [ obj, prop ]) ]
+      [ TYPES.float32array, () => typedArrayGet(scope, obj, prop, TYPES.float32array) ],
+      [ TYPED_ARRAY_TYPES.filter(t => t !== TYPES.uint8array && t !== TYPES.float32array), () => builtinCall(scope, '__Porffor_typedArray_getIndex', [ obj, prop ]) ]
     ] : TYPED_ARRAY_TYPES.map(t => [ t, () => typedArrayGet(scope, obj, prop, t) ])),
     ...genericMemberGetBC
   ];
@@ -5489,11 +5495,14 @@ const generateMember = (scope, decl, objValue = null) => {
     const res = tmp(scope, T.jsval);
     const shared = () => assign(scope, res, Call(func.index, [ o, k ], func.retType));
     const t = reuse(scope, JvType(o));
+    // a Float32Array (a game's vertices, its matrices) inline after an array: anything else is a call
+    const rest = !scope.loops ? shared : () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, Bin('|', T.i32, t, Const(T.i32, 0b10000000)), Const(T.i32, TYPES.bytestring)), JvIsNum(k)),
+      () => assign(scope, res, builtinCall(scope, '__Porffor_string_get', [ o, k ])), shared);
     emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, t, Const(T.i32, TYPES.array)), JvIsNum(k)), () => {
       const { idx, valid } = denseArrayIndexKey(scope, k);
       emitIf(scope, valid, () => assign(scope, res, arrayIndexGet(scope, reuse(scope, JvPtr(o)), idx)), shared);
-    }, !scope.loops ? shared : () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, Bin('|', T.i32, t, Const(T.i32, 0b10000000)), Const(T.i32, TYPES.bytestring)), JvIsNum(k)),
-      () => assign(scope, res, builtinCall(scope, '__Porffor_string_get', [ o, k ])), shared));
+    }, () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, t, Const(T.i32, TYPES.float32array)), JvIsNum(k)),
+      () => assign(scope, res, typedArrayGet(scope, o, k, TYPES.float32array)), rest));
     return res;
   }
   if (decl.computed) return typeSwitch(scope, prop, propertyKnown, {
