@@ -4579,8 +4579,9 @@ static void porf_gc_verify_marks(void) {
         for (u32 i = 0; i < size; i++) porf_gc_verify_ref(body, "dictionary", i, *(f64*)(MEM + entries + i * 20u + 8u), *(u8*)(MEM + entries + i * 20u + 17u));
       }
     } else if (kind == ${TYPES.array}) {
-      const i32 len = PORF_ARR_LEN(body), cap = PORF_ARR_CAP(body);
-      const u32 ent = PORF_ARR_ENT(body);
+      // (the array macros come later in a one-file program: their loads spelt out)
+      const i32 len = *(i32*)(MEM + body), cap = *(i32*)(MEM + body + 8);
+      const u32 ent = *(u32*)(MEM + body + 4);
       for (i32 i = 0; i < len && i < cap; i++) {
         const jsbits b = *(jsbits*)(MEM + ent + ((u64)i << 3));
         if (b == 0) continue;
