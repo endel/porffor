@@ -4547,6 +4547,9 @@ static void porf_gc_cycle(i64 allocated) {
 
 // ms until a second without collections makes an idle one due, -1 when there is nothing to collect
 ${st}i64 porf_gc_idle_due(void) {
+  // PORF_GC_NO_IDLE=1 (diagnostic): no collection by the clock, so with PORF_GC_NURSERY a run's collections depend on
+  // what it allocates only and replay the same way under other diagnostics
+  { static int off = -1; if (off < 0) off = getenv("PORF_GC_NO_IDLE") != NULL; if (off) return -1; }
   if (!porf_gc_busy) return -1;
   const i64 left = 1000 - (porf_gc_now_ms() - porf_gc_last_cycle_ms);
   return left > 0 ? left : 0;
