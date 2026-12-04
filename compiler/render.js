@@ -4632,6 +4632,30 @@ static void porf_gc_verify_marks(void) {
 
 ${st}void porf_gc_collect(int minor) {
   if (porf_heap_base == 0) return;
+  // PORF_GC_WATCH_OBJ=<object> (diagnostic): at each collection's start, the object's slots that changed since the
+  // last, and any that point at a block no longer allocated
+  {
+    static i64 obj = -1; static u32 last[64][2]; static int collection = 0; static int shown = 0;
+    if (obj < 0) { const char* s = getenv("PORF_GC_WATCH_OBJ"); obj = s ? atoll(s) : 0; }
+    collection++;
+    if (obj > 0 && (u32)obj >= porf_heap_base && (u32)obj < porf_heap_top && porf_gc_is_block_start((i32)obj) && *(u16*)(MEM + (u32)obj + 6) != 0 && shown < 200) {
+      const u32 o = (u32)obj, size = *(u16*)(MEM + o), entries = *(u32*)(MEM + o + 12);
+      for (u32 i = 0; i < size && i < 64u && entries != 0; i++) {
+        const u32 at = entries + (i >> 3) * 72u;
+        const u8 type = *(u8*)(MEM + at + (i & 7u));
+        const u32 a = *(u32*)(MEM + at + 8u + (i & 7u) * 8u), b = type == 255u ? *(u32*)(MEM + at + 12u + (i & 7u) * 8u) : (u32)type;
+        const u32 refs[2] = { type == 255u || type == ${TYPES.function} || type == ${TYPES.object} ? a : 0u, type == 255u ? b : 0u };
+        int dangling = 0;
+        for (int r = 0; r < 2; r++) if (refs[r] >= porf_heap_base && refs[r] < porf_heap_top && !porf_gc_is_block_start((i32)refs[r])) dangling = 1;
+        if (a != last[i][0] || b != last[i][1] || dangling) {
+          fprintf(stderr, "porffor: gc watch obj %u: collection %d (%s) slot %u type %u: %u %u (was %u %u)%s; size %u entries %u\\n",
+            o, collection, minor ? "minor" : "full", i, (unsigned)type, a, b, last[i][0], last[i][1], dangling ? " DANGLING" : "", size, entries);
+          last[i][0] = a; last[i][1] = b;
+          shown++;
+        }
+      }
+    }
+  }
   // PORF_GC_NO_MINOR=1 (diagnostic): every collection a full one
   { static int no_minor = -1; if (no_minor < 0) no_minor = getenv("PORF_GC_NO_MINOR") != NULL; if (no_minor) minor = 0; }
   memset(porf_str_builder_caps, 0, sizeof(porf_str_builder_caps));
