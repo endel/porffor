@@ -876,6 +876,10 @@ const generateIdent = (scope, decl) => {
   const boundFunc = decl._resolvedVariable?.node?._porfforFunc;
   if (boundFunc && !decl._selfBinding && decl._resolvedVariable.scope.type !== 'Program' && !decl._resolvedVariable.node._writes && !decl._resolvedVariable.node._boxed) return materializeFunctionValue(scope, boundFunc);
 
+  if (scope._feedbackFast) {
+    const shadow = scope._feedbackPlan.get(decl._resolvedVariable?.node);
+    if (shadow) return local(scope, shadow.shadow, T.f64);
+  }
   if (decl.name in scope.locals) (scope.locals[decl.name].metadata ??= {}).read = true;
   const out = lookup(scope, decl.name, !(decl.name === 'arguments' && decl._resolvedBinding), decl._markFunctionReferenced !== false);
   if (out) return sealAppended(decl, out);
@@ -1741,6 +1745,7 @@ const getNodeType = (scope, node) => {
       return getNodeType(scope, closureEnvNode(scope, node.name, node._closureFunc));
     if (!node._skipClosureOwnLocals && scope.closureOwnLocals?.[node.name] && !closureOwnLocalReadIsLocal(scope, node.name))
       return getNodeType(scope, closureEnvNode(scope, node.name, scope.ast));
+    if (scope._feedbackFast && scope._feedbackPlan.has(node._resolvedVariable?.node)) return TYPES.number;
     ret = getType(scope, node.name);
   }
   else if (node.type === 'ObjectExpression' || node.type === 'Super') ret = TYPES.object;
@@ -3416,6 +3421,16 @@ const generateVar = (scope, decl) => {
     // var initializers inside with statements assign through them
     generateVarDstr(scope, decl.kind, x.id, x.id._withs ? undefined : x.init, undefined, global);
     if (x.id._withs && x.init) genStmt(scope, { type: 'AssignmentExpression', operator: '=', left: x.id, right: x.init });
+    // type feedback (feedbackPlan): the fast copy checks the value is a number, holds it as a double and reads that,
+    // else goes on in the generic copy from the same place, whose locals hold what the fast copy's do
+    const planned = scope._feedbackPlan?.get(x.id);
+    if (planned) {
+      if (scope._feedbackFast) {
+        const ref = Local(x.id.name, scope.locals[x.id.name]?.type ?? T.jsval);
+        if (ref[N_TYPE] === T.jsval) emitIf(scope, Bin('!=', T.i32, JvType(ref), Const(T.i32, TYPES.number)), () => stmt(scope, RawC('goto ' + planned.label)));
+        assign(scope, local(scope, planned.shadow, T.f64), ref[N_TYPE] === T.jsval ? JvNum(ref) : coerceValue(ref, T.f64));
+      } else stmt(scope, RawC(planned.label + ':;', false));
+    }
     release(scope, m);
   }
 
@@ -5249,6 +5264,43 @@ const typeSiteId = (scope, node) => {
 const TYPE_MASK_NUMBER = 1 << 1;
 const siteTypes = (scope, node) => typeFeedback?.[typeSiteKey(scope, node)]?.[0] ?? null;
 
+// type feedback's first use: a function's consts initialized by a read every training run saw give a number are
+// held as doubles in a fast copy of the function, checked once where each is set; a value not a number goes on in a
+// generic copy from that statement (the two keep the same locals, so nothing needs moving). Only where a jump between
+// the copies at a statement's end is sound: no closures (their environments), try, generators, async or arguments in
+// the function, and none of those consts inside for-of, for-in or switch (state of their own in each copy)
+const FEEDBACK_MIN_READS = 1000;
+let feedbackLabels = 0;
+const feedbackPlan = (func, decl, body) => {
+  if (func.generator || func.async || func.usesArguments || decl.generator || decl.async || func.closureOwnLocals || func.closureCaptures) return null;
+  const plan = new Map();
+  let refused = false;
+  const walk = (node, inside) => {
+    if (refused || !node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const x of node) walk(x, inside); return; }
+    if (typeof node.type !== 'string') return;
+    if (isFuncType(node.type) || node.type === 'ClassExpression' || node.type === 'ClassDeclaration' || node.type === 'TryStatement' || node.type === 'WithStatement') { refused = true; return; }
+    if (node.type === 'Identifier' && node.name === 'arguments') { refused = true; return; }
+    const loopState = inside || node.type === 'ForOfStatement' || node.type === 'ForInStatement' || node.type === 'SwitchStatement';
+    if (node.type === 'VariableDeclaration' && node.kind === 'const' && !inside) {
+      for (const x of node.declarations) {
+        if (x.id?.type !== 'Identifier' || x.id._boxed || x.init?.type !== 'MemberExpression' || x.init.computed) continue;
+        const entry = typeFeedback[typeSiteKey(func, x.init)];
+        if (!entry || entry[0] !== TYPE_MASK_NUMBER || entry[1] < FEEDBACK_MIN_READS) continue;
+        const n = ++feedbackLabels;
+        plan.set(x.id, { label: 'tf_' + n, shadow: x.id.name + '#tf' + n });
+      }
+    }
+    for (const k in node) {
+      if (k[0] === '_' || k === 'loc' || k === 'range' || k === 'parent') continue;
+      const child = node[k];
+      if (child && typeof child === 'object') walk(child, loopState);
+    }
+  };
+  walk(body, false);
+  return refused || plan.size === 0 ? null : plan;
+};
+
 // inline hit on the receiver's own prototype, for a method's read (obj.m(...), where an own hit is rare: on birds
 // seven in ten calls into get_ic were these): the site's first prototype entry (slot + 16: the receiver's shape, the
 // holder, the holder's shape << 16 | its slot index, the epoch) when it is data there (epoch -1), the holder is still
@@ -6690,8 +6742,20 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
 
       if (decl._baseClassFieldInit) stmt(func, CLASS_FIELD_INIT_MARKER);
 
+      const plan = !moduleInits && !globalThis.precompile && typeFeedback ? feedbackPlan(func, decl, body) : null;
       if (moduleInits) generateModules(func, body.body);
-      else genStmt(func, body);
+      else if (plan) {
+        // the fast copy first, ending in its own return; the generic one after it, entered only from a failed check.
+        // What the fast copy learnt of its locals' types is put back to what it was, for the generic one to learn
+        const saved = new Map(Object.entries(func.locals).map(([ k, v ]) => [ k, v.metadata ? { ...v.metadata } : v.metadata ]));
+        func._feedbackPlan = plan;
+        func._feedbackFast = true;
+        genStmt(func, body);
+        if (func.body.at(-1)?.[N_KIND] !== K.Return) generateReturn(func, {});
+        func._feedbackFast = false;
+        for (const [ k, meta ] of saved) if (func.locals[k]) func.locals[k].metadata = meta;
+        genStmt(func, body);
+      } else genStmt(func, body);
 
       if (func.topLevel && !decl._module) {
         func.export = true;
