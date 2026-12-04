@@ -5310,14 +5310,16 @@ const likelyNumber = (func, node, plan, reads) => {
 };
 let feedbackLabels = 0;
 const feedbackPlan = (func, decl, body) => {
-  if (func.generator || func.async || func.usesArguments || decl.generator || decl.async || func.closureOwnLocals || func.closureCaptures) return null;
+  if (func.generator || func.async || func.usesArguments || decl.generator || decl.async || process.env.PORF_FEEDBACK_NO_CLOSURES && (func.closureOwnLocals || func.closureCaptures)) return null;
   const plan = new Map();
   let refused = false;
   const walk = (node, inside) => {
     if (refused || !node || typeof node !== 'object') return;
     if (Array.isArray(node)) { for (const x of node) walk(x, inside); return; }
     if (typeof node.type !== 'string') return;
-    if (isFuncType(node.type) || node.type === 'ClassExpression' || node.type === 'ClassDeclaration' || node.type === 'TryStatement' || node.type === 'WithStatement') { refused = true; return; }
+    // a closure is generated in both copies (its environment's layout is the function's, made before either)
+    if (isFuncType(node.type)) return;
+    if (node.type === 'ClassExpression' || node.type === 'ClassDeclaration' || node.type === 'TryStatement' || node.type === 'WithStatement') { refused = true; return; }
     if (node.type === 'Identifier' && node.name === 'arguments') { refused = true; return; }
     const loopState = inside || node.type === 'ForOfStatement' || node.type === 'ForInStatement' || node.type === 'SwitchStatement';
     // a let never written again is a const here

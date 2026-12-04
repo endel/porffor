@@ -2924,7 +2924,8 @@ export const __Porffor_typeProfile = (site: i32, value: any): void => {
         fprintf(stderr, "porth: type profile, %u sites read (%u number-only): numbers only %.1f%%, objects only %.1f%%, numbers and others %.1f%%, other %.1f%%\n",
           nsites, numsites, 100.0 * num / all, 100.0 * obj / all, 100.0 * mixednum / all, 100.0 * other / all);
       }
-      if (out_path && (total & ((1u << 22) - 1)) == 0) {
+      // at each power of two (a short run writes too), then every 2^22 reads
+      if (out_path && ((total & (total - 1)) == 0 || (total & ((1u << 22) - 1)) == 0)) {
         FILE* f = fopen(out_path, "wb");
         if (f) {
           for (int i = 0; i < 65536; i++) if (sites[i] != 0 && allcounts[i] != 0) fprintf(f, "%u %u %llu\n", sites[i], allmasks[i], allcounts[i]);
