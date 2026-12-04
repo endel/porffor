@@ -5341,7 +5341,40 @@ const feedbackPlan = (func, decl, body) => {
     }
   };
   walk(body, false);
-  return refused || plan.size === 0 ? null : plan;
+  if (refused || plan.size === 0) return null;
+
+  // kept only where the double is used as one: a const passed on, stored or returned is boxed again at each use, which
+  // costs more than its checks saved (birds 4% slower planning every candidate). Its uses counted by what they are:
+  // operands of arithmetic and comparisons, Math's arguments, compound assignments, against everything else
+  const arith = new Map(), other = new Map();
+  const ARITH = new Set([ '-', '*', '/', '%', '**', '+', '<', '<=', '>', '>=', '|', '&', '^', '<<', '>>', '>>>' ]);
+  const count = (node, parent, key) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const x of node) count(x, parent, key); return; }
+    if (typeof node.type !== 'string') return;
+    if (node.type === 'Identifier') {
+      const binding = node._resolvedVariable?.node;
+      if (binding && binding !== node && plan.has(binding)) {
+        const numeric = (parent?.type === 'BinaryExpression' && ARITH.has(parent.operator)) ||
+          (parent?.type === 'UnaryExpression' && (parent.operator === '-' || parent.operator === '+')) ||
+          (parent?.type === 'AssignmentExpression' && key === 'right' && parent.operator !== '=') ||
+          (parent?.type === 'CallExpression' && key === 'arguments' && parent.callee.type === 'Identifier' && parent.callee.name?.startsWith('__Math_'));
+        (numeric ? arith : other).set(binding, ((numeric ? arith : other).get(binding) ?? 0) + 1);
+      }
+      return;
+    }
+    for (const k in node) {
+      if (k[0] === '_' || k === 'loc' || k === 'range' || k === 'parent') continue;
+      const child = node[k];
+      if (child && typeof child === 'object') count(child, node, k);
+    }
+  };
+  count(body, null, null);
+  for (const binding of [ ...plan.keys() ]) {
+    const a = arith.get(binding) ?? 0, o = other.get(binding) ?? 0;
+    if (a < 2 || a < o) plan.delete(binding);
+  }
+  return plan.size === 0 ? null : plan;
 };
 
 // inline hit on the receiver's own prototype, for a method's read (obj.m(...), where an own hit is rare: on birds
