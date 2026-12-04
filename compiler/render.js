@@ -4671,6 +4671,37 @@ ${st}void porf_gc_collect(int minor) {
   porf_gc_process_weakmaps();
   porf_gc_drain_mark_queue();
   { static int verify = -1; if (verify < 0) verify = getenv("PORF_GC_VERIFY") != NULL; if (verify && !minor) porf_gc_verify_marks(); }
+  // PORF_GC_VERIFY_MINOR=<bytes> (diagnostic): in a minor collection, old objects in the first <bytes> of the heap must
+  // not hold young blocks left unmarked (what a missed card frees)
+  {
+    static i64 range = -1;
+    if (range < 0) { const char* s = getenv("PORF_GC_VERIFY_MINOR"); range = s ? atoll(s) : 0; }
+    if (range > 0 && minor) {
+      const u32 hi = porf_heap_base + (u32)range < porf_heap_top ? porf_heap_base + (u32)range : porf_heap_top;
+      for (u32 g = porf_gc_gran(porf_heap_base); g < porf_gc_gran(hi); g++) {
+        if (porf_gc_bit(PORF_GC_B_ALLOC, g) == 0u || porf_gc_bit(PORF_GC_B_YOUNG, g) != 0u || porf_gc_kinds[g] != ${TYPES.object}) continue;
+        const u32 body = g << 4;
+        if (!porf_gc_object_shape_valid((i32)body) || *(u16*)(MEM + body + 6) == 0) continue;
+        const u32 size = *(u16*)(MEM + body), entries = *(u32*)(MEM + body + 12);
+        if (entries == 0) continue;
+        for (u32 i = 0; i < size; i++) {
+          const u32 at = entries + (i >> 3) * 72u;
+          const u8 type = *(u8*)(MEM + at + (i & 7u));
+          u32 refs[2] = { 0u, 0u };
+          if (type == 255u) { refs[0] = *(u32*)(MEM + at + 8u + (i & 7u) * 8u); refs[1] = *(u32*)(MEM + at + 12u + (i & 7u) * 8u); }
+            else if (porf_gc_type_can_reference(type)) refs[0] = (u32)porf_gc_value_body(*(f64*)(MEM + at + 8u + (i & 7u) * 8u), type);
+          for (int r = 0; r < 2; r++) {
+            const u32 v = refs[r];
+            if (!porf_gc_in_heap((i32)v) || !porf_gc_is_block_start((i32)v)) continue;
+            const u32 vg = porf_gc_gran(v);
+            if (porf_gc_bit(PORF_GC_B_YOUNG, vg) == 0u || porf_gc_bit(PORF_GC_B_MARK, vg) != 0u) continue;
+            fprintf(stderr, "porffor: gc verify (minor): old object %u slot %u (type %u) holds young unmarked %u (kind %u); its card %d, entries %u (young %d)\\n",
+              body, i, (unsigned)type, v, (unsigned)porf_gc_kinds[vg], (int)porf_gc_cards[body >> 9], entries, porf_gc_bit(PORF_GC_B_YOUNG, porf_gc_gran(entries)) != 0u);
+          }
+        }
+      }
+    }
+  }
   // PORF_GC_WATCH=<block>[,<holder>] (diagnostic): each collection that frees the block, minor or full, and whether
   // the holder (a block that should keep it) was marked in it
   {
