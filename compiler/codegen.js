@@ -5470,7 +5470,12 @@ const generateMember = (scope, decl, objValue = null) => {
 
   const genericMemberGet = () => {
     const key = prop[N_TYPE] === T.jsval ? prop : valNumber(prop);
-    if (hash == null) return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
+    if (hash == null) {
+      // a key that can be an integer (records keyed by ids) through the site's keyed cache; strings the generic way
+      if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object) && (propertyKnown == null || propertyKnown === TYPES.number))
+        return builtinCall(scope, '__Porffor_object_get_keyed', [ obj, key, icSlot(scope) ]);
+      return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
+    }
 
     if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSlot(scope), true, decl._methodRead);
 

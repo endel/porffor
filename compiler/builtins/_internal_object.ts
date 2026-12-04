@@ -1589,6 +1589,46 @@ export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => 
   return __Porffor_object_get_icSlow(_obj, Porffor.as(key, Porffor.TYPES.bytestring), slot);
 };
 
+// a computed read of an integer key from an object (records keyed by ids: Pixi's `_gpuData[renderer.uid]` and
+// `_programDataHash[program._key]`): the site's 8 entries, each the key (its ones' complement, 0 for none) and where
+// it is in a shape (shape << 16 | slot), found by the key and the shape. A shape fixes which key each of its slots
+// holds and that the slot is data, so a hit needs no key string, and no address is kept that could be reused
+export const __Porffor_object_get_keyed = (_obj: any, key: any, slot: i32): any => {
+  if (Porffor.fastAnd(Porffor.type(_obj) == Porffor.TYPES.object, Porffor.IR.ptr(_obj) != 0)) {
+    if (Porffor.type(key) == Porffor.TYPES.number) if (Porffor.fastAnd(key >= 0, key <= 2147483647)) {
+      const k: i32 = key;
+      if (k == key) {
+        const shape: i32 = Porffor.IR.loadU16(_obj, 6);
+        const e: i32 = slot + ((k ^ shape) & 7) * 8;
+        const own: i32 = Porffor.IR.loadI32(e, 4);
+        if (Porffor.fastAnd(shape != 0, Porffor.IR.loadI32(e, 0) == ~k, ((own >> 16) & 0xffff) == shape)) {
+          const values: i32 = Porffor.IR.loadI32(_obj, 12);
+          const i: i32 = own & 0xffff;
+          return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
+        }
+        if (shape != 0) return __Porffor_object_get_keyedMiss(_obj, key, k, shape, e);
+      }
+    }
+  }
+  return __Porffor_object_get(_obj, key);
+};
+
+// an own data slot found the generic way fills the entry; anything else (absent, an accessor, the prototype's) is read
+// the generic way each time
+export const __Porffor_object_get_keyedMiss = (_obj: any, key: any, k: i32, shape: i32, e: i32): any => {
+  const name: any = ecma262.ToPropertyKey(key);
+  const found: i32 = __Porffor_object_find(_obj, name, __Porffor_object_hash(name));
+  if (Porffor.fastAnd(found != 0, found <= 0xffff)) {
+    const i: i32 = found - 1;
+    if ((__Porffor_object_slotFlags(_obj, i) & 0b0001) == 0) {
+      Porffor.IR.storeI32(e, 0, ~k);
+      Porffor.IR.storeI32(e, 4, (shape << 16) | i);
+      return __Porffor_object_slotValue(_obj, i);
+    }
+  }
+  return __Porffor_object_get(_obj, key);
+};
+
 // function props live in their underlying object, whose shape doesn't fix the prototype: their shape keys are tagged
 export const __Porffor_object_get_icSlow = (_obj: any, key: any, slot: i32): any => {
   const hash: i32 = __Porffor_object_icHash(key, slot);
