@@ -3964,6 +3964,7 @@ static void porf_gc_scan_object_values(i32 values) {
 // shapes live forever: their tables, descriptors, key indexes and keys
 static void porf_gc_mark_shapes(i32 table, i32 count) {
   if (table == 0) return;
+  porf_ic_shape_count = (u32)count;
   porf_gc_mark_raw(table);
   for (i32 i = 4; i < count; i++) {
     const i32 node = table + i * 24;
@@ -4888,6 +4889,85 @@ static inline void porf_tf_fallback(int id) {
     for (int i = 0; i < 8192; i++) if (counts[i] > n / 100) fprintf(stderr, " %d:%u", i, counts[i]);
     fprintf(stderr, "\\n");
   }
+}
+// PORF_IC_COUNT=1 at compile time (a diagnostic build): every inline property read and store reports its site, what
+// it is (0 a read, 1 a store, 2 a method's read) and whether the site's inline entry held (its own part, or for a
+// method's read its prototype part); what did not went to the runtime (get_ic, set_ic). The counts by site are
+// printed at exit, from PORF_IC_COUNT_AFTER seconds into the run on
+typedef struct { u32 site, key; unsigned long long n[3], hit[3], proto; } porf_ic_stat;
+static porf_ic_stat porf_ic_stats[1 << 17];
+static double porf_ic_from = -1;
+static double porf_ic_began;
+static unsigned long long porf_ic_calls;
+static int porf_ic_on;
+static u32 porf_ic_shape_count;
+static unsigned long long porf_ic_missed(const porf_ic_stat* s) {
+  return s->n[0] + s->n[1] + s->n[2] - s->hit[0] - s->hit[1] - s->hit[2] - s->proto;
+}
+static int porf_ic_by_miss(const void* a, const void* b) {
+  const unsigned long long x = porf_ic_missed(a), y = porf_ic_missed(b);
+  return x < y ? 1 : x > y ? -1 : 0;
+}
+// the own shapes a site's record holds (its four own words)
+static int porf_ic_words(const porf_ic_stat* s) {
+  int words = 0;
+  for (int w = 0; w < 4; w++) if (*(u32*)(porf_mem + s->site + w * 4)) words++;
+  return words;
+}
+static void porf_ic_report(void) {
+  if (!porf_ic_on) return;
+  const double seconds = (double)clock() / CLOCKS_PER_SEC - porf_ic_began;
+  unsigned long long n[3] = {0}, hit[3] = {0}, proto = 0, sites = 0, all = 0, byWords[5] = {0}, countByWords[5] = {0};
+  for (u32 i = 0; i < (1 << 17); i++) {
+    const porf_ic_stat* s = &porf_ic_stats[i];
+    if (!s->site) continue;
+    sites++;
+    for (int k = 0; k < 3; k++) { n[k] += s->n[k]; hit[k] += s->hit[k]; }
+    proto += s->proto;
+    const int words = porf_ic_words(s);
+    byWords[words]++;
+    countByWords[words] += s->n[0] + s->n[1] + s->n[2];
+    all += s->n[0] + s->n[1] + s->n[2];
+  }
+  fprintf(stderr, "porth: ic counts over %.1f s, %llu sites, %u shapes\\n", seconds, sites, porf_ic_shape_count);
+  const char* names[3] = { "reads", "stores", "method reads" };
+  for (int k = 0; k < 3; k++) {
+    const unsigned long long held = hit[k] + (k == 2 ? proto : 0);
+    fprintf(stderr, "porth: ic %s %llu (%.0f a second): inline %.1f%%, to the runtime %.1f%%\\n", names[k], n[k], n[k] / seconds, n[k] ? 100.0 * held / n[k] : 0, n[k] ? 100.0 * (n[k] - held) / n[k] : 0);
+  }
+  fprintf(stderr, "porth: ic method reads held by the prototype part %.1f%%\\n", n[2] ? 100.0 * proto / n[2] : 0);
+  for (int w = 0; w < 5; w++) fprintf(stderr, "porth: ic sites holding %d own shapes: %llu, %.1f%% of all reads and stores\\n", w, byWords[w], all ? 100.0 * countByWords[w] / all : 0);
+  qsort(porf_ic_stats, 1 << 17, sizeof(porf_ic_stat), porf_ic_by_miss);
+  fprintf(stderr, "porth: ic sites by what went to the runtime (site, key, reads and stores, to the runtime, own shapes)\\n");
+  for (int i = 0; i < 40 && porf_ic_stats[i].site; i++) {
+    const porf_ic_stat* s = &porf_ic_stats[i];
+    char name[32];
+    u32 len = s->key ? *(u32*)(porf_mem + s->key) : 0, k = 0;
+    for (; k < len && k < 28; k++) name[k] = (char)*(u8*)(porf_mem + s->key + 4 + k);
+    name[k] = 0;
+    fprintf(stderr, "  %u %s %llu %llu %d\\n", s->site, name, s->n[0] + s->n[1] + s->n[2], porf_ic_missed(s), porf_ic_words(s));
+  }
+}
+static i32 porf_ic_count(u32 site, i32 kind, i32 hit, i32 proto, u32 key) {
+  if (!porf_ic_on) {
+    if (porf_ic_from < 0) {
+      const char* after = getenv("PORF_IC_COUNT_AFTER");
+      porf_ic_from = after ? atof(after) : 0;
+      atexit(porf_ic_report);
+    }
+    if ((porf_ic_calls++ & 4095) != 0) return 0;
+    porf_ic_began = (double)clock() / CLOCKS_PER_SEC;
+    if (porf_ic_began < porf_ic_from) return 0;
+    porf_ic_on = 1;
+  }
+  u32 h = (site * 2654435761u) >> 15;
+  while (porf_ic_stats[h].site != 0 && porf_ic_stats[h].site != site) h = (h + 1) & 131071;
+  porf_ic_stat* s = &porf_ic_stats[h];
+  s->site = site; s->key = key;
+  s->n[kind]++;
+  // a method's read tries its prototype part first
+  if (proto) s->proto++; else s->hit[kind] += hit;
+  return 0;
 }
 #define PORF_NOINLINE __attribute__((noinline))
 // js functions take and return a jsval's number in a float register and its type in a general one

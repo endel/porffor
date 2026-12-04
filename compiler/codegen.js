@@ -3757,14 +3757,14 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       const key = reuse(scope, keyOf());
       const set = value => {
         if (hash == null) return builtinCall(scope, setBuiltin, [ obj, key, value ]);
-        if (Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object)) return icSet(scope, obj, key, value, icSlot(scope), true);
+        if (Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object)) return icSet(scope, obj, key, value, icSite(scope, 8), true);
         return builtinCall(scope, setBuiltin + '_withHash', [ obj, key, value, Const(T.i32, hash) ]);
       };
       const cached = hash != null && Prefs.ic && !runsOnce(scope) && (objectKnown == null || objectKnown === TYPES.object);
       if (op === '+' && knownType(scope, getNodeType(scope, decl.right)) !== TYPES.number) return ropeMemberAppend(scope, obj, key, hash, decl.right, setBuiltin === '__Porffor_object_setStrict', set);
       // the old value of x.y op= through a read cache too, as a plain read: this.x *= s read it uncached
       const get = () => hash == null ? builtinCall(scope, '__Porffor_object_get', [ obj, key ])
-        : cached ? icGet(scope, obj, key, icSlot(scope), true)
+        : cached ? icGet(scope, obj, key, icSite(scope, 8), true)
         : builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
       return set(op === '=' ? simpleValue : performOp(scope, op, get(), generate(scope, decl.right), null, getNodeType(scope, decl.right)));
     };
@@ -5233,23 +5233,26 @@ const generateObject = (scope, decl) => {
 };
 
 // inline own hit, else the builtin: words direct mapped by (shape ^ shape >> 2) & 3, each (shape << 16) | slot index
-const icHit = (scope, o, slot) => {
+// A site's inline hit: its inline entry (icSite's `fast`: a shape, then where that shape keeps the key's value and its
+// type, as u16 offsets from the object's values) against the receiver's shape. One compare and two loads of the
+// entry, where the four own words of the site (picked by the shape's low bits, with a second try) took a dozen
+// operations: the runtime keeps the entry on the shape the site sees most (__Porffor_object_icFastOwn), and the rest
+// of the site's shapes are found by get_ic and set_ic in its own words as before.
+// A receiver that is no object, or null, reads as shape 0: memory's first 16 bytes are zero and never written
+// (render.js places nothing there), and no entry holds 0 (an empty one holds -1)
+const icHit = (scope, o, fast) => {
   const ptr = reuse(scope, Select(Bin('==', T.i32, JvType(o), Const(T.i32, TYPES.object)), JvPtr(o), Const(T.u32, 0)));
-  const shape = reuse(scope, Select(Bin('!=', T.u32, ptr, Const(T.u32, 0)), Load('u16', ptr, 6), Const(T.u32, 0)));
-  const word = Bin('&', T.u32, shape, Const(T.u32, 3));
-  const first = reuse(scope, Load('u32', Bin('+', T.u32, slot, Bin('*', T.u32, word, Const(T.u32, 4))), 0));
-  // a shape that collided with another in word shape & 3 is in word (shape ^ shape >> 2) & 3: read there too, inline
-  // (on birds three in four calls into get_ic were hits there, from sites seeing two shapes)
-  const second = Bin('&', T.u32, Bin('^', T.u32, shape, Bin('>>', T.u32, shape, Const(T.u32, 2))), Const(T.u32, 3));
-  const own = reuse(scope, Select(Bin('==', T.u32, Bin('>>', T.u32, first, Const(T.u32, 16)), shape), first,
-    Load('u32', Bin('+', T.u32, slot, Bin('*', T.u32, second, Const(T.u32, 4))), 0)));
-  // only loaded on a shape hit
-  const i = Bin('&', T.u32, own, Const(T.u32, 0xffff));
-  const group = Bin('>>', T.u32, i, Const(T.u32, 3));
+  const shape = reuse(scope, Load('u16', ptr, 6));
+  // only loaded on a hit
   const values = Load('u32', ptr, 12);
-  const value = Bin('+', T.u32, values, Bin('+', T.u32, Bin('*', T.u32, i, Const(T.u32, 8)), Bin('*', T.u32, group, Const(T.u32, 8))));
-  const type = Bin('+', T.u32, values, Bin('+', T.u32, i, Bin('*', T.u32, group, Const(T.u32, 64))));
-  return [ value, type, Bin('&&', T.i32, Bin('!=', T.u32, shape, Const(T.u32, 0)), Bin('==', T.u32, Bin('>>', T.u32, own, Const(T.u32, 16)), shape)), ptr, shape ];
+  const value = Bin('+', T.u32, values, Load('u16', fast, 4));
+  const type = Bin('+', T.u32, values, Load('u16', fast, 6));
+  return [ value, type, Bin('==', T.u32, Load('u32', fast, 0), shape), ptr, shape ];
+};
+// PORF_IC_COUNT=1 at compile time: each inline read and store counted at its site by what held (render.js, porf_ic_count)
+const icCount = (scope, s, kind, hit, proto, key) => {
+  if (!process.env.PORF_IC_COUNT || globalThis.precompile) return;
+  exprStmt(scope, Call('porf_ic_count', [ s, Const(T.i32, kind), hit, proto ?? Const(T.i32, 0), JvPtr(key) ], T.i32));
 };
 // type feedback: a property read's site named by its unit and its place in that unit's source, which a rebuild of the
 // same source keeps. A training build (PORF_TYPE_PROFILE=1) numbers its sites and writes the names to
@@ -5385,50 +5388,52 @@ const feedbackPlan = (func, decl, body) => {
 // holder, the holder's shape << 16 | its slot index, the epoch) when it is data there (epoch -1), the holder is still
 // the receiver's prototype (0: Object.prototype) and still of that shape; the same test get_ic makes first. Every load
 // is in the program's memory whatever the receiver, so none needs guarding
-const icProtoHit = (scope, o, slot, ptr, shape) => {
-  const holder = reuse(scope, Load('u32', slot, 20));
-  const at = reuse(scope, Load('u32', slot, 24));
-  const proto = Load('u32', ptr, 8);
+// A method site's inline entry goes on past its own part (fast + 8): the receiver's shape, the value's and the type's
+// offsets in the holder's values, the receiver's prototype word as it was (0: Object.prototype), the holder and the
+// holder's shape. Kept by __Porffor_object_icFastProto for data on the receiver's own prototype, a shaped one: the
+// receiver still of that shape has no such key of its own, its prototype word says the holder is still its prototype,
+// and the holder still of its shape has the key where it was. An empty entry's shape is -1, so the holder is only
+// read where the entry is filled
+const icProtoHit = (scope, o, fast, ptr, shape) => {
+  const holder = Load('u32', fast, 20);
   const hit = Bin('&&', T.i32,
-    Bin('&&', T.i32,
-      Bin('&&', T.i32, Bin('!=', T.u32, shape, Const(T.u32, 0)), Bin('==', T.u32, Load('u32', slot, 16), shape)),
-      Bin('&&', T.i32, Bin('==', T.i32, Load('i32', slot, 28), Const(T.i32, -1)), Bin('>', T.u32, at, Const(T.u32, 0xffff)))),
-    Bin('&&', T.i32,
-      Bin('||', T.i32, Bin('==', T.u32, holder, proto), Bin('==', T.u32, Load('u32', ptr, 8), Const(T.u32, 0))),
-      Bin('==', T.u32, Load('u16', holder, 6), Bin('>>', T.u32, at, Const(T.u32, 16)))));
-  const i = Bin('&', T.u32, at, Const(T.u32, 0xffff));
-  const group = Bin('>>', T.u32, i, Const(T.u32, 3));
+    Bin('&&', T.i32, Bin('==', T.u32, Load('u32', fast, 8), shape), Bin('==', T.u32, Load('u32', ptr, 8), Load('u32', fast, 16))),
+    Bin('==', T.u32, Load('u16', holder, 6), Load('u32', fast, 24)));
   const values = Load('u32', holder, 12);
-  const value = Bin('+', T.u32, values, Bin('+', T.u32, Bin('*', T.u32, i, Const(T.u32, 8)), Bin('*', T.u32, group, Const(T.u32, 8))));
-  const type = Bin('+', T.u32, values, Bin('+', T.u32, i, Bin('*', T.u32, group, Const(T.u32, 64))));
+  const value = Bin('+', T.u32, values, Load('u16', fast, 12));
+  const type = Bin('+', T.u32, values, Load('u16', fast, 14));
   return [ value, type, hit ];
 };
 // ic keys are bytestrings, passed as their pointer
-const icGet = (scope, obj, key, slot, inline, method = false, site = null) => {
+const icGet = (scope, obj, key, site, inline, method = false, node = null) => {
+  const { slot, fast } = site;
   if (!inline) return builtinCall(scope, '__Porffor_object_get_ic', [ obj, JvPtr(key), slot ]);
-  const o = reuse(scope, coerceValue(obj, T.jsval)), s = reuse(scope, slot);
-  const [ value, type, hit, ptr, shape ] = icHit(scope, o, s);
-  let miss = builtinCall(scope, '__Porffor_object_get_ic', [ o, JvPtr(key), s ]);
+  const o = reuse(scope, coerceValue(obj, T.jsval)), s = slot, f = fast;
+  const [ value, type, hit, ptr, shape ] = icHit(scope, o, f);
+  let read = Select(hit, Box(Load('f64', value, 0), Load('u8', type, 0)), builtinCall(scope, '__Porffor_object_get_ic', [ o, JvPtr(key), s ]));
   if (method) {
-    const [ pValue, pType, pHit ] = icProtoHit(scope, o, s, ptr, shape);
-    miss = Select(pHit, Box(Load('f64', pValue, 8), Load('u8', pType, 0)), miss);
-  }
-  const read = Select(hit, Box(Load('f64', value, 8), Load('u8', type, 0)), miss);
+    // the prototype's first: a method is rarely the receiver's own, and a receiver of the entry's shape has none
+    const [ pValue, pType, pHit ] = icProtoHit(scope, o, f, ptr, shape);
+    icCount(scope, s, 2, hit, pHit, key);
+    read = Select(pHit, Box(Load('f64', pValue, 0), Load('u8', pType, 0)), read);
+  } else icCount(scope, s, 0, hit, null, key);
   // PORF_TYPE_PROFILE=1 at compile time (training builds): each site's results recorded by type, keyed by a number
   // that names the site (typeSiteId), so a later build can find what its sites returned
   if (process.env.PORF_TYPE_PROFILE && !globalThis.precompile) {
     const res = reuse(scope, read);
-    exprStmt(scope, builtinCall(scope, '__Porffor_typeProfile', [ site ? Const(T.i32, typeSiteId(scope, site)) : s, res ]));
+    exprStmt(scope, builtinCall(scope, '__Porffor_typeProfile', [ node ? Const(T.i32, typeSiteId(scope, node)) : s, res ]));
     return res;
   }
   return read;
 };
-const icSet = (scope, obj, key, value, slot, inline) => {
+const icSet = (scope, obj, key, value, site, inline) => {
+  const { slot, fast } = site;
   if (!inline) return builtinCall(scope, '__Porffor_object_set_ic', [ obj, JvPtr(key), value, slot, Const(T.i32, scope.strict ? 1 : 0) ]);
-  const o = reuse(scope, coerceValue(obj, T.jsval)), s = reuse(scope, slot), v = reuse(scope, coerceValue(value, T.jsval));
-  const [ valuePtr, typePtr, hit ] = icHit(scope, o, s);
+  const o = reuse(scope, coerceValue(obj, T.jsval)), s = slot, v = reuse(scope, coerceValue(value, T.jsval));
+  const [ valuePtr, typePtr, hit ] = icHit(scope, o, fast);
+  icCount(scope, s, 1, hit, null, key);
   emitIf(scope, hit, () => {
-    stmt(scope, Store('f64', valuePtr, 8, JvNum(v)));
+    stmt(scope, Store('f64', valuePtr, 0, JvNum(v)));
     stmt(scope, Store('u8', typePtr, 0, JvType(v)));
     stmt(scope, If(canReferenceCheck(scope, v), [ GcBarrier(JvPtr(o), Const(T.i32, TYPES.object)) ]));
   }, () => exprStmt(scope, builtinCall(scope, '__Porffor_object_set_ic', [ o, JvPtr(key), v, s, Const(T.i32, scope.strict ? 1 : 0) ])));
@@ -5468,18 +5473,35 @@ const inLoop = (scope, gen) => {
   }
 };
 
-// per-site inline cache: 20 words then the key's hash (see __Porffor_object_get_ic)
-const IC_SLOT = 88;
-const icSlot = scope => {
+// per-site inline cache: 20 words then the key's hash (see __Porffor_object_get_ic), then where the site's inline
+// entry is (a u16: its place in 8-byte steps, 0xfff for none, and 0x8000 for a method's read, whose entry has the
+// prototype's part too), the site's number in its chunk, and a count the runtime keeps (__Porffor_object_icFast).
+// A chunk is 256 sites, then their inline entries: those are all the inline code reads, 8 bytes a site (32 for a
+// method's read) and side by side, where the sites themselves are 88 bytes apart. An entry starts as -1s (no shape)
+const IC_SLOT = 88, IC_SITES = 256 * IC_SLOT;
+const icSite = (scope, fastBytes = 0) => {
   const unit = unitOf(scope);
-  const ic = icSites[unit] ??= { site: 0, chunk: null };
+  const ic = icSites[unit] ??= { site: 0, chunk: null, fast: 0, chunks: [] };
   const index = ic.site++ % 256;
-  if (index === 0)
-    ic.chunk = dataSeg(unit, `#ic:${unit}:${ic.site}`, new Array(256 * IC_SLOT).fill(0));
+  if (index === 0) {
+    ic.chunk = dataSeg(unit, `#ic:${unit}:${ic.site}`, new Array(IC_SITES).fill(0));
+    ic.fast = 0;
+    ic.chunks.push(ic.chunk);
+  }
 
+  const bytes = data[ic.chunk], at = index * IC_SLOT;
+  const place = fastBytes === 0 ? 0xfff : (ic.fast / 8) | (fastBytes > 8 ? 0x8000 : 0);
+  bytes[at + 84] = place & 0xff;
+  bytes[at + 85] = place >> 8;
+  bytes[at + 86] = index;
   const chunk = DataRef(ic.chunk);
-  return index === 0 ? chunk : Bin('+', T.i32, chunk, Const(T.i32, index * IC_SLOT));
+  const site = { slot: index === 0 ? chunk : Bin('+', T.i32, chunk, Const(T.i32, at)), fast: fastBytes === 0 ? null : Bin('+', T.i32, chunk, Const(T.i32, IC_SITES + ic.fast)) };
+  for (let k = 0; k < fastBytes; k++) bytes.push(0xff);
+  ic.fast += fastBytes;
+  return site;
 };
+// a site with no inline entry (a literal's shape, a keyed read's entries)
+const icSlot = scope => icSite(scope).slot;
 
 let memberDemands, globalDemands;
 // values that can be the global object: globalThis, this, a param such as (function (global) {})(this)
@@ -5683,7 +5705,7 @@ const generateMember = (scope, decl, objValue = null) => {
       return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
     }
 
-    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSlot(scope), true, decl._methodRead, decl);
+    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSite(scope, decl._methodRead ? 32 : 8), true, decl._methodRead, decl);
 
     return builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
   };
@@ -7355,8 +7377,7 @@ export default (program, opts = {}) => {
   }
   irFinalizers.length = 0;
 
-  // a unit's last ic chunk only needs its sites
-  for (const unit in icSites) data[icSites[unit].chunk].length = ((icSites[unit].site - 1) % 256 + 1) * IC_SLOT;
+  // (a chunk keeps its 256 sites' room whatever it uses: its inline entries are found past them, and zeros are not stored)
 
   if (builtinGlobalInits.length !== 0) topLevelFunc.body.unshift(...builtinGlobalInits);
 
