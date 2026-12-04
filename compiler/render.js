@@ -4791,6 +4791,16 @@ ${st}void porf_gc_collect(int minor) {
     porf_gc_maybe_trim_memory();
   }
   porf_gc_young_survived = promoted;
+  // a window handed out blocks during the collection (after it was published at the start): reported once, the
+  // blocks published now (zeroed unpublished, they would have no alloc bit, and be handed out again while in use)
+  {
+    static int told = 0;
+    for (i32 ci = 0; ci < PORF_GC_NCLASSES; ci++) {
+      if (porf_gc_active[ci].cur == porf_gc_active[ci].lo) continue;
+      if (!told && getenv("PORF_GC_REPORT_WINDOWS")) { told = 1; fprintf(stderr, "porffor: gc: class %d handed out %u bytes during a collection (%s)\\n", (int)ci, porf_gc_active[ci].cur - porf_gc_active[ci].lo, minor ? "minor" : "full"); }
+      porf_gc_publish_window(ci);
+    }
+  }
   memset(porf_gc_active, 0, sizeof(porf_gc_active));
   porf_gc_window_bytes = 0;
   porf_gc_minor_mode = 0;
