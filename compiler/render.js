@@ -4876,6 +4876,19 @@ typedef u64 jsbits;
 #endif
 ${st}u8* PORF_SET_ONCE porf_mem;
 #define MEM porf_mem
+// type feedback's fast copies (codegen.js, feedbackPlan): PORF_TF_TRACE=1 at run time counts each check that failed,
+// by its number, printed every 65536 failures (per unit)
+static inline void porf_tf_fallback(int id) {
+  static int on = -1; static unsigned long long n; static unsigned counts[8192];
+  if (on < 0) on = getenv("PORF_TF_TRACE") != 0;
+  if (!on) return;
+  counts[id & 8191]++;
+  if ((++n & 65535) == 0) {
+    fprintf(stderr, "porth: tf fallbacks %llu:", n);
+    for (int i = 0; i < 8192; i++) if (counts[i] > n / 100) fprintf(stderr, " %d:%u", i, counts[i]);
+    fprintf(stderr, "\\n");
+  }
+}
 #define PORF_NOINLINE __attribute__((noinline))
 // js functions take and return a jsval's number in a float register and its type in a general one
 #if defined(__clang__) && defined(__aarch64__)

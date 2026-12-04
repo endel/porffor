@@ -3427,7 +3427,10 @@ const generateVar = (scope, decl) => {
     if (planned) {
       if (scope._feedbackFast) {
         const ref = Local(x.id.name, scope.locals[x.id.name]?.type ?? T.jsval);
-        if (ref[N_TYPE] === T.jsval) emitIf(scope, Bin('!=', T.i32, JvType(ref), Const(T.i32, TYPES.number)), () => stmt(scope, RawC('goto ' + planned.label)));
+        if (ref[N_TYPE] === T.jsval) emitIf(scope, Bin('!=', T.i32, JvType(ref), Const(T.i32, TYPES.number)), () => {
+          stmt(scope, RawC('porf_tf_fallback(' + planned.label.slice(3) + ')'));
+          stmt(scope, RawC('goto ' + planned.label));
+        });
         assign(scope, local(scope, planned.shadow, T.f64), ref[N_TYPE] === T.jsval ? JvNum(ref) : coerceValue(ref, T.f64));
       } else stmt(scope, RawC(planned.label + ':;', false));
     }
