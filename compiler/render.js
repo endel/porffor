@@ -1868,7 +1868,7 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
       // (an i32 global holding a block of the heap is a root only when named here: DataView's reinterpret scratch was
       // not, so the first full collection freed it, another object took its slot, and each float conversion wrote 8
       // bytes over that object: in birds a WebTransport prototype's method, scanned later as a function with garbage)
-      else if (g.type === T.ptr || (g.type === T.i32 && /(?:underlyingStore|underlyingBuckets|shapeTable|shapeHash|icMega|__Porffor_regex_cache|__Porffor_dataview_reinterpretTemp)$/.test(g.name))) {
+      else if (g.type === T.ptr || (g.type === T.i32 && /(?:underlyingStore|underlyingBuckets|shapeTable|shapeHash|icMega|keyIcMega|__Porffor_regex_cache|__Porffor_dataview_reinterpretTemp)$/.test(g.name))) {
         if (/underlyingStore$/.test(g.name)) {
           const buckets = sanitize(g.name.replace(/underlyingStore$/, 'underlyingBuckets'));
           const bucketsCap = sanitize(g.name.replace(/underlyingStore$/, 'underlyingBucketsCap'));

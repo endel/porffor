@@ -1613,9 +1613,24 @@ export const __Porffor_object_get_keyed = (_obj: any, key: any, slot: i32): any 
   return __Porffor_object_get(_obj, key);
 };
 
-// an own data slot found the generic way fills the entry; anything else (absent, an accessor, the prototype's) is read
-// the generic way each time
+// the site's entries missed (more shapes and keys than 8: Pixi's VAO caches, one per geometry, keyed by program): a
+// table every keyed site shares, 4096 of the same two words found by key and shape, before the generic find. An own
+// data slot found that way fills both; anything else (absent, an accessor, the prototype's) is read the generic way.
+// A global holding the heap's memory is a root only by name: keyIcMega is in render.js's list
+let keyIcMega: i32 = 0;
 export const __Porffor_object_get_keyedMiss = (_obj: any, key: any, k: i32, shape: i32, e: i32): any => {
+  let m: i32 = 0;
+  if (keyIcMega != 0) {
+    m = keyIcMega + (__Porffor_object_hashAvalanche(k ^ (shape << 15)) & 4095) * 8;
+    const own: i32 = Porffor.IR.loadI32(m, 4);
+    if (Porffor.fastAnd(Porffor.IR.loadI32(m, 0) == ~k, ((own >> 16) & 0xffff) == shape)) {
+      Porffor.IR.storeI32(e, 0, ~k);
+      Porffor.IR.storeI32(e, 4, own);
+      const values: i32 = Porffor.IR.loadI32(_obj, 12);
+      const i: i32 = own & 0xffff;
+      return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
+    }
+  }
   const name: any = ecma262.ToPropertyKey(key);
   const found: i32 = __Porffor_object_find(_obj, name, __Porffor_object_hash(name));
   if (Porffor.fastAnd(found != 0, found <= 0xffff)) {
@@ -1623,6 +1638,13 @@ export const __Porffor_object_get_keyedMiss = (_obj: any, key: any, k: i32, shap
     if ((__Porffor_object_slotFlags(_obj, i) & 0b0001) == 0) {
       Porffor.IR.storeI32(e, 0, ~k);
       Porffor.IR.storeI32(e, 4, (shape << 16) | i);
+      if (keyIcMega == 0) {
+        keyIcMega = Porffor.malloc(4096 * 8);
+        Porffor.IR.fill(keyIcMega, 0, 4096 * 8);
+        m = keyIcMega + (__Porffor_object_hashAvalanche(k ^ (shape << 15)) & 4095) * 8;
+      }
+      Porffor.IR.storeI32(m, 0, ~k);
+      Porffor.IR.storeI32(m, 4, (shape << 16) | i);
       return __Porffor_object_slotValue(_obj, i);
     }
   }
