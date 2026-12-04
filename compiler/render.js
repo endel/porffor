@@ -5143,6 +5143,29 @@ static inline f64 porf_nearest(f64 d) { f64 r = round(d); if (fabs(d - trunc(d))
 // Math.min and Math.max of two: NaN if either is, and -0 below +0
 static inline f64 porf_math_min(f64 a, f64 b) { return a != a || b != b ? NAN : a < b ? a : b < a ? b : signbit(a) ? a : b; }
 static inline f64 porf_math_max(f64 a, f64 b) { return a != a || b != b ? NAN : a > b ? a : b > a ? b : signbit(a) ? b : a; }
+// Math's libm functions called in place (builtins.js InlineCalls, and ** on numbers): C pow() gives 1 where JS gives NaN
+static inline f64 porf_math_pow(f64 b, f64 e) { return e != e || ((b == 1.0 || b == -1.0) && isinf(e)) ? NAN : pow(b, e); }
+static inline f64 porf_math_atan2(f64 y, f64 x) { return atan2(y, x); }
+static inline f64 porf_math_hypot(f64 a, f64 b) { return hypot(a, b); }
+static inline f64 porf_math_exp(f64 x) { return exp(x); }
+static inline f64 porf_math_log2(f64 x) { return log2(x); }
+static inline f64 porf_math_log(f64 x) { return log(x); }
+static inline f64 porf_math_log10(f64 x) { return log10(x); }
+static inline f64 porf_math_expm1(f64 x) { return expm1(x); }
+static inline f64 porf_math_log1p(f64 x) { return log1p(x); }
+static inline f64 porf_math_cbrt(f64 x) { return cbrt(x); }
+static inline f64 porf_math_sin(f64 x) { return sin(x); }
+static inline f64 porf_math_cos(f64 x) { return cos(x); }
+static inline f64 porf_math_tan(f64 x) { return tan(x); }
+static inline f64 porf_math_sinh(f64 x) { return sinh(x); }
+static inline f64 porf_math_cosh(f64 x) { return cosh(x); }
+static inline f64 porf_math_tanh(f64 x) { return tanh(x); }
+static inline f64 porf_math_asinh(f64 x) { return asinh(x); }
+static inline f64 porf_math_acosh(f64 x) { return acosh(x); }
+static inline f64 porf_math_atanh(f64 x) { return atanh(x); }
+static inline f64 porf_math_asin(f64 x) { return asin(x); }
+static inline f64 porf_math_acos(f64 x) { return acos(x); }
+static inline f64 porf_math_atan(f64 x) { return atan(x); }
 static inline f64 porf_f64_min(f64 a, f64 b) { return a != a ? a : b != b ? b : a < b ? a : b; }
 static inline f64 porf_f64_max(f64 a, f64 b) { return a != a ? a : b != b ? b : a > b ? a : b; }
 

@@ -1154,7 +1154,7 @@ const numericOp = (scope, op, l, r) => {
   switch (op) {
     case '-': case '*': case '/': return Bin(op, T.f64, l, r);
     case '%': return Bin('%', T.f64, reuse(scope, l), reuse(scope, r));
-    case '**': return JvNum(builtinCall(scope, '__Math_pow', [ Box(l, Const(T.i32, TYPES.number)), Box(r, Const(T.i32, TYPES.number)) ]));
+    case '**': return Call('porf_math_pow', [ l, r ], T.f64);
     default: return bitwiseOp(scope, op, l, r);
   }
 };
