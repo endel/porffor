@@ -4735,6 +4735,14 @@ ${st}void porf_gc_collect(int minor) {
     if (watching && watch >= porf_heap_base && watch < porf_heap_top) {
       const u32 g = porf_gc_gran(watch);
       const int alloc = porf_gc_bit(PORF_GC_B_ALLOC, g) != 0u, mark = porf_gc_bit(PORF_GC_B_MARK, g) != 0u, young = porf_gc_bit(PORF_GC_B_YOUNG, g) != 0u;
+      // its state whenever the alloc bit or kind changed since the last collection (a block live without an alloc bit
+      // would be handed out again)
+      { static int last_alloc = -1, last_kind = -1;
+        if (alloc != last_alloc || (int)porf_gc_kinds[g] != last_kind) {
+          fprintf(stderr, "porffor: gc watch state: collection %d (%s) block %u alloc %d marked %d young %d kind %u words %08x %08x\\n",
+            collection, minor ? "minor" : "full", watch, alloc, mark, young, (unsigned)porf_gc_kinds[g], *(u32*)(MEM + watch), *(u32*)(MEM + watch + 4));
+          last_alloc = alloc; last_kind = porf_gc_kinds[g];
+        } }
       if (alloc && !mark && (!minor || young)) {
         fprintf(stderr, "porffor: gc watch: collection %d (%s) frees %u (kind %u, words %08x %08x)", collection, minor ? "minor" : "full", watch, (unsigned)porf_gc_kinds[g], *(u32*)(MEM + watch), *(u32*)(MEM + watch + 4));
         if (holder >= porf_heap_base && holder < porf_heap_top) {
