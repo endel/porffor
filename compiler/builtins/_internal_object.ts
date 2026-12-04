@@ -2891,13 +2891,21 @@ export const __Porffor_typeProfile = (site: i32, value: any): void => {
   Porffor.c`{
     static int on = -1; static double after = 0; static unsigned long long total;
     static unsigned sites[65536]; static unsigned masks[65536]; static unsigned long long counts[65536];
-    if (on < 0) { const char* s = getenv("PORTH_TYPE_PROFILE"); on = s != 0; after = s ? atof(s) * 1000.0 : 0; }
+    // what each site returned over the whole run, rewritten to PORTH_TYPE_PROFILE_OUT with each summary as
+    // "site mask count" lines (scripts/type-feedback.mjs joins them with the build's site names)
+    static unsigned allmasks[65536]; static unsigned long long allcounts[65536];
+    static const char* out_path = 0;
+    if (on < 0) { const char* s = getenv("PORTH_TYPE_PROFILE"); on = s != 0; after = s ? atof(s) * 1000.0 : 0; out_path = getenv("PORTH_TYPE_PROFILE_OUT"); }
     if (on && porf_performance_now() >= after) {
       const unsigned t = (unsigned)porf_jv_type(value);
       unsigned h = ((unsigned)site * 2654435761u) >> 16;
       for (int n = 0; n < 65536; n++, h = (h + 1) & 65535u) {
         if (sites[h] == 0) { sites[h] = (unsigned)site; masks[h] = 0; counts[h] = 0; }
-        if (sites[h] == (unsigned)site) { masks[h] |= 1u << (t == 1 ? 1 : t == 0 ? 0 : t == 2 ? 2 : t == 7 ? 3 : t == 72 ? 4 : t == 6 ? 5 : (t & 0x80) ? 6 : t >= 0x40 && t < 0x50 ? 7 : 8); counts[h]++; break; }
+        if (sites[h] == (unsigned)site) {
+          const unsigned bit = 1u << (t == 1 ? 1 : t == 0 ? 0 : t == 2 ? 2 : t == 7 ? 3 : t == 72 ? 4 : t == 6 ? 5 : (t & 0x80) ? 6 : t >= 0x40 && t < 0x50 ? 7 : 8);
+          masks[h] |= bit; counts[h]++; allmasks[h] |= bit; allcounts[h]++;
+          break;
+        }
       }
       if ((++total & ((1u << 24) - 1)) == 0) {
         // reads at sites that only ever gave numbers, only objects (incl. arrays, functions), anything else
@@ -2915,6 +2923,13 @@ export const __Porffor_typeProfile = (site: i32, value: any): void => {
         const double all = (double)(num + obj + mixednum + other);
         fprintf(stderr, "porth: type profile, %u sites read (%u number-only): numbers only %.1f%%, objects only %.1f%%, numbers and others %.1f%%, other %.1f%%\n",
           nsites, numsites, 100.0 * num / all, 100.0 * obj / all, 100.0 * mixednum / all, 100.0 * other / all);
+      }
+      if (out_path && (total & ((1u << 22) - 1)) == 0) {
+        FILE* f = fopen(out_path, "wb");
+        if (f) {
+          for (int i = 0; i < 65536; i++) if (sites[i] != 0 && allcounts[i] != 0) fprintf(f, "%u %u %llu\n", sites[i], allmasks[i], allcounts[i]);
+          fclose(f);
+        }
       }
     }
   }`;

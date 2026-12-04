@@ -5233,6 +5233,22 @@ const icHit = (scope, o, slot) => {
   const type = Bin('+', T.u32, values, Bin('+', T.u32, i, Bin('*', T.u32, group, Const(T.u32, 64))));
   return [ value, type, Bin('&&', T.i32, Bin('!=', T.u32, shape, Const(T.u32, 0)), Bin('==', T.u32, Bin('>>', T.u32, own, Const(T.u32, 16)), shape)), ptr, shape ];
 };
+// type feedback: a property read's site named by its unit and its place in that unit's source, which a rebuild of the
+// same source keeps. A training build (PORF_TYPE_PROFILE=1) numbers its sites and writes the names to
+// PORF_TYPE_PROFILE=<file>.sites.json beside the run's counts; scripts/type-feedback.mjs joins the two, and a build
+// with PORF_TYPE_FEEDBACK=<file> reads what each site returned (a mask of types, siteTypes)
+let typeSiteKeys, typeFeedback;
+// (a member expression porffor made itself, as x.y++ makes, has no place of its own: its property's or object's)
+const typeSiteKey = (scope, node) => unitOf(scope) + ':' + (node.start ?? node.property?.start ?? node.object?.start ?? 'none');
+const typeSiteId = (scope, node) => {
+  typeSiteKeys.push(typeSiteKey(scope, node));
+  return typeSiteKeys.length;
+};
+// bits of the mask, as the runtime records them: 0 undefined, 1 number, 2 boolean, 3 object, 4 array, 5 function,
+// 6 string, 7 typed array, 8 anything else
+const TYPE_MASK_NUMBER = 1 << 1;
+const siteTypes = (scope, node) => typeFeedback?.[typeSiteKey(scope, node)]?.[0] ?? null;
+
 // inline hit on the receiver's own prototype, for a method's read (obj.m(...), where an own hit is rare: on birds
 // seven in ten calls into get_ic were these): the site's first prototype entry (slot + 16: the receiver's shape, the
 // holder, the holder's shape << 16 | its slot index, the epoch) when it is data there (epoch -1), the holder is still
@@ -5257,7 +5273,7 @@ const icProtoHit = (scope, o, slot, ptr, shape) => {
   return [ value, type, hit ];
 };
 // ic keys are bytestrings, passed as their pointer
-const icGet = (scope, obj, key, slot, inline, method = false) => {
+const icGet = (scope, obj, key, slot, inline, method = false, site = null) => {
   if (!inline) return builtinCall(scope, '__Porffor_object_get_ic', [ obj, JvPtr(key), slot ]);
   const o = reuse(scope, coerceValue(obj, T.jsval)), s = reuse(scope, slot);
   const [ value, type, hit, ptr, shape ] = icHit(scope, o, s);
@@ -5267,10 +5283,11 @@ const icGet = (scope, obj, key, slot, inline, method = false) => {
     miss = Select(pHit, Box(Load('f64', pValue, 8), Load('u8', pType, 0)), miss);
   }
   const read = Select(hit, Box(Load('f64', value, 8), Load('u8', type, 0)), miss);
-  // PORF_TYPE_PROFILE=1 at compile time (training builds): each site's results recorded by type, keyed by its slot
+  // PORF_TYPE_PROFILE=1 at compile time (training builds): each site's results recorded by type, keyed by a number
+  // that names the site (typeSiteId), so a later build can find what its sites returned
   if (process.env.PORF_TYPE_PROFILE && !globalThis.precompile) {
     const res = reuse(scope, read);
-    exprStmt(scope, builtinCall(scope, '__Porffor_typeProfile', [ s, res ]));
+    exprStmt(scope, builtinCall(scope, '__Porffor_typeProfile', [ site ? Const(T.i32, typeSiteId(scope, site)) : s, res ]));
     return res;
   }
   return read;
@@ -5535,7 +5552,7 @@ const generateMember = (scope, decl, objValue = null) => {
       return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
     }
 
-    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSlot(scope), true, decl._methodRead);
+    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSlot(scope), true, decl._methodRead, decl);
 
     return builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
   };
@@ -6988,6 +7005,13 @@ export default (program, opts = {}) => {
   globals['#ind'] = 0;
   funcs = []; funcsByIndex = [];
   methodFuncs = Object.create(null);
+  typeSiteKeys = [];
+  if (process.env.PORF_TYPE_FEEDBACK && !globalThis.precompile) typeFeedback = JSON.parse(process.getBuiltinModule('fs').readFileSync(process.env.PORF_TYPE_FEEDBACK, 'utf8'));
+  // the training build's site names, for scripts/type-feedback.mjs
+  if (process.env.PORF_TYPE_PROFILE && process.env.PORF_TYPE_PROFILE !== '1' && !globalThis.precompile) {
+    const out = process.env.PORF_TYPE_PROFILE + '.sites.json';
+    process.on('exit', () => process.getBuiltinModule('fs').writeFileSync(out, JSON.stringify(typeSiteKeys)));
+  }
   builtinMethodNames = null;
   funcIndex = Object.create(null);
   funcNameCollisions = Object.create(null);
