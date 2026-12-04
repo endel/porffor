@@ -5270,6 +5270,44 @@ const siteTypes = (scope, node) => typeFeedback?.[typeSiteKey(scope, node)]?.[0]
 // the copies at a statement's end is sound: no closures (their environments), try, generators, async or arguments in
 // the function, and none of those consts inside for-of, for-in or switch (state of their own in each copy)
 const FEEDBACK_MIN_READS = 1000;
+// whether an expression is a number whenever the reads in it give what training saw (reads.hot: one of them hot and
+// number-only): arithmetic but + is a number unless BigInt, + of two numbers, Math's functions, consts planned above
+const feedbackMath = new Set([ 'abs', 'acos', 'acosh', 'asin', 'asinh', 'atan', 'atan2', 'atanh', 'cbrt', 'ceil', 'cos', 'cosh', 'exp', 'expm1', 'floor', 'fround', 'hypot', 'imul', 'log', 'log10', 'log1p', 'log2', 'max', 'min', 'pow', 'random', 'round', 'sign', 'sin', 'sinh', 'sqrt', 'tan', 'tanh', 'trunc', 'clz32' ]);
+const likelyNumber = (func, node, plan, reads) => {
+  switch (node.type) {
+    case 'Literal': return typeof node.value === 'number';
+    case 'MemberExpression': {
+      if (node.computed) return false;
+      // (x.y++ reads through a member porffor makes, named by its property's place)
+      const entry = typeFeedback[typeSiteKey(func, node)] ?? typeFeedback[unitOf(func) + ':' + node.property?.start];
+      if (!entry || entry[0] !== TYPE_MASK_NUMBER) return false;
+      if (entry[1] >= FEEDBACK_MIN_READS) reads.hot = true;
+      return true;
+    }
+    case 'Identifier':
+      // a const planned above makes what is computed from it worth planning too
+      if (plan.has(node._resolvedVariable?.node)) { reads.hot = true; return true; }
+      return node._resolvedVariable?.node?._storageType === TYPES.number;
+    case 'UpdateExpression': return node.argument.type === 'MemberExpression' ? likelyNumber(func, node.argument, plan, reads) : true;
+    case 'UnaryExpression': return node.operator === '+' || ((node.operator === '-' || node.operator === '~') && likelyNumber(func, node.argument, plan, reads));
+    case 'BinaryExpression':
+      if (node.operator === '+') return likelyNumber(func, node.left, plan, reads) && likelyNumber(func, node.right, plan, reads);
+      if ([ '-', '*', '/', '%', '**', '|', '&', '^', '<<', '>>', '>>>' ].includes(node.operator)) {
+        // both looked at, for a hot read on either side
+        const l = likelyNumber(func, node.left, plan, reads), r = likelyNumber(func, node.right, plan, reads);
+        return l || r || true;
+      }
+      return false;
+    case 'ConditionalExpression': return likelyNumber(func, node.consequent, plan, reads) && likelyNumber(func, node.alternate, plan, reads);
+    case 'LogicalExpression': return node.operator !== '&&' && likelyNumber(func, node.left, plan, reads) && likelyNumber(func, node.right, plan, reads);
+    case 'CallExpression': {
+      const name = node.callee.type === 'Identifier' ? node.callee.name : null;
+      if (name?.startsWith('__Math_') && feedbackMath.has(name.slice(7))) { for (const a of node.arguments) likelyNumber(func, a, plan, reads); return true; }
+      return false;
+    }
+  }
+  return false;
+};
 let feedbackLabels = 0;
 const feedbackPlan = (func, decl, body) => {
   if (func.generator || func.async || func.usesArguments || decl.generator || decl.async || func.closureOwnLocals || func.closureCaptures) return null;
@@ -5282,11 +5320,14 @@ const feedbackPlan = (func, decl, body) => {
     if (isFuncType(node.type) || node.type === 'ClassExpression' || node.type === 'ClassDeclaration' || node.type === 'TryStatement' || node.type === 'WithStatement') { refused = true; return; }
     if (node.type === 'Identifier' && node.name === 'arguments') { refused = true; return; }
     const loopState = inside || node.type === 'ForOfStatement' || node.type === 'ForInStatement' || node.type === 'SwitchStatement';
-    if (node.type === 'VariableDeclaration' && node.kind === 'const' && !inside) {
+    // a let never written again is a const here
+    if (node.type === 'VariableDeclaration' && (node.kind === 'const' || node.kind === 'let') && !inside) {
       for (const x of node.declarations) {
-        if (x.id?.type !== 'Identifier' || x.id._boxed || x.init?.type !== 'MemberExpression' || x.init.computed) continue;
-        const entry = typeFeedback[typeSiteKey(func, x.init)];
-        if (!entry || entry[0] !== TYPE_MASK_NUMBER || entry[1] < FEEDBACK_MIN_READS) continue;
+        if (x.id?.type !== 'Identifier' || x.id._boxed || !x.init || (node.kind === 'let' && x.id._writes)) continue;
+        // planned for a read seen hot and only ever a number, or arithmetic over such (likely a number: a wrong guess
+        // costs the generic copy, never a wrong answer)
+        const reads = { hot: false };
+        if (!likelyNumber(func, x.init, plan, reads) || !reads.hot) continue;
         const n = ++feedbackLabels;
         plan.set(x.id, { label: 'tf_' + n, shadow: x.id.name + '#tf' + n });
       }
