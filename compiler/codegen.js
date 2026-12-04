@@ -2603,11 +2603,17 @@ const generateCall = (scope, decl) => {
 // with only the arguments it takes, else the dynamic call. A direct call skips the function table, the thunk and the
 // six boxed argument slots, and lets C inline a small method in its unit. Only methods with no environment (a class
 // mints a record per evaluation, so the index is the identity), not async or a generator
-let methodFuncs;
+let methodFuncs, builtinMethodNames;
+const builtinMethodName = name => {
+  builtinMethodNames ??= new Set(Object.keys(builtinFuncs).map(x => /_prototype_([A-Za-z0-9_]+)$/.exec(x)?.[1]).filter(Boolean));
+  return builtinMethodNames.has(name);
+};
 const devirtualCall = (scope, decl, callee, calleeVal, thisVal, argVals) => {
   if (globalThis.precompile || decl._new || decl.optional || callee.computed || callee.property?.type !== 'Identifier') return null;
   const candidates = methodFuncs[callee.property.name];
-  if (!candidates || candidates.length > 2) return null;
+  // up to four for a name no builtin prototype has (update, emit), where a receiver is almost always one of them; two
+  // for one it has (push, set), whose receivers are mostly builtins the guards cost a miss each
+  if (!candidates || candidates.length > (builtinMethodName(callee.property.name) ? 2 : 4)) return null;
   const usable = candidates.filter(m => !hasClosureCaptures(m) && !m.closureAware && !m.selfAware && !m.async && !m.generator && !m.constr);
   if (usable.length !== candidates.length) return null;
   let call = CallDynamic(calleeVal, coerceValue(thisVal, T.jsval), argVals, null, null);
@@ -5280,6 +5286,29 @@ const icSet = (scope, obj, key, value, slot, inline) => {
   }, () => exprStmt(scope, builtinCall(scope, '__Porffor_object_set_ic', [ o, JvPtr(key), v, s, Const(T.i32, scope.strict ? 1 : 0) ])));
   return v;
 };
+// obj[k] through the site's keyed cache (__Porffor_object_get_keyed): its hit read in place, an object of a shape
+// the entry for k (an integer from 0, its ones' complement in the entry's first word) holds, else the builtin
+const keyedGet = (scope, obj, key, slot) => {
+  const s = reuse(scope, slot), o = reuse(scope, coerceValue(obj, T.jsval)), k = reuse(scope, coerceValue(key, T.jsval));
+  const num = reuse(scope, Select(Bin('==', T.i32, JvType(k), Const(T.i32, TYPES.number)), JvNum(k), Const(T.f64, -1)));
+  const index = reuse(scope, Convert(T.u32, num, CONVERT_CHECKED));
+  const ptr = reuse(scope, Select(Bin('==', T.i32, JvType(o), Const(T.i32, TYPES.object)), JvPtr(o), Const(T.u32, 0)));
+  const shape = reuse(scope, Select(Bin('!=', T.u32, ptr, Const(T.u32, 0)), Load('u16', ptr, 6), Const(T.u32, 0)));
+  const entry = reuse(scope, Bin('+', T.u32, s, Bin('*', T.u32, Bin('&', T.u32, Bin('^', T.u32, index, shape), Const(T.u32, 7)), Const(T.u32, 8))));
+  const own = reuse(scope, Load('u32', entry, 4));
+  const hit = Bin('&&', T.i32,
+    Bin('&&', T.i32, Bin('==', T.f64, num, Convert(T.f64, index)), Bin('<=', T.u32, index, Const(T.u32, 2147483647))),
+    Bin('&&', T.i32, Bin('!=', T.u32, shape, Const(T.u32, 0)),
+      Bin('&&', T.i32, Bin('==', T.u32, Load('u32', entry, 0), Un('~', T.u32, index)), Bin('==', T.u32, Bin('>>', T.u32, own, Const(T.u32, 16)), shape))));
+  // only loaded on a hit
+  const i = Bin('&', T.u32, own, Const(T.u32, 0xffff));
+  const group = Bin('>>', T.u32, i, Const(T.u32, 3));
+  const values = Load('u32', ptr, 12);
+  const value = Bin('+', T.u32, values, Bin('+', T.u32, Bin('*', T.u32, i, Const(T.u32, 8)), Bin('*', T.u32, group, Const(T.u32, 8))));
+  const type = Bin('+', T.u32, values, Bin('+', T.u32, i, Bin('*', T.u32, group, Const(T.u32, 64))));
+  return Select(hit, Box(Load('f64', value, 8), Load('u8', type, 0)), builtinCall(scope, '__Porffor_object_get_keyed', [ o, k, s ]));
+};
+
 // top-level code outside loops runs once, so a cache there only costs memory
 const runsOnce = scope => scope.topLevel && !scope.loops;
 const inLoop = (scope, gen) => {
@@ -5502,7 +5531,7 @@ const generateMember = (scope, decl, objValue = null) => {
     if (hash == null) {
       // a key that can be an integer (records keyed by ids) through the site's keyed cache; strings the generic way
       if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object) && (propertyKnown == null || propertyKnown === TYPES.number))
-        return builtinCall(scope, '__Porffor_object_get_keyed', [ obj, key, icSlot(scope) ]);
+        return keyedGet(scope, obj, key, icSlot(scope));
       return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
     }
 
@@ -6959,6 +6988,7 @@ export default (program, opts = {}) => {
   globals['#ind'] = 0;
   funcs = []; funcsByIndex = [];
   methodFuncs = Object.create(null);
+  builtinMethodNames = null;
   funcIndex = Object.create(null);
   funcNameCollisions = Object.create(null);
   depth = [];
