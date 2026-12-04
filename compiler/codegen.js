@@ -5274,75 +5274,12 @@ const icSet = (scope, obj, key, value, slot, inline) => {
   const o = reuse(scope, coerceValue(obj, T.jsval)), s = reuse(scope, slot), v = reuse(scope, coerceValue(value, T.jsval));
   const [ valuePtr, typePtr, hit ] = icHit(scope, o, s);
   emitIf(scope, hit, () => {
-    // a property changed: reads kept by cachedMemberRead end (the store's slow path is a builtin, which moves it too)
-    if (!globalThis.precompile) stmt(scope, RawC('porf_epoch += 1.0'));
     stmt(scope, Store('f64', valuePtr, 8, JvNum(v)));
     stmt(scope, Store('u8', typePtr, 0, JvType(v)));
     stmt(scope, If(canReferenceCheck(scope, v), [ GcBarrier(JvPtr(o), Const(T.i32, TYPES.object)) ]));
   }, () => exprStmt(scope, builtinCall(scope, '__Porffor_object_set_ic', [ o, JvPtr(key), v, s, Const(T.i32, scope.strict ? 1 : 0) ])));
   return v;
 };
-// x.p read again in the same function, with nothing between that could have changed a property (porf_epoch, moved
-// by every inline store, every builtin but those that only read, every collection) and x still the same object:
-// the value read before. The first read keeps the count it saw unless something moved it during the read (a getter,
-// a proxy's trap), so a getter still runs every time. Only for x.p read twice or more in the function (or once in a
-// loop): this, a name or a chain of names before it
-const memberReadKey = node => {
-  if (node.type === 'ThisExpression') return 'this';
-  if (node.type === 'Identifier') return node.name;
-  if (node.type === 'MemberExpression' && !node.computed && node.property?.type === 'Identifier') {
-    const o = memberReadKey(node.object);
-    return o && o + '.' + node.property.name;
-  }
-  return null;
-};
-const readCountFuncs = new Set([ 'FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration', 'ClassDeclaration', 'ClassExpression' ]);
-const readCountLoops = new Set([ 'ForStatement', 'ForInStatement', 'ForOfStatement', 'WhileStatement', 'DoWhileStatement' ]);
-const countMemberReads = body => {
-  const counts = new Map();
-  const walk = (node, weight, written) => {
-    if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) {
-      for (const x of node) walk(x, weight, false);
-      return;
-    }
-    if (typeof node.type !== 'string' || readCountFuncs.has(node.type)) return;
-    if (readCountLoops.has(node.type)) weight = 2;
-    if (node.type === 'MemberExpression' && !written && !node.computed && node.property?.type === 'Identifier') {
-      const k = memberReadKey(node);
-      if (k) counts.set(k, (counts.get(k) ?? 0) + weight);
-    }
-    for (const key in node) {
-      if (key[0] === '_' || key === 'loc' || key === 'range' || key === 'parent') continue;
-      const child = node[key];
-      if (child && typeof child === 'object') walk(child, weight, (node.type === 'AssignmentExpression' && key === 'left') || (node.type === 'UpdateExpression' && key === 'argument'));
-    }
-  };
-  walk(body, 1, false);
-  return counts;
-};
-const cachedMemberRead = (scope, decl, obj, read) => {
-  if (globalThis.precompile || process.env.PORF_NO_READ_REUSE) return null;
-  const k = memberReadKey(decl);
-  if (!k || !scope.ast) return null;
-  const counts = scope._memberReads ??= countMemberReads(scope.ast.body ?? scope.ast);
-  if ((counts.get(k) ?? 0) < 2) return null;
-  const ids = scope._readCache ??= new Map();
-  let id = ids.get(k);
-  if (id == null) ids.set(k, id = ids.size);
-  const v = local(scope, '#rr_v' + id, T.jsval), e = local(scope, '#rr_e' + id, T.f64), o = local(scope, '#rr_o' + id, T.u32);
-  const epoch = () => Call('porf_epoch_now', [], T.f64);
-  const isObject = () => Bin('==', T.i32, JvType(obj), Const(T.i32, TYPES.object));
-  const hit = Bin('&&', T.i32, Bin('&&', T.i32, isObject(), Bin('==', T.u32, JvPtr(obj), o)), Bin('==', T.f64, e, epoch()));
-  emitIf(scope, Un('!', T.i32, hit), () => {
-    const e0 = reuse(scope, epoch());
-    assign(scope, v, coerceValue(read(), T.jsval));
-    assign(scope, e, Select(Bin('&&', T.i32, isObject(), Bin('==', T.f64, epoch(), e0)), e0, Const(T.f64, 0)));
-    assign(scope, o, JvPtr(obj));
-  });
-  return v;
-};
-
 // top-level code outside loops runs once, so a cache there only costs memory
 const runsOnce = scope => scope.topLevel && !scope.loops;
 const inLoop = (scope, gen) => {
@@ -5569,10 +5506,7 @@ const generateMember = (scope, decl, objValue = null) => {
       return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
     }
 
-    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) {
-      const read = () => icGet(scope, obj, key, icSlot(scope), true, decl._methodRead);
-      return cachedMemberRead(scope, decl, obj, read) ?? read();
-    }
+    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSlot(scope), true, decl._methodRead);
 
     return builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
   };
