@@ -124,6 +124,18 @@ const ALWAYS_INLINE = new Set([
   '__Porffor_object_slotFlags', '__Porffor_object_slotValue', '__Porffor_object_slotWrite', '__Porffor_object_slotRead', '__Porffor_object_entryIs', '__Porffor_strcmp'
 ]);
 
+// builtins on the property read path that change no property and call no user code but through those that move
+// porf_epoch (slotRead for getters, the proxy builtins): a read through them can be reused
+const EPOCH_READS = new Set([
+  '__Porffor_object_get_ic', '__Porffor_object_get_icSlow', '__Porffor_object_get_icMiss', '__Porffor_object_icEntry',
+  '__Porffor_object_icOwnWord', '__Porffor_object_icStoreProto', '__Porffor_object_icStoreMega', '__Porffor_object_icHash',
+  '__Porffor_object_icFlagChainTo', '__Porffor_object_icFlagProto', '__Porffor_object_hashAvalanche', '__Porffor_object_hash',
+  '__Porffor_object_valueAt', '__Porffor_object_typeAt', '__Porffor_object_shapeDescriptors', '__Porffor_object_shapeFind',
+  '__Porffor_object_find', '__Porffor_object_lookupEntry', '__Porffor_object_slotFlags', '__Porffor_object_slotHash',
+  '__Porffor_object_slotValue', '__Porffor_object_getPrototype', '__Porffor_object_get', '__Porffor_object_get_withHash',
+  '__Porffor_object_get_keyed', '__Porffor_object_get_keyedMiss'
+]);
+
 const sanitizeMemo = new Map();
 const sanitizeUsed = new Set();
 export const sanitize = str => {
@@ -1661,6 +1673,8 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
       const t = f.locals[name].type;
       emit(`  ${CT[t]} ${sanitize(name)}${t === T.jsval ? ' = JV_UNDEFINED' : ' = 0'};\n`);
     }
+    // a builtin can change properties (or call a getter, a setter, a trap): kept reads end, unless it only reads
+    if (f.internal && !EPOCH_READS.has(f.name)) emit('  porf_epoch += 1.0;\n');
     renderStmts(f.body);
     emit(`}\n\n`);
   };
@@ -4635,6 +4649,8 @@ static void porf_gc_verify_marks(void) {
 
 ${st}void porf_gc_collect(int minor) {
   if (porf_heap_base == 0) return;
+  // a block freed now can come back as another object at the same address: reads kept by address end here
+  porf_epoch += 1.0;
   // PORF_GC_WATCH_OBJ=<object> (diagnostic): at each collection's start, the object's slots that changed since the
   // last, and any that point at a block no longer allocated
   {
@@ -4875,6 +4891,10 @@ typedef u64 jsbits;
 #define PORF_SET_ONCE
 #endif
 ${st}u8* PORF_SET_ONCE porf_mem;
+// what can change a property moves this on (a store, a builtin, a collection): a function reuses a property it
+// read while this holds still (codegen.js, cachedMemberRead). A double, so it never wraps
+${st}f64 porf_epoch = 1.0;
+static inline f64 porf_epoch_now(void) { return porf_epoch; }
 #define MEM porf_mem
 #define PORF_NOINLINE __attribute__((noinline))
 // js functions take and return a jsval's number in a float register and its type in a general one
