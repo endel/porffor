@@ -2591,7 +2591,36 @@ const generateCall = (scope, decl) => {
       () => internalThrow(scope, 'TypeError', `${exprText(callee)} is not a function`));
   }
 
+  if (!spreadArr && !decl._new && callee.type === 'MemberExpression' && callee.object.type !== 'Super') {
+    const direct = devirtualCall(scope, decl, callee, calleeVal, thisVal, argVals);
+    if (direct) return direct;
+  }
   return CallDynamic(calleeVal, coerceValue(thisVal, T.jsval), argVals, decl._new ? calleeVal : null, spreadArr);
+};
+
+// obj.m(...) where the program has one or two methods named m: the function index in the callee's record (its first
+// word, what the dynamic call dispatches on) compared with each one's, and that function called directly on a match,
+// with only the arguments it takes, else the dynamic call. A direct call skips the function table, the thunk and the
+// six boxed argument slots, and lets C inline a small method in its unit. Only methods with no environment (a class
+// mints a record per evaluation, so the index is the identity), not async or a generator
+let methodFuncs;
+const devirtualCall = (scope, decl, callee, calleeVal, thisVal, argVals) => {
+  if (globalThis.precompile || decl._new || decl.optional || callee.computed || callee.property?.type !== 'Identifier') return null;
+  const candidates = methodFuncs[callee.property.name];
+  if (!candidates || candidates.length > 2) return null;
+  const usable = candidates.filter(m => !hasClosureCaptures(m) && !m.closureAware && !m.selfAware && !m.async && !m.generator && !m.constr);
+  if (usable.length !== candidates.length) return null;
+  let call = CallDynamic(calleeVal, coerceValue(thisVal, T.jsval), argVals, null, null);
+  for (let i = usable.length - 1; i >= 0; i--) {
+    const m = usable[i];
+    if (m.ast?._lateBody) m.referenced = true;
+      else m.generate?.();
+    const direct = coerceValue(Call(m.index, buildDirectArgs(scope, decl, m, argVals, null, thisVal), m.retType ?? T.jsval), T.jsval);
+    // && in C: the record is read only for a function
+    const hit = Bin('&&', T.i32, Bin('==', T.i32, JvType(calleeVal), Const(T.i32, TYPES.function)), Bin('==', T.u32, Load('u32', JvPtr(calleeVal), 0), FuncIdx(m.index)));
+    call = Select(hit, direct, call);
+  }
+  return call;
 };
 
 // derived constructors have no this until super() returns
@@ -6634,6 +6663,8 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
     }
   };
   decl._porfforFunc = func;
+  // methods by name, for calls of them made direct when the callee is one of these (see devirtualCall)
+  if (decl._method && !globalThis.precompile && !decl.generator && !decl.async && decl.id?.name) (methodFuncs[decl.id.name] ??= []).push(func);
 
   if (!decl._method && !decl._noFuncIndex) setFuncIndex(name, func.index);
   if (decl.type === 'FunctionDeclaration' && !decl._onlyConstr) bindNamedFunction(scope, name, func);
@@ -6927,6 +6958,7 @@ export default (program, opts = {}) => {
   globals = Object.create(null);
   globals['#ind'] = 0;
   funcs = []; funcsByIndex = [];
+  methodFuncs = Object.create(null);
   funcIndex = Object.create(null);
   funcNameCollisions = Object.create(null);
   depth = [];
