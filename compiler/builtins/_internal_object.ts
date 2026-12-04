@@ -1575,6 +1575,14 @@ export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => 
       // (called in a function of its own, last: a call in get_ic itself would make every read through it save registers)
       if (Porffor.fastAnd(epoch == -3, Porffor.fastOr(holder == proto, proto == 0), Porffor.IR.loadU16(holder, 6) == ((at >> 16) & 0xffff)))
         return __Porffor_object_icGetter(Porffor.IR.loadI32(__Porffor_object_valueAt(Porffor.IR.loadI32(holder, 12), at & 0xffff), 0), _obj);
+      // data further up the chain (a parent class's method), read here instead of through icSlow: icEntry's test (no
+      // prototype changed since, the receiver's prototype still one) and the holder still of the shape it had then,
+      // when the slot was data
+      if (Porffor.fastAnd(holder != 0, epoch == icEpoch, at > 0xffff, Porffor.fastOr(proto == 0, (Porffor.IR.loadU8(proto, 4) & 0b10000) != 0), Porffor.IR.loadU16(holder, 6) == ((at >> 16) & 0xffff))) {
+        const values: i32 = Porffor.IR.loadI32(holder, 12);
+        const i: i32 = at & 0xffff;
+        return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
+      }
     }
   }
 

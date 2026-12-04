@@ -2563,6 +2563,8 @@ const generateCall = (scope, decl) => {
     calleeVal = generateSuperMember(scope, callee, thisVal);
   } else if (!decl._new && callee.type === 'MemberExpression') {
     thisVal = reuseBefore(scope, generate(scope, callee.object), decl.arguments);
+    // a method's read: its cache is checked inline on the prototype too (see icProtoHit)
+    callee._methodRead = true;
     calleeVal = generateMember(scope, callee, thisVal);
   } else {
     calleeVal = generate(scope, decl.callee);
@@ -5194,14 +5196,42 @@ const icHit = (scope, o, slot) => {
   const values = Load('u32', ptr, 12);
   const value = Bin('+', T.u32, values, Bin('+', T.u32, Bin('*', T.u32, i, Const(T.u32, 8)), Bin('*', T.u32, group, Const(T.u32, 8))));
   const type = Bin('+', T.u32, values, Bin('+', T.u32, i, Bin('*', T.u32, group, Const(T.u32, 64))));
-  return [ value, type, Bin('&&', T.i32, Bin('!=', T.u32, shape, Const(T.u32, 0)), Bin('==', T.u32, Bin('>>', T.u32, own, Const(T.u32, 16)), shape)) ];
+  return [ value, type, Bin('&&', T.i32, Bin('!=', T.u32, shape, Const(T.u32, 0)), Bin('==', T.u32, Bin('>>', T.u32, own, Const(T.u32, 16)), shape)), ptr, shape ];
+};
+// inline hit on the receiver's own prototype, for a method's read (obj.m(...), where an own hit is rare: on birds
+// seven in ten calls into get_ic were these): the site's first prototype entry (slot + 16: the receiver's shape, the
+// holder, the holder's shape << 16 | its slot index, the epoch) when it is data there (epoch -1), the holder is still
+// the receiver's prototype (0: Object.prototype) and still of that shape; the same test get_ic makes first. Every load
+// is in the program's memory whatever the receiver, so none needs guarding
+const icProtoHit = (scope, o, slot, ptr, shape) => {
+  const holder = reuse(scope, Load('u32', slot, 20));
+  const at = reuse(scope, Load('u32', slot, 24));
+  const proto = Load('u32', ptr, 8);
+  const hit = Bin('&&', T.i32,
+    Bin('&&', T.i32,
+      Bin('&&', T.i32, Bin('!=', T.u32, shape, Const(T.u32, 0)), Bin('==', T.u32, Load('u32', slot, 16), shape)),
+      Bin('&&', T.i32, Bin('==', T.i32, Load('i32', slot, 28), Const(T.i32, -1)), Bin('>', T.u32, at, Const(T.u32, 0xffff)))),
+    Bin('&&', T.i32,
+      Bin('||', T.i32, Bin('==', T.u32, holder, proto), Bin('==', T.u32, Load('u32', ptr, 8), Const(T.u32, 0))),
+      Bin('==', T.u32, Load('u16', holder, 6), Bin('>>', T.u32, at, Const(T.u32, 16)))));
+  const i = Bin('&', T.u32, at, Const(T.u32, 0xffff));
+  const group = Bin('>>', T.u32, i, Const(T.u32, 3));
+  const values = Load('u32', holder, 12);
+  const value = Bin('+', T.u32, values, Bin('+', T.u32, Bin('*', T.u32, i, Const(T.u32, 8)), Bin('*', T.u32, group, Const(T.u32, 8))));
+  const type = Bin('+', T.u32, values, Bin('+', T.u32, i, Bin('*', T.u32, group, Const(T.u32, 64))));
+  return [ value, type, hit ];
 };
 // ic keys are bytestrings, passed as their pointer
-const icGet = (scope, obj, key, slot, inline) => {
+const icGet = (scope, obj, key, slot, inline, method = false) => {
   if (!inline) return builtinCall(scope, '__Porffor_object_get_ic', [ obj, JvPtr(key), slot ]);
   const o = reuse(scope, coerceValue(obj, T.jsval)), s = reuse(scope, slot);
-  const [ value, type, hit ] = icHit(scope, o, s);
-  const read = Select(hit, Box(Load('f64', value, 8), Load('u8', type, 0)), builtinCall(scope, '__Porffor_object_get_ic', [ o, JvPtr(key), s ]));
+  const [ value, type, hit, ptr, shape ] = icHit(scope, o, s);
+  let miss = builtinCall(scope, '__Porffor_object_get_ic', [ o, JvPtr(key), s ]);
+  if (method) {
+    const [ pValue, pType, pHit ] = icProtoHit(scope, o, s, ptr, shape);
+    miss = Select(pHit, Box(Load('f64', pValue, 8), Load('u8', pType, 0)), miss);
+  }
+  const read = Select(hit, Box(Load('f64', value, 8), Load('u8', type, 0)), miss);
   // PORF_TYPE_PROFILE=1 at compile time (training builds): each site's results recorded by type, keyed by its slot
   if (process.env.PORF_TYPE_PROFILE && !globalThis.precompile) {
     const res = reuse(scope, read);
@@ -5442,7 +5472,7 @@ const generateMember = (scope, decl, objValue = null) => {
     const key = prop[N_TYPE] === T.jsval ? prop : valNumber(prop);
     if (hash == null) return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
 
-    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSlot(scope), true);
+    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSlot(scope), true, decl._methodRead);
 
     return builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
   };
