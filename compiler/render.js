@@ -1642,9 +1642,12 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
     emit(`  ${zeroReturn(f.retType)}\n`);
     emit(`}\n\n`);
 
-    const text = emitBuf.join('');
+    let text = emitBuf.join('');
     const regions = coro.regions;
     emitBuf = coro = null;
+    // with a try in it, in one piece (see renderFunc)
+    const head = `${CT[f.retType]} ${sym}(porf_coro_call* porf_fr) {\n`;
+    if (text.includes('_setjmp(') && !NEVER_INLINE.has(f.name)) text = text.replace(head, 'PORF_NOINLINE ' + head);
     emit(text.replace(/\x00(\d+)\x00/g, (_, id) => regions[id].cases.join(' ') + ' '));
     suspendMemo = coroTmps = coroLocals = null;
   };
@@ -1654,7 +1657,9 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
     if (needsCoro(f)) return renderCoroFunc(f);
     const ret = CT[f.retType];
     const params = f.params.map(p => `${CT[p.type]} ${sanitize(p.name)}`).join(', ');
-    emit(`${f.ast?._module ? 'PORF_ONCE ' : NEVER_INLINE.has(f.name) ? 'PORF_NOINLINE ' : ALWAYS_INLINE.has(f.name) ? '__attribute__((always_inline)) ' : ''}PORF_CC ${ret} ${fnSym(f)}(${params || 'void'}) {\n`);
+    // the body first: what the function is declared as depends on it
+    const saved = emitBuf;
+    emitBuf = [];
     depth = 1;
     activeTryDepth = 0;
     loopStack.length = 0;
@@ -1666,6 +1671,15 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
       emit(`  ${CT[t]} ${sanitize(name)}${t === T.jsval ? ' = JV_UNDEFINED' : ' = 0'};\n`);
     }
     renderStmts(f.body);
+    const body = emitBuf.join('');
+    emitBuf = saved;
+    // A function with a try in it stays in one piece: a setjmp is only good while the function that called it has
+    // not returned, and LLVM's hot/cold splitting (-mllvm -hot-cold-split, which moves a function's cold blocks out
+    // into a function of their own) has no check for one among the blocks it moves. It leaves noinline functions
+    // alone, and a function that calls setjmp is never inlined anyway, so the mark costs nothing
+    const whole = body.includes('_setjmp(');
+    emit(`${f.ast?._module ? 'PORF_ONCE ' : NEVER_INLINE.has(f.name) || whole ? 'PORF_NOINLINE ' : ALWAYS_INLINE.has(f.name) ? '__attribute__((always_inline)) ' : ''}PORF_CC ${ret} ${fnSym(f)}(${params || 'void'}) {\n`);
+    emit(body);
     emit(`}\n\n`);
   };
 
@@ -2122,7 +2136,7 @@ ${st}jsval porf_promise_settled(jsval value, i32 state) {
 
     if (usesSyncAsync) {
       emit(`
-${st}jsval porf_async_call_sync(u32 idx, jsval callee, u32 env, jsval thisv, jsval newtv, i32 argc, jsbits* argv) {
+${st}PORF_NOINLINE jsval porf_async_call_sync(u32 idx, jsval callee, u32 env, jsval thisv, jsval newtv, i32 argc, jsbits* argv) {
   const i32 try_idx = porf_try_depth++;
   if (_setjmp(porf_try_ensure()[try_idx]) == 0) {
     const jsval result = porf_invoke(idx, callee, env, thisv, newtv, argc, argv);
@@ -2151,7 +2165,7 @@ ${st}jsval porf_async_call_sync(u32 idx, jsval callee, u32 env, jsval thisv, jsv
 	  return a;
 	}
 
-static void porf_promise_run_coro_reaction_coro(u32 reaction) {
+PORF_NOINLINE static void porf_promise_run_coro_reaction_coro(u32 reaction) {
   porf_coro_call* call = (porf_coro_call*)(MEM + (u32)*(u64*)(MEM + reaction + PORF_REACTION_HANDLER));
   const jsval out_promise = porf_unpack(*(jsbits*)(MEM + reaction + PORF_REACTION_OUT_PROMISE));
   const jsval value = porf_unpack(*(jsbits*)(MEM + reaction + PORF_REACTION_VALUE));
@@ -2187,7 +2201,7 @@ static porf_coro_call* porf_coro_unbox(jsval gen) {
 // TS-facing coroutine mechanism (generator.ts + for-of build the iterator protocol and
 // the { value, done } result on top of these). mode: 0 = next, 1 = throw the value at the
 // suspend point, 2 = return (force completion with the value). returns 1 once done.
-${st}i32 __Porffor_coroutine_resume(jsval gen, jsval value, i32 mode) {
+${st}PORF_NOINLINE i32 __Porffor_coroutine_resume(jsval gen, jsval value, i32 mode) {
   porf_coro_call* call = porf_coro_unbox(gen);
   if (mode == 2 && call->state == 2) {
     call->result = value;
@@ -2241,7 +2255,7 @@ ${st}jsval __Porffor_coroutine_callee(jsval gen) {
   return porf_coro_unbox(gen)->callee;
 }
 
-${st}jsval porf_coro_start(u8 flags, u32 idx, jsval callee, u32 env, jsval thisv, jsval newtv, i32 argc, jsbits* argv) {
+${st}PORF_NOINLINE jsval porf_coro_start(u8 flags, u32 idx, jsval callee, u32 env, jsval thisv, jsval newtv, i32 argc, jsbits* argv) {
   porf_promise_run_coro_reaction_impl = porf_promise_run_coro_reaction_coro;
   const u32 frame = porf_coro_frame_bytes(idx);
   const u8 kind = flags & 7u;
@@ -5604,7 +5618,7 @@ ${st}void porf_iter_unlink(void) {
 PORF_CC jsval ${iterClose}(jsval);
 
 // close the records a throw leaves, dropping errors from closing unless it is a generator return
-static void porf_iter_unwind(void) {
+PORF_NOINLINE static void porf_iter_unwind(void) {
   jsval exception = porf_exception;
   while (porf_jv_type(porf_iter_open) != ${TYPES.undefined} &&
          porf_iter_base + (i32)porf_arr_get((u32)porf_iter_open.val, 5).val >= porf_try_depth) {
