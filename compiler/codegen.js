@@ -1770,6 +1770,9 @@ const getNodeType = (scope, node) => {
       return getNodeType(scope, closureEnvNode(scope, node.name, scope.ast));
     if (scope._feedbackFast && scope._feedbackPlan.has(node._resolvedVariable?.node)) return TYPES.number;
     ret = getType(scope, node.name);
+    // a module's const array read in a function generated before its declaration (one named by an earlier statement
+    // of the module): the declaration has not given the name its type yet, what it is made by has
+    if (ret == null && node._resolvedVariable?.scope?.type === 'Program' && constArray(node)) ret = TYPES.array;
   }
   else if (node.type === 'ObjectExpression' || node.type === 'Super') ret = TYPES.object;
   else if (node.type === 'CallExpression' || node.type === 'NewExpression') {
@@ -4015,9 +4018,16 @@ const ifIdentifierErrors = (scope, decl) => {
 
 const generateUnary = (scope, decl) => {
   // numeric value of the argument (ToNumeric), skipping the call if already a number
-  const toNumeric = () => knownType(scope, getNodeType(scope, decl.argument)) === TYPES.number
-    ? generate(scope, decl.argument)
-    : generate(scope, { type: 'CallExpression', callee: { type: 'Identifier', name: '__ecma262_ToNumeric' }, arguments: [ decl.argument ] });
+  const toNumeric = () => {
+    if (knownType(scope, getNodeType(scope, decl.argument)) === TYPES.number) return generate(scope, decl.argument);
+    // a number is its own ToNumeric: the call only for anything else, as generateUpdate has it (-v[0] in a physics
+    // engine's loop was a call into the builtin for every number negated)
+    if (!globalThis.precompile) {
+      const value = reuse(scope, coerceValue(generate(scope, decl.argument), T.jsval));
+      return Select(JvIsNum(value), value, coerceValue(builtinCall(scope, '__ecma262_ToNumeric', [ value ]), T.jsval));
+    }
+    return generate(scope, { type: 'CallExpression', callee: { type: 'Identifier', name: '__ecma262_ToNumeric' }, arguments: [ decl.argument ] });
+  };
 
   switch (decl.operator) {
     case '+':
@@ -7055,6 +7065,11 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
     typeUsed(func, TYPES.number);
     func.returnType = TYPES.number;
   }
+  // found to return only arrays (inferDirectCallParamTypes): still a boxed value, of a type its callers know
+  if (decl._directReturnType === TYPES.array && !(typedInput && decl.returnType) && !func.generator && !func.async) {
+    typeUsed(func, TYPES.array);
+    func.returnType = TYPES.array;
+  }
   if (typedInput && decl.returnType) {
     // unwrap Promise<T> for async functions
     const { type, types, irType } = extractTypeAnnotation(decl.returnType, func.async && !func.generator);
@@ -7209,6 +7224,16 @@ const generateBlock = (scope, decl) => {
   return scope.inEval ? completion(scope) : valUndefined();
 };
 
+// a const made by an array literal, or by a call found to return arrays (inferDirectCallParamTypes): an array wherever
+// it can be read (before its declaration it throws). Only those two initializers, neither of which looks at another
+// name: no cycles
+const constArray = node => {
+  const v = node._resolvedVariable, init = v?.kind === 'const' ? v.node?._declarator?.init : null;
+  return init != null && process.env.PORF_NO_ARRAY_RETURN_TYPES == null &&
+    (init.type === 'ArrayExpression' || (init.type === 'CallExpression' && !init.optional && init.callee.type === 'Identifier')) &&
+    staticDirectArgType(init) === TYPES.array;
+};
+
 const staticDirectArgType = node => {
   if (!node) return null;
   if (typeof node._type === 'number') return node._type;
@@ -7232,6 +7257,7 @@ const staticDirectArgType = node => {
     if (node._resolvedVariable?.node?._directInferredType != null)
       return node._resolvedVariable.node._directInferredType;
     if (!node._noStorageInfer && node._resolvedVariable?.node?._storageType === TYPES.number) return TYPES.number;
+    if (constArray(node)) return TYPES.array;
     return null;
   }
   if (node.type === 'UnaryExpression') {
@@ -7313,12 +7339,18 @@ const inferDirectCallParamTypes = root => {
         }
       }
       // every return a number and the end never reached: its callers get an f64, not a boxed value
+      // every return an array (a literal, or a call of a function found to return one: a vector library's create()):
+      // the value stays boxed, and what a call gives is known to be an array, so a const made by one (a module's
+      // scratch vectors) is read and written as an array, with no dispatch on its type at each access
       if (decl._directReturnType == null && !decl.generator && !decl.async) {
         const body = decl.body;
-        const numbers = body?.type !== 'BlockStatement' ? staticDirectArgType(body) === TYPES.number
-          : body.body.at(-1)?.type === 'ReturnStatement' && (decl._returnNodes ?? []).every(r => r.argument && staticDirectArgType(r.argument) === TYPES.number);
-        if (numbers) {
+        const returns = type => body?.type !== 'BlockStatement' ? staticDirectArgType(body) === type
+          : body.body.at(-1)?.type === 'ReturnStatement' && (decl._returnNodes ?? []).every(r => r.argument && staticDirectArgType(r.argument) === type);
+        if (returns(TYPES.number)) {
           decl._directReturnType = TYPES.number;
+          changed = true;
+        } else if (process.env.PORF_NO_ARRAY_RETURN_TYPES == null && returns(TYPES.array)) {
+          decl._directReturnType = TYPES.array;
           changed = true;
         }
       }
@@ -7328,7 +7360,9 @@ const inferDirectCallParamTypes = root => {
   for (const [decl] of infos) {
     // only number has a specialized user-function ABI
     const inferred = (decl.params ?? []).map(param =>
-      param._directInferredType === TYPES.number ? TYPES.number : undefined);
+      param._directInferredType === TYPES.number ? TYPES.number
+        // an array at every call: passed boxed as before, and known to be one in the function
+        : param._directInferredType === TYPES.array && process.env.PORF_NO_ARRAY_RETURN_TYPES == null ? TYPES.array : undefined);
     if (inferred.some(type => type != null)) decl._directParamTypes = inferred;
   }
 };
