@@ -604,7 +604,7 @@ const generate = (scope, decl, name = undefined, valueUnused = false) => {
       return generateIf(scope, decl);
 
     case 'ForStatement':
-      return inLoop(scope, () => genLoop(scope, decl, 'for'), inductionOf(decl));
+      return inLoop(scope, () => genLoop(scope, decl, 'for'), prefetches() ? inductionOf(decl) : null);
 
     case 'WhileStatement':
       return inLoop(scope, () => genLoop(scope, decl, 'while'));
@@ -3228,7 +3228,7 @@ const generateVarDstr = (scope, kind, pattern, init, defaultValue, global) => {
     const name = pattern.name;
     // const p = list[i] in the loop counting i up: the elements ahead are asked for
     if (init?.type === 'MemberExpression' && init.computed && init.property.type === 'Identifier' && scope.inductions?.length > 0 &&
-      scope.inductions[scope.inductions.length - 1] === init.property.name && prefetches()) init._prefetch = true;
+      scope.inductions[scope.inductions.length - 1]?.name === init.property.name) init._prefetch = scope.inductions[scope.inductions.length - 1].deep ? 2 : 1;
 
     // decorators may replace the class
     if (init?.type === 'ClassExpression' && init.decorators.length > 0) setDefaultFuncName(init, name);
@@ -4467,7 +4467,7 @@ const generateForOf = (scope, decl) => {
       [ [ TYPES.array ], () => {
         emitIf(scope, Bin('>=', T.i32, counter, LenGet(pointer)), () => stmt(scope, Break(L)));
         const v = reuse(scope, arrayIndexGet(scope, pointer, counter));
-        if (prefetches()) prefetchAhead(scope, v, pointer, Bin('+', T.i32, counter, Const(T.i32, PREFETCH_AHEAD)));
+        if (prefetches()) prefetchAhead(scope, v, pointer, counter, heavyBody(decl.body));
         assign(scope, counter, Bin('+', T.i32, counter, Const(T.i32, 1)));
         return v;
       } ],
@@ -5557,21 +5557,40 @@ const inLoop = (scope, gen, induction = null) => {
   }
 };
 
-// Loops over lists of objects ask for the objects ahead (porf_arr_prefetch): for-of over an array, and
-// `const p = list[i]` in the body of the for loop that counts i up. This many elements ahead: enough for a short
-// body to have the memory by then, and what a long body has asked for stays in the cache that long.
+// Loops over lists of objects ask for the objects ahead (porf_arr_prefetch in render.js): for-of over an array, and
+// `const p = list[i]` in the body of the for loop that counts i up. A loop with work in its body (a call, or enough
+// of anything) asks further into each object, and nearer ahead: its steps take long enough.
 // PORF_NO_PREFETCH=1 at compile time leaves them out
-const PREFETCH_AHEAD = 8;
 const prefetches = () => !globalThis.precompile && process.env.PORF_NO_PREFETCH == null;
+const heavyBody = body => {
+  let weight = 0;
+  const walk = node => {
+    if (weight >= 80 || node === null || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const x of node) walk(x);
+      return;
+    }
+    if (typeof node.type === 'string') weight += node.type === 'CallExpression' || node.type === 'NewExpression' ? 20 : 1;
+    for (const key in node) {
+      // porffor's own notes on a node point back up the tree
+      if (key[0] === '_' || key === 'loc' || key === 'range') continue;
+      const v = node[key];
+      if (v !== null && typeof v === 'object') walk(v);
+    }
+  };
+  walk(body);
+  return weight >= 80;
+};
 // only in a list whose element here is not a number: a list of numbers has nothing to ask for, and its loop is the
 // kind a test and a load an element would slow (for-of over 1.2M numbers: 1.3 ms a pass, 2.2 with them)
-const prefetchAhead = (scope, element, ptr, idx) =>
-  emitIf(scope, Bin('!=', T.i32, JvType(element), Const(T.i32, TYPES.number)), () => stmt(scope, ArrPrefetch(ptr, idx)));
+const prefetchAhead = (scope, element, ptr, idx, deep) =>
+  emitIf(scope, Bin('!=', T.i32, JvType(element), Const(T.i32, TYPES.number)), () => stmt(scope, ArrPrefetch(ptr, idx, deep ? 1 : 0)));
 const inductionOf = decl => {
   const u = decl.update;
-  if (u?.type === 'UpdateExpression' && u.operator === '++' && u.argument.type === 'Identifier') return u.argument.name;
-  if (u?.type === 'AssignmentExpression' && u.operator === '+=' && u.left.type === 'Identifier' && u.right.type === 'Literal' && u.right.value === 1) return u.left.name;
-  return null;
+  let name = null;
+  if (u?.type === 'UpdateExpression' && u.operator === '++' && u.argument.type === 'Identifier') name = u.argument.name;
+  if (u?.type === 'AssignmentExpression' && u.operator === '+=' && u.left.type === 'Identifier' && u.right.type === 'Literal' && u.right.value === 1) name = u.left.name;
+  return name === null ? null : { name, deep: heavyBody(decl.body) };
 };
 
 // per-site inline cache: 20 words then the key's hash (see __Porffor_object_get_ic), then where the site's inline
@@ -5885,7 +5904,7 @@ const generateMember = (scope, decl, objValue = null) => {
         () => {
           const ptr = reuse(scope, JvPtr(obj));
           assign(scope, res, arrayIndexGet(scope, ptr, idx));
-          if (decl._prefetch) prefetchAhead(scope, res, ptr, Bin('+', T.u32, idx, Const(T.u32, PREFETCH_AHEAD)));
+          if (decl._prefetch) prefetchAhead(scope, res, ptr, idx, decl._prefetch === 2);
         },
         () => assign(scope, res, genericMemberGet()));
       return res;
@@ -5922,7 +5941,7 @@ const generateMember = (scope, decl, objValue = null) => {
       emitIf(scope, valid, () => {
         const ptr = reuse(scope, JvPtr(o));
         assign(scope, res, arrayIndexGet(scope, ptr, idx));
-        if (decl._prefetch) prefetchAhead(scope, res, ptr, Bin('+', T.u32, idx, Const(T.u32, PREFETCH_AHEAD)));
+        if (decl._prefetch) prefetchAhead(scope, res, ptr, idx, decl._prefetch === 2);
       }, shared);
     }, () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, t, Const(T.i32, TYPES.float32array)), JvIsNum(k)),
       () => assign(scope, res, typedArrayGet(scope, o, k, TYPES.float32array)), rest));

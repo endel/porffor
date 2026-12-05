@@ -1195,7 +1195,7 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
         return;
 
       case K.ArrPrefetch:
-        emit(`${ind()}porf_arr_prefetch(${rx(node[N_A], P_COMMA)}, ${rx(node[N_B], P_COMMA)});\n`);
+        emit(`${ind()}porf_arr_prefetch${node[N_C] ? '_deep' : ''}(${rx(node[N_A], P_COMMA)}, ${rx(node[N_B], P_COMMA)});\n`);
         return;
 
       case K.ArrLenSet:
@@ -5492,16 +5492,58 @@ ${sti}jsval porf_arr_get(u32 a, u32 i) {
   return porf_unpack(b);
 }
 
-// the object an element is, asked for from memory: a loop over a list of objects reads each for the first time in a
-// frame and waits for it (in birds' flight the first read of each stroke of an animal was 2.6% of the frame, a third
-// of a millisecond on one line). Asked for some elements ahead, it is there when the loop comes to it. Its header's
-// line and the next: a small object's values follow its header
-${sti}void porf_arr_prefetch(u32 a, u32 i) {
-  if (i >= (u32)PORF_ARR_LEN(a) || i >= (u32)PORF_ARR_CAP(a)) return;
-  const jsbits b = *(jsbits*)(MEM + PORF_ARR_ENT(a) + ((u64)i << 3));
+// The objects a loop over a list is coming to, asked for from memory: a loop over a list of objects reads each for
+// the first time in a frame and waits for it (in birds' flight the first read of each stroke of an animal was 2.6% of
+// the frame, a third of a millisecond on one line). In three steps, each needing what the one before brought:
+// an element's header (its line and the next: a small object's values follow it); what the header points to (an
+// object's values where they are not after it, as when a spread grew it; an array's elements); and, in loops with
+// work in their bodies, the objects and arrays among an object's first eight values (a stroke's points).
+static inline __attribute__((always_inline)) void porf_prefetch_el(jsbits b) {
   if ((b & JV_PATTERN) != JV_PATTERN) return;
   __builtin_prefetch(MEM + (u32)b);
   __builtin_prefetch(MEM + (u32)b + 64);
+}
+static inline __attribute__((always_inline)) void porf_prefetch_el2(jsbits b) {
+  if ((b & JV_PATTERN) != JV_PATTERN) return;
+  const u32 t = (u32)(b >> 43) & 0xFF, p = (u32)b;
+  if (p == 0) return;
+  if (t == ${TYPES.object}) {
+    const u32 v = *(u32*)(MEM + p + 12);
+    __builtin_prefetch(MEM + v);
+    __builtin_prefetch(MEM + v + 64);
+    __builtin_prefetch(MEM + v + 128);
+  } else if (t == ${TYPES.array}) __builtin_prefetch(MEM + PORF_ARR_ENT(p));
+}
+static inline __attribute__((always_inline)) void porf_prefetch_el3(jsbits b) {
+  if ((b & JV_PATTERN) != JV_PATTERN || ((u32)(b >> 43) & 0xFF) != ${TYPES.object}) return;
+  const u32 p = (u32)b;
+  // not null, nor a dictionary (entries, not values)
+  if (p == 0 || *(u16*)(MEM + p + 6) == 0) return;
+  const u32 v = *(u32*)(MEM + p + 12);
+  u32 n = *(u16*)(MEM + p);
+  if (n > 8) n = 8;
+  for (u32 j = 0; j < n; j++) {
+    const u32 t = *(u8*)(MEM + v + j);
+    if (t == ${TYPES.object} || t == ${TYPES.array}) __builtin_prefetch(MEM + (u32)*(f64*)(MEM + v + 8 + j * 8));
+  }
+}
+${sti}void porf_arr_prefetch(u32 a, u32 i) {
+  u32 n = (u32)PORF_ARR_LEN(a);
+  if ((u32)PORF_ARR_CAP(a) < n) n = (u32)PORF_ARR_CAP(a);
+  const jsbits* e = (const jsbits*)(MEM + PORF_ARR_ENT(a));
+  if (i + 8 < n) porf_prefetch_el(e[i + 8]);
+  if (i + 4 < n) porf_prefetch_el2(e[i + 4]);
+  // the first ones, which nothing asked for
+  if (i == 0) for (u32 j = 1; j < 8 && j < n; j++) porf_prefetch_el(e[j]);
+}
+${sti}void porf_arr_prefetch_deep(u32 a, u32 i) {
+  u32 n = (u32)PORF_ARR_LEN(a);
+  if ((u32)PORF_ARR_CAP(a) < n) n = (u32)PORF_ARR_CAP(a);
+  const jsbits* e = (const jsbits*)(MEM + PORF_ARR_ENT(a));
+  if (i + 4 < n) porf_prefetch_el(e[i + 4]);
+  if (i + 3 < n) porf_prefetch_el2(e[i + 3]);
+  if (i + 2 < n) porf_prefetch_el3(e[i + 2]);
+  if (i == 0) for (u32 j = 1; j < 4 && j < n; j++) porf_prefetch_el(e[j]);
 }
 
 
