@@ -110,13 +110,15 @@ const markWrite = node => {
   if (node.type === 'RestElement') markWrite(node.argument);
 };
 
-const recordStorageWrite = (target, value) => {
+const recordStorageWrite = (target, value, entry = false) => {
   if (!target || typeof target !== 'object') return;
 
   if (target.type === 'Identifier') {
     const variable = target._resolvedVariable ?? target._variable ?? resolveVariable(target.name);
     if (!variable) return;
 
+    // what a parameter is assigned in its function: a type inferred from its callers holds only if these keep it
+    if (variable.node._param && !entry) (variable.node._paramWrites ??= []).push(value);
     if (variable.node._storageType !== null) {
       variable.node._storageType = storageExpressionType(value) === TYPES.number ? TYPES.number : null;
       if (variable.node._storageInt !== false) {
@@ -128,21 +130,21 @@ const recordStorageWrite = (target, value) => {
   }
 
   if (target.type === 'ArrayPattern') {
-    for (const x of target.elements) recordStorageWrite(x, null);
+    for (const x of target.elements) recordStorageWrite(x, null, entry);
     return;
   }
 
   if (target.type === 'ObjectPattern') {
-    for (const x of target.properties) recordStorageWrite(x.value ?? x.argument, null);
+    for (const x of target.properties) recordStorageWrite(x.value ?? x.argument, null, entry);
     return;
   }
 
   if (target.type === 'AssignmentPattern') {
-    recordStorageWrite(target.left, value);
+    recordStorageWrite(target.left, value, entry);
     return;
   }
 
-  if (target.type === 'RestElement') recordStorageWrite(target.argument, null);
+  if (target.type === 'RestElement') recordStorageWrite(target.argument, null, entry);
 };
 
 const markMaybeUndefinedStorage = node => {
@@ -720,7 +722,7 @@ const annotate = (node, parent = null, key = null) => {
     case 'FunctionDeclaration':
     case 'FunctionExpression':
     case 'ArrowFunctionExpression': {
-      for (const param of node.params) recordStorageWrite(param, null);
+      for (const param of node.params) recordStorageWrite(param, null, true);
 
       // a param is uninitialized until its own initializer has run
       const previous = paramTdz, previousParamsFunc = paramsFunc;

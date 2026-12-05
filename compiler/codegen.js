@@ -7082,7 +7082,9 @@ const staticDirectArgType = node => {
     const l = staticDirectArgType(node.left), r = staticDirectArgType(node.right);
     if (l === TYPES.bigint || r === TYPES.bigint)
       return l === TYPES.bigint && r === TYPES.bigint ? TYPES.bigint : null;
-    if (node.operator !== '+') return l === TYPES.number && r === TYPES.number ? TYPES.number : null;
+    // arithmetic other than + with a number on one side gives a number: the other side is converted to one, and a
+    // BigInt there throws
+    if (node.operator !== '+') return l === TYPES.number || r === TYPES.number ? TYPES.number : null;
     return l === TYPES.number && r === TYPES.number ? TYPES.number : null;
   }
   if (node.type === 'UpdateExpression') {
@@ -7138,7 +7140,10 @@ const inferDirectCallParamTypes = root => {
         }
         if (valid && inferred != null) {
           param._directInferredType = inferred;
-          changed = true;
+          // assigned in the function: every assignment has to give the type too (tried with the type assumed, for
+          // x *= 2 and x++; a later round tries again once the values it is assigned are typed)
+          if (param._paramWrites?.some(x => x == null || staticDirectArgType(x) !== inferred)) param._directInferredType = null;
+            else changed = true;
         }
       }
       // every return a number and the end never reached: its callers get an f64, not a boxed value
