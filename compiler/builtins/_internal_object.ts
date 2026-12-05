@@ -842,6 +842,22 @@ export const __Porffor_object_underlyingPtr = (_obj: any): i32 => {
 };
 
 // these types materialize own props into their underlying object, reads of other types need not create one
+// The bytes of an element of a typed array that is as it was made: no value of its type has an underlying object (an
+// own property, another prototype), so its BYTES_PER_ELEMENT is its type's prototype's, which no program can change
+// (not writable, not configurable). 0 for anything else, read the generic way
+export const __Porffor_typedArray_plainElementSize = (obj: any): i32 => {
+  const t: i32 = Porffor.type(obj);
+  if (Porffor.fastOr(t < Porffor.TYPES.uint8clampedarray, t > Porffor.TYPES.float64array)) return 0;
+  let used: i32 = 0;
+  Porffor.c`used = (porf_underlying_types[((u32)t >> 5) & 7] >> ((u32)t & 31)) & 1;`;
+  if (used != 0) return 0;
+  if (t <= Porffor.TYPES.int8array) return 1;
+  if (t <= Porffor.TYPES.int16array) return 2;
+  if (t <= Porffor.TYPES.int32array) return 4;
+  if (t == Porffor.TYPES.float32array) return 4;
+  return 8;
+};
+
 export const __Porffor_object_underlyingToRead = (_obj: any, t: i32): any => {
   if (Porffor.fastOr(
     t == Porffor.TYPES.function, t == Porffor.TYPES.regexp,
@@ -1671,18 +1687,21 @@ export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => 
 // holds and that the slot is data, so a hit needs no key string, and no address is kept that could be reused
 export const __Porffor_object_get_keyed = (_obj: any, key: any, slot: i32): any => {
   if (Porffor.fastAnd(Porffor.type(_obj) == Porffor.TYPES.object, Porffor.IR.ptr(_obj) != 0)) {
-    if (Porffor.type(key) == Porffor.TYPES.number) if (Porffor.fastAnd(key >= 0, key <= 2147483647)) {
-      const k: i32 = key;
-      if (k == key) {
-        const shape: i32 = Porffor.IR.loadU16(_obj, 6);
-        const e: i32 = slot + ((k ^ shape) & 7) * 8;
-        const own: i32 = Porffor.IR.loadI32(e, 4);
-        if (Porffor.fastAnd(shape != 0, Porffor.IR.loadI32(e, 0) == ~k, ((own >> 16) & 0xffff) == shape)) {
-          const values: i32 = Porffor.IR.loadI32(_obj, 12);
-          const i: i32 = own & 0xffff;
-          return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
+    // (the braces matter: without them the string keys' else belonged to the range test, and no string got here)
+    if (Porffor.type(key) == Porffor.TYPES.number) {
+      if (Porffor.fastAnd(key >= 0, key <= 2147483647)) {
+        const k: i32 = key;
+        if (k == key) {
+          const shape: i32 = Porffor.IR.loadU16(_obj, 6);
+          const e: i32 = slot + ((k ^ shape) & 7) * 8;
+          const own: i32 = Porffor.IR.loadI32(e, 4);
+          if (Porffor.fastAnd(shape != 0, Porffor.IR.loadI32(e, 0) == ~k, ((own >> 16) & 0xffff) == shape)) {
+            const values: i32 = Porffor.IR.loadI32(_obj, 12);
+            const i: i32 = own & 0xffff;
+            return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
+          }
+          if (shape != 0) return __Porffor_object_get_keyedMiss(_obj, key, k, shape, e);
         }
-        if (shape != 0) return __Porffor_object_get_keyedMiss(_obj, key, k, shape, e);
       }
     } else if (Porffor.fastOr(Porffor.type(key) == Porffor.TYPES.bytestring, Porffor.type(key) == Porffor.TYPES.string)) {
       // a string key by its address (see get_keyedString): the same entries, an address in place of a number's
