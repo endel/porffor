@@ -5107,6 +5107,13 @@ static jsbits porf_async_context = JV_UNDEFINED_BITS;
 static u32 porf_accessor_keys[64];
 // types some value of which was given an underlying object (__Porffor_object_underlying), a bit each
 static u32 porf_underlying_types[8];
+// PORF_NEW_SITES_OFF=1 at run time (diagnostic, for a build made with PORF_NEW_SITES=1): the places that make
+// objects give the room they would without what they learned, so one program can be run both ways
+static int porf_new_sites_off = -1;
+static inline int porf_new_sites_is_off(void) {
+  if (__builtin_expect(porf_new_sites_off < 0, 0)) porf_new_sites_off = getenv("PORF_NEW_SITES_OFF") != NULL;
+  return porf_new_sites_off;
+}
 static inline __attribute__((always_inline)) i32 porf_type_has_underlying(i32 t) { return (i32)((porf_underlying_types[((u32)t >> 5) & 7] >> ((u32)t & 31)) & 1u); }
 // a value of type t gets an underlying object. PORF_UNDERLYING_TRACE=1 at run time names each type's first (what
 // turns the by-type shortcuts off for it), PORF_UNDERLYING_TRAP=<type> faults there, for the crash report's stack

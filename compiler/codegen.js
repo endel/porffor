@@ -5185,11 +5185,11 @@ const nameByKey = (scope, value, key, computed, kind) => {
 
 // A place that makes objects has a word of its unit's data: the room the objects made there turned out to need
 // (__Porffor_object_newAt). Code that runs once has none: nothing is made there again.
-// Only with PORF_NEW_SITES=1 at compile time. It does what it is for (birds: 113,893 of 250,000 live objects had
-// their values apart from their header, 5,107 with it; 450 MB alive to 427; a third fewer cache misses in the loop
-// over an animal's strokes; examples/.try/prefetch's strokes, shuffled, 29 ms a pass against 38) and birds' frame
-// came out 2 to 4% longer in three comparisons, not shorter. Not understood: a place whose objects differ in size
-// gives all of them the largest one's room, which may be what costs
+// PORF_NO_NEW_SITES=1 at compile time leaves it out; PORF_NEW_SITES_OFF=1 at run time makes a build with it give
+// the room it would without (one program, both ways). birds: 113,893 of 250,000 live objects had their values apart
+// from their header, 5,107 with it; 450 MB alive to 427; a frame of flight 24.2 M cycles against 25.0 M and 156 K
+// last-level cache misses against 180 K (16 alternating runs, the processor's counters). Timed on a laptop whose
+// clock sags as it heats, the same builds had come out the other way round
 let newSites = Object.create(null);
 const newSite = scope => {
   const unit = unitOf(scope);
@@ -5199,7 +5199,7 @@ const newSite = scope => {
   const chunk = DataRef(s.chunk);
   return index === 0 ? chunk : Bin('+', T.i32, chunk, Const(T.i32, index * 4));
 };
-const sitedNew = scope => !globalThis.precompile && !runsOnce(scope) && process.env.PORF_NEW_SITES != null;
+const sitedNew = scope => !globalThis.precompile && !runsOnce(scope) && process.env.PORF_NO_NEW_SITES == null;
 
 const generateObject = (scope, decl) => {
   // static keys are stored as values (inline, the capacity covers them) and their shape cached per site

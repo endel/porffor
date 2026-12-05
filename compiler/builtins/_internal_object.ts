@@ -203,7 +203,10 @@ let newRecent: i32 = 0;
 
 export const __Porffor_object_newAt = (capacity: i32, site: i32): object => {
   if (newRecent == 0) newRecent = Porffor.malloc(1024);
-  const hint: i32 = Porffor.IR.loadU16(site, 0);
+  let hint: i32 = Porffor.IR.loadU16(site, 0);
+  let off: i32 = 0;
+  Porffor.c`off = porf_new_sites_is_off();`;
+  if (off != 0) hint = 0;
   if (hint > capacity) capacity = hint;
   const obj: object = __Porffor_object_new(capacity);
   const at: i32 = newRecent + ((Porffor.IR.ptr(obj) >> 4) & 127) * 8;
@@ -214,7 +217,10 @@ export const __Porffor_object_newAt = (capacity: i32, site: i32): object => {
 
 export const __Porffor_object_newFromProtoAt = (capacity: i32, proto: any, site: i32): object => {
   if (newRecent == 0) newRecent = Porffor.malloc(1024);
-  const hint: i32 = Porffor.IR.loadU16(site, 0);
+  let hint: i32 = Porffor.IR.loadU16(site, 0);
+  let off: i32 = 0;
+  Porffor.c`off = porf_new_sites_is_off();`;
+  if (off != 0) hint = 0;
   if (hint > capacity) capacity = hint;
   const obj: object = __Porffor_object_newFromProto(capacity, proto);
   const at: i32 = newRecent + ((Porffor.IR.ptr(obj) >> 4) & 127) * 8;
