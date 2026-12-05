@@ -2118,6 +2118,7 @@ const createThisArg = (scope, decl, calleeVal = null) => {
     const fnVal = calleeVal ?? (decl.callee?.type === 'Identifier' ? generate(scope, decl.callee) : null);
     const proto = fnVal ? builtinCall(scope, '__Porffor_object_newProtoCached', [ fnVal, Const(T.i32, newProtoSites++) ])
       : generate(scope, getObjProp(decl.callee, 'prototype'));
+    if (sitedNew(scope)) return reuse(scope, builtinCall(scope, '__Porffor_object_newFromProtoAt', [ Const(T.i32, knownSlotCount), proto, newSite(scope) ]));
     return reuse(scope, builtinCall(scope, '__Porffor_object_newFromProto', [ Const(T.i32, knownSlotCount), proto ]));
   }
 
@@ -5182,6 +5183,24 @@ const nameByKey = (scope, value, key, computed, kind) => {
   return fn;
 };
 
+// A place that makes objects has a word of its unit's data: the room the objects made there turned out to need
+// (__Porffor_object_newAt). Code that runs once has none: nothing is made there again.
+// Only with PORF_NEW_SITES=1 at compile time. It does what it is for (birds: 113,893 of 250,000 live objects had
+// their values apart from their header, 5,107 with it; 450 MB alive to 427; a third fewer cache misses in the loop
+// over an animal's strokes; examples/.try/prefetch's strokes, shuffled, 29 ms a pass against 38) and birds' frame
+// came out 2 to 4% longer in three comparisons, not shorter. Not understood: a place whose objects differ in size
+// gives all of them the largest one's room, which may be what costs
+let newSites = Object.create(null);
+const newSite = scope => {
+  const unit = unitOf(scope);
+  const s = newSites[unit] ??= { count: 0, chunk: null };
+  const index = s.count++ % 256;
+  if (index === 0) s.chunk = dataSeg(unit, `#newsite:${unit}:${s.count}`, new Array(256 * 4).fill(0));
+  const chunk = DataRef(s.chunk);
+  return index === 0 ? chunk : Bin('+', T.i32, chunk, Const(T.i32, index * 4));
+};
+const sitedNew = scope => !globalThis.precompile && !runsOnce(scope) && process.env.PORF_NEW_SITES != null;
+
 const generateObject = (scope, decl) => {
   // static keys are stored as values (inline, the capacity covers them) and their shape cached per site
   // values first: stores right after the allocation take no barrier
@@ -5193,7 +5212,9 @@ const generateObject = (scope, decl) => {
     stmt(scope, Store('u8', JvPtr(obj), 16 + i + ((i >> 3) << 6), JvType(val)));
   };
   const alloc = () => {
-    obj = reuse(scope, builtinCall(scope, '__Porffor_object_new', [ Const(T.i32, Math.max(decl.properties.length, 2)) ]));
+    const room = Const(T.i32, Math.max(decl.properties.length, 2));
+    obj = reuse(scope, sitedNew(scope) ? builtinCall(scope, '__Porffor_object_newAt', [ room, newSite(scope) ])
+      : builtinCall(scope, '__Porffor_object_new', [ room ]));
     for (let i = 0; i < vals.length; i++) put(i, vals[i]);
     if (vals.length > 0) stmt(scope, Store('u16', JvPtr(obj), 0, Const(T.i32, vals.length)));
   };
@@ -7352,6 +7373,7 @@ export default (program, opts = {}) => {
   unitFuncCounts = new Map();
   icSites = Object.create(null);
   onceSites = new Map();
+  newSites = Object.create(null);
   sharedFuncs = new Map();
   newProtoSites = 0;
   usedTypes = new Set([ TYPES.undefined, TYPES.number, TYPES.boolean, TYPES.function ]);

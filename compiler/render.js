@@ -1872,7 +1872,7 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
       // (an i32 global holding a block of the heap is a root only when named here: DataView's reinterpret scratch was
       // not, so the first full collection freed it, another object took its slot, and each float conversion wrote 8
       // bytes over that object: in birds a WebTransport prototype's method, scanned later as a function with garbage)
-      else if (g.type === T.ptr || (g.type === T.i32 && /(?:underlyingStore|underlyingBuckets|shapeTable|shapeHash|icMega|keyIcMega|icBound|icAbsent|__Porffor_regex_cache|__Porffor_dataview_reinterpretTemp)$/.test(g.name))) {
+      else if (g.type === T.ptr || (g.type === T.i32 && /(?:underlyingStore|underlyingBuckets|shapeTable|shapeHash|icMega|keyIcMega|icBound|icAbsent|newRecent|__Porffor_regex_cache|__Porffor_dataview_reinterpretTemp)$/.test(g.name))) {
         if (/underlyingStore$/.test(g.name)) {
           const buckets = sanitize(g.name.replace(/underlyingStore$/, 'underlyingBuckets'));
           const bucketsCap = sanitize(g.name.replace(/underlyingStore$/, 'underlyingBucketsCap'));
@@ -1881,6 +1881,8 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
         }
         else if (/shapeTable$/.test(g.name)) markGlobalRawLines.push(`  porf_gc_mark_shapes((i32)${name}, (i32)${sanitize(g.name.replace(/shapeTable$/, 'shapeCount'))});`);
         else if (/__Porffor_regex_cache$/.test(g.name)) markGlobalRawLines.push(`  porf_gc_mark_regex_cache((i32)${name});`);
+        // the objects made lately, by address: none of them is known by its address after a collection
+        else if (/newRecent$/.test(g.name)) markGlobalRawLines.push(`  if (${name} != 0) { porf_gc_mark_raw((i32)${name}); memset(MEM + (u32)${name}, 0, 1024); }`);
         else if (/getptr_/.test(g.name)) {
           const builtinName = g.name.slice(g.name.lastIndexOf('getptr_') + 'getptr_'.length);
           markGlobalRootLines.push(`  if (${name} != 0) porf_gc_mark_js((f64)${name}, ${funcByName.has(builtinName) ? TYPES.function : TYPES.object});`);
@@ -2641,6 +2643,11 @@ static struct porf_gc_window porf_gc_active[PORF_GC_NCLASSES];
 static u32 porf_gc_partial[PORF_GC_NCLASSES];
 
 static u64 porf_gc_last_live_bytes = 0;
+// PORF_GC_CENSUS=1 (diagnostic): each full collection says how many of the objects alive keep their values after
+// their header and how many apart from it (they outgrew the room they were made with: a read of one touches two
+// places in memory), and for those apart how many values they hold
+static int porf_gc_census_on = -1;
+static u64 porf_gc_census[4], porf_gc_census_sizes[65];
 static u64 porf_gc_live_bytes = 0;
 static i64 porf_gc_window_bytes = 0;
 static i64 porf_gc_span_bytes = 0;
@@ -3638,6 +3645,11 @@ static void porf_gc_scan_body(i32 body, i32 type) {
       u32 size = *(u16*)(MEM + body);
       const i32 entries = *(u32*)(MEM + body + 12);
       const int shaped = *(u16*)(MEM + body + 6) != 0;
+      if (porf_gc_census_on > 0) {
+        const int apart = entries != 0 && entries != body + 16;
+        porf_gc_census[(shaped ? 0 : 2) + apart]++;
+        if (shaped) porf_gc_census_sizes[apart ? (size > 63 ? 63 : size) : 64] += apart ? 1 : size;
+      }
       if (entries != 0 && entries != body + 16) {
         porf_gc_mark_body(entries);
         porf_gc_set_kind(entries, shaped ? PORF_GC_KIND_OBJECT_VALUES : PORF_GC_KIND_OBJECT_ENTRIES);
@@ -4640,6 +4652,8 @@ static void porf_gc_verify_marks(void) {
 
 ${st}void porf_gc_collect(int minor) {
   if (porf_heap_base == 0) return;
+  if (porf_gc_census_on < 0) porf_gc_census_on = getenv("PORF_GC_CENSUS") != NULL;
+  if (porf_gc_census_on > 0) { memset(porf_gc_census, 0, sizeof(porf_gc_census)); memset(porf_gc_census_sizes, 0, sizeof(porf_gc_census_sizes)); }
   // PORF_GC_WATCH_OBJ=<object> (diagnostic): at each collection's start, the object's slots that changed since the
   // last, and any that point at a block no longer allocated
   {
@@ -4797,6 +4811,12 @@ ${st}void porf_gc_collect(int minor) {
       } else if (k == PORF_GC_PK_SPAN) porf_gc_sweep_span(pg, 0, &promoted, &live_bytes);
     }
     porf_gc_last_live_bytes = live_bytes;
+    if (porf_gc_census_on > 0) {
+      fprintf(stderr, "porffor: gc census (%llu MB alive): objects with their values after the header %llu (%llu values), apart %llu; dictionaries %llu, apart %llu; those apart by values held:",
+        (unsigned long long)(live_bytes >> 20), (unsigned long long)porf_gc_census[0], (unsigned long long)porf_gc_census_sizes[64], (unsigned long long)porf_gc_census[1], (unsigned long long)porf_gc_census[2], (unsigned long long)porf_gc_census[3]);
+      for (int i = 0; i < 64; i++) if (porf_gc_census_sizes[i] != 0) fprintf(stderr, " %d: %llu", i, (unsigned long long)porf_gc_census_sizes[i]);
+      fprintf(stderr, "\\n");
+    }
     porf_gc_record_live(live_bytes);
     porf_gc_live_bytes = live_bytes;
     memset(porf_gc_cards + (porf_heap_base >> 9), 0, (size_t)((porf_heap_top - porf_heap_base) >> 9) + 1);

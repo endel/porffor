@@ -191,6 +191,38 @@ export const __Porffor_object_newFromProto = (capacity: i32, proto: any): object
   return obj;
 };
 
+// The room an object is made with comes from the place that makes it: its site, a word of the unit's data holding
+// the most values an object made there was seen to need (0 at first). An object that outgrows its room has its
+// values moved apart from its header (ensureCapacity), and every read of it then touches two places in memory:
+// birds' strokes of an animal are made by a literal with a spread, 17 values where the literal counted 12 and got
+// room for 16, and a class's instances get room for the fields its own constructor names, not its parents'.
+// The objects made lately are kept by address with their sites (newRecent, emptied at each collection: an address
+// is another object's after one), so one that grows leaves its site the room it needed and the next made there
+// has it at once.
+let newRecent: i32 = 0;
+
+export const __Porffor_object_newAt = (capacity: i32, site: i32): object => {
+  if (newRecent == 0) newRecent = Porffor.malloc(1024);
+  const hint: i32 = Porffor.IR.loadU16(site, 0);
+  if (hint > capacity) capacity = hint;
+  const obj: object = __Porffor_object_new(capacity);
+  const at: i32 = newRecent + ((Porffor.IR.ptr(obj) >> 4) & 127) * 8;
+  Porffor.IR.storeI32(at, 0, Porffor.IR.ptr(obj));
+  Porffor.IR.storeI32(at, 4, site);
+  return obj;
+};
+
+export const __Porffor_object_newFromProtoAt = (capacity: i32, proto: any, site: i32): object => {
+  if (newRecent == 0) newRecent = Porffor.malloc(1024);
+  const hint: i32 = Porffor.IR.loadU16(site, 0);
+  if (hint > capacity) capacity = hint;
+  const obj: object = __Porffor_object_newFromProto(capacity, proto);
+  const at: i32 = newRecent + ((Porffor.IR.ptr(obj) >> 4) & 127) * 8;
+  Porffor.IR.storeI32(at, 0, Porffor.IR.ptr(obj));
+  Porffor.IR.storeI32(at, 4, site);
+  return obj;
+};
+
 export const __Porffor_object_entriesPtr = (obj: any): i32 => {
   return Porffor.IR.loadI32(obj, 12);
 };
@@ -203,6 +235,15 @@ export const __Porffor_object_ensureCapacity = (obj: any, needed: i32): i32 => {
   if (capacity == 0) capacity = 1;
   while (capacity < needed) capacity *= 2;
   if (Porffor.IR.loadU16(obj, 6) != 0) {
+    // the place that made it learns the room it needed (to 64 values: more is a table, not a record)
+    if (newRecent != 0) {
+      const at: i32 = newRecent + ((Porffor.IR.ptr(obj) >> 4) & 127) * 8;
+      if (Porffor.IR.loadI32(at, 0) == Porffor.IR.ptr(obj)) {
+        const site: i32 = Porffor.IR.loadI32(at, 4);
+        const want: i32 = ((needed + 7) >> 3) << 3;
+        if (want <= 64) if (want > Porffor.IR.loadU16(site, 0)) Porffor.IR.storeU16(site, 0, want);
+      }
+    }
     // copied slot by slot so slots past the size stay zero for the gc's whole-block scans
     if (capacity > 8) capacity = ((capacity + 7) >> 3) << 3;
     const values: i32 = Porffor.malloc(__Porffor_object_valuesBytes(capacity));
