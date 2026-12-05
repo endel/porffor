@@ -598,6 +598,10 @@ const usesModuleSystem = node => {
     case 'CallExpression':
       if (node.callee.type === 'Identifier' && node.callee.name === 'require' && node.arguments.length === 1 && typeof node.arguments[0].value === 'string') return false;
       break;
+    // a umd wrapper's typeof module and typeof require ask nothing of the module system
+    case 'UnaryExpression':
+      if (node.operator === 'typeof' && node.argument.type === 'Identifier') return false;
+      break;
     case 'MemberExpression':
       if (!node.computed && node.object.type === 'Identifier' && node.object.name === 'module') return node.property.name !== 'exports';
       return usesModuleSystem(node.object) || (node.computed && usesModuleSystem(node.property));
@@ -1277,6 +1281,14 @@ export default (entrySource, entryFile, opts = {}) => {
           if (to.ns) { node.name = nsName(to.ns); return node; }
           return to;
         }
+
+        // typeof module and typeof require (a umd wrapper's tests) are answered without node's module system
+        case 'UnaryExpression':
+          if (node.operator === 'typeof' && node.argument.type === 'Identifier' && !mod.esm && runtime && !shadowed(node.argument.name)) {
+            if (node.argument.name === 'module') node.argument._plainModule = true;
+            if (node.argument.name === 'require' && !map.has('require')) return literal('function');
+          }
+          return walkKeys(node);
 
         case 'MemberExpression': {
           const path = node._target ? null : dottedPath(node);
