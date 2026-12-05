@@ -117,7 +117,8 @@ export const K = {
   JvNullish: k++,// a: jsval -> i32
   FuncIdx: k++,  // a: func ref -> u32 link index
   FuncRec: k++,  // a: func ref -> ptr to its static record
-  StrJoin: k++   // a: jsvals[] -> one string of them all
+  StrJoin: k++,  // a: jsvals[] -> one string of them all
+  ArrPrefetch: k++ // a: arr ptr, b: index: the object that element is, asked for from memory before a loop reaches it
 };
 
 export const KNames = [];
@@ -379,6 +380,7 @@ export const GcBarrier = (ptr, typeExpr, cardOnly = 0) =>
 // JS structure
 export const ArrGet = (arr, idx) => [K.ArrGet, T.jsval, fxOf(arr) | fxOf(idx) | FX.readMem, arr, idx, 0];
 export const StrJoin = parts => [K.StrJoin, T.jsval, parts.reduce((fx, x) => fx | fxOf(x), FX.call), parts, 0, 0];
+export const ArrPrefetch = (arr, idx) => [K.ArrPrefetch, T.none, fxOf(arr) | fxOf(idx) | FX.writeMem, arr, idx, 0];
 export const ArrSet = (arr, idx, value, grows = 1) => [K.ArrSet, T.none, fxOf(arr) | fxOf(idx) | fxOf(value) | FX.writeMem | (grows ? FX.call : 0), arr, idx, value];
 export const ArrLenSet = (arr, len) => [K.ArrLenSet, T.none, fxOf(arr) | fxOf(len) | FX.writeMem, arr, len, 0];
 export const LenGet = ptr => [K.LenGet, T.i32, fxOf(ptr) | FX.readMem, ptr, 0, 0];

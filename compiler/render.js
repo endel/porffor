@@ -1194,6 +1194,10 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
         emit(`${ind()}porf_arr_set(${rx(node[N_A], P_COMMA)}, ${rx(node[N_B], P_COMMA)}, ${jsArg(node[N_C])});\n`);
         return;
 
+      case K.ArrPrefetch:
+        emit(`${ind()}porf_arr_prefetch(${rx(node[N_A], P_COMMA)}, ${rx(node[N_B], P_COMMA)});\n`);
+        return;
+
       case K.ArrLenSet:
         emit(`${ind()}porf_arr_set_len(${rx(node[N_A], P_COMMA)}, ${rx(node[N_B], P_COMMA)});\n`);
         return;
@@ -5486,6 +5490,18 @@ ${sti}jsval porf_arr_get(u32 a, u32 i) {
   const jsbits b = *(jsbits*)(MEM + PORF_ARR_ENT(a) + ((u64)i << 3));
   if (b == 0) return JV_UNDEFINED;
   return porf_unpack(b);
+}
+
+// the object an element is, asked for from memory: a loop over a list of objects reads each for the first time in a
+// frame and waits for it (in birds' flight the first read of each stroke of an animal was 2.6% of the frame, a third
+// of a millisecond on one line). Asked for some elements ahead, it is there when the loop comes to it. Its header's
+// line and the next: a small object's values follow its header
+${sti}void porf_arr_prefetch(u32 a, u32 i) {
+  if (i >= (u32)PORF_ARR_LEN(a) || i >= (u32)PORF_ARR_CAP(a)) return;
+  const jsbits b = *(jsbits*)(MEM + PORF_ARR_ENT(a) + ((u64)i << 3));
+  if ((b & JV_PATTERN) != JV_PATTERN) return;
+  __builtin_prefetch(MEM + (u32)b);
+  __builtin_prefetch(MEM + (u32)b + 64);
 }
 
 
