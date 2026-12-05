@@ -1,15 +1,38 @@
 import type {} from './porffor.d.ts';
 
+// as V8 computes it (and render.js's porf_math_hypot_of for calls made in place), so results have node's bits: every
+// magnitude divided by the largest, the squares added with Kahan's compensation, the root scaled back
 export const __Math_hypot = (...args: any[]): number => {
   const len: i32 = args.length;
-  let out: number = 0;
+  let max: number = 0;
+  let nan: boolean = false;
 
   for (let i: i32 = 0; i < len; i++) {
-    const n: number = ecma262.ToNumber(args[i]);
-    Porffor.c`out = hypot(out, n);`;
+    let n: number = ecma262.ToNumber(args[i]);
+    if (Number.isNaN(n)) nan = true;
+      else {
+        n = Math.abs(n);
+        if (n > max) max = n;
+      }
+    args[i] = n;
   }
 
-  return out;
+  if (max == Infinity) return Infinity;
+  if (nan) return NaN;
+  if (max == 0) return 0;
+
+  let sum: number = 0;
+  let compensation: number = 0;
+  for (let i: i32 = 0; i < len; i++) {
+    const n: number = args[i];
+    const x: number = n / max;
+    const summand: number = x * x - compensation;
+    const preliminary: number = sum + summand;
+    compensation = (preliminary - sum) - summand;
+    sum = preliminary;
+  }
+
+  return Math.sqrt(sum) * max;
 };
 
 export const __Math_sumPrecise = (values: any): number => {

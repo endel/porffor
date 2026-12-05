@@ -810,9 +810,14 @@ export const __Porffor_object_underlyingPtr = (_obj: any): i32 => {
   if (Porffor.type(_obj) == Porffor.TYPES.array) return Porffor.IR.loadI32(_obj, 12);
   if (underlyingStore == 0) return 0;
   if (Porffor.IR.loadI32(underlyingStore, 0) == 0) return 0;
+  // no value of this type was ever given one (a Map has none unless a property was set on one): `map.get(k)` asks
+  // this before it calls Map.prototype.get, and the table below is a cache miss among every function's entry
+  const objType: i32 = Porffor.type(_obj);
+  let used: i32 = 0;
+  Porffor.c`used = (porf_underlying_types[((u32)objType >> 5) & 7] >> ((u32)objType & 31)) & 1;`;
+  if (used == 0) return 0;
   if (underlyingBuckets == 0) __Porffor_underlyingRebuild();
 
-  const objType: i32 = Porffor.type(_obj);
   let lookupHash: i32 = Porffor.IR.ptr(_obj);
   lookupHash = lookupHash >>> 3;
   lookupHash ^= lookupHash >>> 16;
@@ -946,6 +951,7 @@ export const __Porffor_object_underlying = (_obj: any): any => {
     }
 
     let obj: any = _obj;
+    Porffor.c`porf_underlying_types[((u32)objType >> 5) & 7] |= 1u << ((u32)objType & 31);`;
 
     let underlyingCapacity: i32 = 4;
     if (Porffor.fastOr(
@@ -1534,10 +1540,22 @@ export const __Porffor_object_icFast = (slot: i32): i32 => {
 // the entry's own part: a shape, then where an object of that shape keeps the key's value and its type, from its
 // values (valueAt and typeAt of the slot). first: only an empty entry is written (it holds -1), so the first shape a
 // site meets stays until another has missed it often (see get_ic)
+// A read's site has two of them (0x4000 in its word 21), the second 8 bytes on: filled after the first, and then the
+// two take turns being moved
 export const __Porffor_object_icFastOwn = (slot: i32, shape: i32, i: i32, first: i32): void => {
-  const fast: i32 = __Porffor_object_icFast(slot);
+  let fast: i32 = __Porffor_object_icFast(slot);
   if (fast == 0) return;
-  if (first) if (Porffor.IR.loadI32(fast, 0) != -1) return;
+  if ((Porffor.IR.loadU16(slot, 84) & 0x4000) != 0) {
+    if (Porffor.IR.loadI32(fast, 0) != -1) {
+      if (Porffor.IR.loadI32(fast, 0) == shape) return;
+      if (Porffor.IR.loadI32(fast, 8) == shape) return;
+      if (Porffor.IR.loadI32(fast, 8) == -1) fast += 8;
+        else {
+          if (first) return;
+          if ((Porffor.IR.loadU8(slot, 87) & 16) != 0) fast += 8;
+        }
+    }
+  } else if (first) if (Porffor.IR.loadI32(fast, 0) != -1) return;
   Porffor.IR.storeI32(fast, 0, shape);
   Porffor.IR.storeU16(fast, 4, 8 + i * 8 + ((i >> 3) << 3));
   Porffor.IR.storeU16(fast, 6, i + ((i >> 3) << 6));
@@ -1666,6 +1684,47 @@ export const __Porffor_object_get_keyed = (_obj: any, key: any, slot: i32): any 
         }
         if (shape != 0) return __Porffor_object_get_keyedMiss(_obj, key, k, shape, e);
       }
+    } else if (Porffor.fastOr(Porffor.type(key) == Porffor.TYPES.bytestring, Porffor.type(key) == Porffor.TYPES.string)) {
+      // a string key by its address (see get_keyedString): the same entries, an address in place of a number's
+      // complement (those have their top bit set, an address kept here never)
+      const shape: i32 = Porffor.IR.loadU16(_obj, 6);
+      if (shape != 0) {
+        const kp: i32 = Porffor.IR.ptr(key);
+        const e: i32 = slot + (((kp >> 3) ^ shape) & 7) * 8;
+        const own: i32 = Porffor.IR.loadI32(e, 4);
+        if (Porffor.fastAnd(Porffor.IR.loadI32(e, 0) == kp, ((own >> 16) & 0xffff) == shape)) {
+          const values: i32 = Porffor.IR.loadI32(_obj, 12);
+          const i: i32 = own & 0xffff;
+          return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
+        }
+        return __Porffor_object_get_keyedString(_obj, key, kp, shape, e);
+      }
+    }
+  }
+  return __Porffor_object_get(_obj, key);
+};
+
+// A computed read with a string key (`for (const name in uniforms) data[name]`, a table read by a kind's name): the
+// generic read hashes the key and finds it in the shape each time. The site keeps the key's address with the shape
+// and the slot instead, for an own data slot, and only for a string that is never freed, so that the address cannot
+// come to hold another: the shape's own key for that slot (what for-in and Object.keys give back; shapes and their
+// keys live forever), or a string in the program's static data (a literal). Any other key is read the generic way
+export const __Porffor_object_get_keyedString = (_obj: any, key: any, kp: i32, shape: i32, e: i32): any => {
+  const found: i32 = __Porffor_object_find(_obj, key, __Porffor_object_hash(key));
+  if (Porffor.fastAnd(found != 0, found <= 0xffff)) {
+    const i: i32 = found - 1;
+    if ((__Porffor_object_slotFlags(_obj, i) & 0b0001) == 0) {
+      if (kp > 0) {
+        let kept: i32 = Porffor.IR.loadI32(__Porffor_object_shapeDescriptors(shape) + 8 + i * 12, 4) == kp;
+        if (kept == 0) {
+          Porffor.c`kept = (u32)kp < porf_heap_base;`;
+        }
+        if (kept != 0) {
+          Porffor.IR.storeI32(e, 0, kp);
+          Porffor.IR.storeI32(e, 4, (shape << 16) | i);
+        }
+      }
+      return __Porffor_object_slotValue(_obj, i);
     }
   }
   return __Porffor_object_get(_obj, key);

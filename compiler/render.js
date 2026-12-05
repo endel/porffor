@@ -5081,6 +5081,8 @@ static u32* porf_promise_job_queue = NULL;
 static jsbits porf_async_context = JV_UNDEFINED_BITS;
 // bloom filter of key hashes some accessor property was defined for
 static u32 porf_accessor_keys[64];
+// types some value of which was given an underlying object (__Porffor_object_underlying), a bit each
+static u32 porf_underlying_types[8];
 static u32 porf_promise_job_head = 0;
 static u32 porf_promise_job_len = 0;
 static u32 porf_promise_job_cap = 0;
@@ -5239,7 +5241,30 @@ static inline f64 porf_math_max(f64 a, f64 b) { return a != a || b != b ? NAN : 
 // Math's libm functions called in place (builtins.js InlineCalls, and ** on numbers): C pow() gives 1 where JS gives NaN
 static inline f64 porf_math_pow(f64 b, f64 e) { return e != e || ((b == 1.0 || b == -1.0) && isinf(e)) ? NAN : pow(b, e); }
 static inline f64 porf_math_atan2(f64 y, f64 x) { return atan2(y, x); }
-static inline f64 porf_math_hypot(f64 a, f64 b) { return hypot(a, b); }
+// Math.hypot the way V8 computes it, so a result has the bits it has in node and a browser: every magnitude divided
+// by the largest, the squares added with Kahan's compensation, the root scaled back. Infinity wins over NaN
+static inline __attribute__((always_inline)) f64 porf_math_hypot_of(f64* v, i32 n) {
+  f64 max = 0.0;
+  i32 nan = 0;
+  for (i32 i = 0; i < n; i++) {
+    if (v[i] != v[i]) { nan = 1; continue; }
+    v[i] = fabs(v[i]);
+    if (v[i] > max) max = v[i];
+  }
+  if (max == INFINITY) return INFINITY;
+  if (nan) return NAN;
+  if (max == 0.0) return 0.0;
+  f64 sum = 0.0, compensation = 0.0;
+  for (i32 i = 0; i < n; i++) {
+    const f64 x = v[i] / max, summand = x * x - compensation, preliminary = sum + summand;
+    compensation = (preliminary - sum) - summand;
+    sum = preliminary;
+  }
+  return sqrt(sum) * max;
+}
+static inline f64 porf_math_hypot(f64 a, f64 b) { f64 v[2] = { a, b }; return porf_math_hypot_of(v, 2); }
+static inline f64 porf_math_hypot3(f64 a, f64 b, f64 c) { f64 v[3] = { a, b, c }; return porf_math_hypot_of(v, 3); }
+static inline f64 porf_math_hypot4(f64 a, f64 b, f64 c, f64 d) { f64 v[4] = { a, b, c, d }; return porf_math_hypot_of(v, 4); }
 static inline f64 porf_math_exp(f64 x) { return exp(x); }
 static inline f64 porf_math_log2(f64 x) { return log2(x); }
 static inline f64 porf_math_log(f64 x) { return log(x); }

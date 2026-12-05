@@ -166,6 +166,11 @@ const reuse = (scope, expr) => {
   if (k === K.Box &&
       (expr[N_A][N_KIND] === K.Const || expr[N_A][N_KIND] === K.DataRef) &&
       expr[N_B][N_KIND] === K.Const) return expr;
+  // an integer made a double (the result of `x | 0`, of a shift, of Math.imul): the integer is what is kept, so
+  // that what takes it as an integer again (the next bitwise operator, Math.imul's ToUint32: exactUint32) reads it
+  // back with no conversion and no range check, where a double temp hid what it held (a hash's rounds)
+  if (k === K.Convert && expr[N_TYPE] === T.f64 && (expr[N_B][N_TYPE] === T.i32 || expr[N_B][N_TYPE] === T.u32) && !globalThis.precompile)
+    return Convert(T.f64, reuse(scope, expr[N_B]), expr[N_C]);
   return tmp(scope, expr[N_TYPE], expr);
 };
 
@@ -1280,6 +1285,15 @@ const performOp = (scope, op, left, right, leftType, rightType, noBigint = false
     if ((lMaybe || rMaybe) && !(op === '+' && (!globalThis.precompile || isStr(knownLeft) || isStr(knownRight)))) {
       const l = reuse(scope, left), r = reuse(scope, right);
       const isBig = x => Bin('==', T.i32, JvType(x), Const(T.i32, TYPES.bigint));
+      // One side a number already (`x | 0`, `h >>> 15`, `n - 1`): a BigInt on the other can only throw (mixing the
+      // two), so the BigInt operation is called for its error alone and the result is the numbers', an expression of
+      // its own type where the two branches met in a boxed temp (and `(x | 0)` was read back as a double to be made
+      // an integer again)
+      const isNum = (x, known) => known === TYPES.number || isRawNum(x);
+      if (op !== '+' && !globalThis.precompile && lMaybe !== rMaybe && isNum(lMaybe ? r : l, lMaybe ? knownRight : knownLeft)) {
+        emitIf(scope, isBig(lMaybe ? l : r), () => exprStmt(scope, binop(l, r)));
+        return performOp(scope, op, l, r, knownLeft, knownRight, true);
+      }
       const out = tmp(scope, T.jsval);
       emitBigIntIf(scope, lMaybe && rMaybe ? Bin('|', T.i32, isBig(l), isBig(r)) : isBig(lMaybe ? l : r),
         () => assign(scope, out, binop(l, r)),
@@ -3764,7 +3778,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       if (op === '+' && knownType(scope, getNodeType(scope, decl.right)) !== TYPES.number) return ropeMemberAppend(scope, obj, key, hash, decl.right, setBuiltin === '__Porffor_object_setStrict', set);
       // the old value of x.y op= through a read cache too, as a plain read: this.x *= s read it uncached
       const get = () => hash == null ? builtinCall(scope, '__Porffor_object_get', [ obj, key ])
-        : cached ? icGet(scope, obj, key, icSite(scope, 8), true)
+        : cached ? icGet(scope, obj, key, icSite(scope, 16), true)
         : builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
       return set(op === '=' ? simpleValue : performOp(scope, op, get(), generate(scope, decl.right), null, getNodeType(scope, decl.right)));
     };
@@ -5410,13 +5424,22 @@ const icGet = (scope, obj, key, site, inline, method = false, node = null) => {
   if (!inline) return builtinCall(scope, '__Porffor_object_get_ic', [ obj, JvPtr(key), slot ]);
   const o = reuse(scope, coerceValue(obj, T.jsval)), s = slot, f = fast;
   const [ value, type, hit, ptr, shape ] = icHit(scope, o, f);
-  let read = Select(hit, Box(Load('f64', value, 0), Load('u8', type, 0)), builtinCall(scope, '__Porffor_object_get_ic', [ o, JvPtr(key), s ]));
+  let read = builtinCall(scope, '__Porffor_object_get_ic', [ o, JvPtr(key), s ]);
   if (method) {
+    read = Select(hit, Box(Load('f64', value, 0), Load('u8', type, 0)), read);
     // the prototype's first: a method is rarely the receiver's own, and a receiver of the entry's shape has none
     const [ pValue, pType, pHit ] = icProtoHit(scope, o, f, ptr, shape);
     icCount(scope, s, 2, hit, pHit, key);
     read = Select(pHit, Box(Load('f64', pValue, 0), Load('u8', pType, 0)), read);
-  } else icCount(scope, s, 0, hit, null, key);
+  } else {
+    // a second entry (fast + 8), tried where the first missed: a site reading objects of two shapes in turn (birds'
+    // perches, made in two places) called get_ic for every read of the one its entry did not hold
+    const values = Load('u32', ptr, 12);
+    const hit2 = Bin('==', T.u32, Load('u32', f, 8), shape);
+    icCount(scope, s, 0, Bin('||', T.i32, hit, hit2), null, key);
+    read = Select(hit, Box(Load('f64', value, 0), Load('u8', type, 0)),
+      Select(hit2, Box(Load('f64', Bin('+', T.u32, values, Load('u16', f, 12)), 0), Load('u8', Bin('+', T.u32, values, Load('u16', f, 14)), 0)), read));
+  }
   // PORF_TYPE_PROFILE=1 at compile time (training builds): each site's results recorded by type, keyed by a number
   // that names the site (typeSiteId), so a later build can find what its sites returned
   if (process.env.PORF_TYPE_PROFILE && !globalThis.precompile) {
@@ -5474,10 +5497,11 @@ const inLoop = (scope, gen) => {
 };
 
 // per-site inline cache: 20 words then the key's hash (see __Porffor_object_get_ic), then where the site's inline
-// entry is (a u16: its place in 8-byte steps, 0xfff for none, and 0x8000 for a method's read, whose entry has the
-// prototype's part too), the site's number in its chunk, and a count the runtime keeps (__Porffor_object_icFast).
-// A chunk is 256 sites, then their inline entries: those are all the inline code reads, 8 bytes a site (32 for a
-// method's read) and side by side, where the sites themselves are 88 bytes apart. An entry starts as -1s (no shape)
+// entry is (a u16: its place in 8-byte steps, 0xfff for none, 0x4000 for a read, which has two entries, and 0x8000
+// for a method's read, whose entry has the prototype's part too), the site's number in its chunk, and a count the
+// runtime keeps (__Porffor_object_icFast). A chunk is 256 sites, then their inline entries: those are all the inline
+// code reads, 8 bytes a store's site, 16 a read's, 32 a method's read, side by side, where the sites themselves are
+// 88 bytes apart. An entry starts as -1s (no shape)
 const IC_SLOT = 88, IC_SITES = 256 * IC_SLOT;
 const icSite = (scope, fastBytes = 0) => {
   const unit = unitOf(scope);
@@ -5490,7 +5514,7 @@ const icSite = (scope, fastBytes = 0) => {
   }
 
   const bytes = data[ic.chunk], at = index * IC_SLOT;
-  const place = fastBytes === 0 ? 0xfff : (ic.fast / 8) | (fastBytes > 8 ? 0x8000 : 0);
+  const place = fastBytes === 0 ? 0xfff : (ic.fast / 8) | (fastBytes === 32 ? 0x8000 : fastBytes === 16 ? 0x4000 : 0);
   bytes[at + 84] = place & 0xff;
   bytes[at + 85] = place >> 8;
   bytes[at + 86] = index;
@@ -5699,13 +5723,17 @@ const generateMember = (scope, decl, objValue = null) => {
   const genericMemberGet = () => {
     const key = prop[N_TYPE] === T.jsval ? prop : valNumber(prop);
     if (hash == null) {
-      // a key that can be an integer (records keyed by ids) through the site's keyed cache; strings the generic way
-      if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object) && (propertyKnown == null || propertyKnown === TYPES.number))
-        return keyedGet(scope, obj, key, icSlot(scope));
+      // a key that can be an integer (records keyed by ids) through the site's keyed cache, its hit read in place; a
+      // key known to be a string through the same cache, in the runtime (get_keyed keeps strings that are never freed)
+      if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) {
+        if (propertyKnown == null || propertyKnown === TYPES.number) return keyedGet(scope, obj, key, icSlot(scope));
+        if ((propertyKnown === TYPES.bytestring || propertyKnown === TYPES.string) && prop[N_TYPE] === T.jsval)
+          return builtinCall(scope, '__Porffor_object_get_keyed', [ obj, key, icSlot(scope) ]);
+      }
       return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
     }
 
-    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSite(scope, decl._methodRead ? 32 : 8), true, decl._methodRead, decl);
+    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSite(scope, decl._methodRead ? 32 : 16), true, decl._methodRead, decl);
 
     return builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
   };

@@ -564,7 +564,7 @@ for (const name of [ 'min', 'max' ]) {
 }
 // libm's functions of numbers called in place (render.js has porf_math_<name> for each): no boxed call into the
 // builtin, no ToNumber call for a number known already, and for hypot no array made of the arguments. hypot of one is
-// hypot(0, x) and of more a chain of two at a time, as the builtin computes it, so the results are the same
+// hypot(0, x); of up to four, V8's algorithm unrolled (porf_math_hypot_of, as the builtin computes it)
 const libmUnary = [ 'exp', 'log2', 'log', 'log10', 'expm1', 'log1p', 'cbrt', 'sin', 'cos', 'tan', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh', 'asin', 'acos', 'atan' ];
 for (const name of libmUnary) {
   InlineCalls[`__Math_${name}`] = (scope, decl, helpers) => {
@@ -583,7 +583,7 @@ InlineCalls.__Math_hypot = (scope, decl, helpers) => {
   const nums = mathArgs(scope, decl, 4, helpers);
   if (!nums) return null;
   if (nums.length === 1) nums.unshift(Const(T.f64, 0));
-  return helpers.valNumber(nums.reduce((a, b) => Call('porf_math_hypot', [ a, b ], T.f64)));
+  return helpers.valNumber(Call(nums.length === 2 ? 'porf_math_hypot' : `porf_math_hypot${nums.length}`, nums, T.f64));
 };
 // Math.imul of two: ToUint32 of each (nothing for an int32 already, as `x | 0` and constants are), one wrapping
 // multiply, the low 32 bits read signed. Hashes call it in their inner loops
