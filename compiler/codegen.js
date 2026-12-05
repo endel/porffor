@@ -1120,7 +1120,7 @@ const condOf = (scope, node) => {
   if (node.type === 'UnaryExpression' && node.operator === '!') return Un('!', T.i32, condOf(scope, node.argument));
   // new.target is undefined or a constructor
   if (node.type === 'MetaProperty' && node.meta.name === 'new') return Bin('!=', T.i32, JvType(coerceValue(generate(scope, node), T.jsval)), Const(T.i32, TYPES.undefined));
-  return truthy(scope, generate(scope, node), getNodeType(scope, node));
+  return truthy(scope, generate(scope, mayLack(node)), getNodeType(scope, node));
 };
 
 const falsy = (scope, node, type = null) => {
@@ -1355,6 +1355,10 @@ const knownNullish = decl => {
 };
 
 const generateBinaryExp = (scope, decl) => {
+  if (decl.operator === '===' || decl.operator === '!==' || decl.operator === '==' || decl.operator === '!=') {
+    if (nullishLiteral(decl.right)) mayLack(decl.left);
+      else if (nullishLiteral(decl.left)) mayLack(decl.right);
+  }
   if (decl.operator === 'in' && decl.left.type === 'PrivateIdentifier')
     return builtinCall(scope, '__Porffor_private_has', [ generate(scope, decl.left._map), generate(scope, decl.right) ]);
 
@@ -1661,6 +1665,7 @@ const logicalChecks = { '||': falsy, '&&': truthy, '??': nullish };
 // short-circuit && / || / ??: right is generated lazily inside the branch
 const generateLogicExp = (scope, decl, valueUnused = false) => {
   const check = logicalChecks[decl.operator];
+  mayLack(decl.left);
   const res = tmp(scope, T.jsval, coerceValue(generate(scope, decl.left), T.jsval));
   emitIf(scope, check(scope, res, getNodeType(scope, decl.left)), () => {
     if (valueUnused) exprStmt(scope, generate(scope, decl.right, undefined, true));
@@ -2864,14 +2869,19 @@ const typeSwitch = (scope, subject, staticType, bc, fallthrough = false) => {
   // the pool so branch scratch cannot clobber them
   const pinned = scope.tmpBusy.slice();
   const chainLabel = scope.chainLabel, chainRes = scope.chainRes;
+  // A module's top level outside loops runs once and takes no caches (runsOnce): the branches made here, later,
+  // are those of the loop this switch is in. They were made as if outside any, so a loop at a module's top level read
+  // every property the uncached way (a test program's main loop, a module filling its tables)
+  const loops = scope.topLevel ? scope.loops : 0;
   let lastTypes = -1;
   const finalize = () => {
     if (lastTypes === usedTypes.size) return;
     lastTypes = usedTypes.size;
 
-    const prevLabel = scope.chainLabel, prevRes = scope.chainRes;
+    const prevLabel = scope.chainLabel, prevRes = scope.chainRes, prevLoops = scope.loops;
     scope.chainLabel = chainLabel;
     scope.chainRes = chainRes;
+    if (scope.topLevel) scope.loops = loops;
     for (const { name, type } of pinned) {
       const pool = scope.tmpPool[type];
       const i = pool ? pool.indexOf(name) : -1;
@@ -2880,6 +2890,7 @@ const typeSwitch = (scope, subject, staticType, bc, fallthrough = false) => {
     for (let i = 0; i < finalizers.length; i++) finalizers[i]();
     scope.chainLabel = prevLabel;
     scope.chainRes = prevRes;
+    if (scope.topLevel) scope.loops = prevLoops;
   };
   if (globalThis.precompile) finalize();
   else onFinalize(finalize);
@@ -3192,7 +3203,7 @@ const generatePatternDstr = (scope, tmpPrefix, pattern, init, defaultValue, emit
 
         const memberComputed = prop.computed || prop.key.type === 'Literal';
         emit(prop.value.type === 'AssignmentPattern' ? prop.value.left : prop.value,
-          memberNode(identNode(tmpName), key, memberComputed),
+          mayLack(memberNode(identNode(tmpName), key, memberComputed)),
           prop.value.type === 'AssignmentPattern' ? prop.value.right : undefined);
       } else if (prop.type === 'RestElement') {
         emit(prop.argument, {
@@ -4049,9 +4060,10 @@ const generateUnary = (scope, decl) => {
 
     case '!': {
       const arg = decl.argument;
+      mayLack(arg);
       // opt: !!x -> is x truthy
       if (arg.type === 'UnaryExpression' && arg.operator === '!')
-        return Box(truthy(scope, generate(scope, arg.argument), getNodeType(scope, arg.argument)), Const(T.i32, TYPES.boolean));
+        return Box(truthy(scope, generate(scope, mayLack(arg.argument)), getNodeType(scope, arg.argument)), Const(T.i32, TYPES.boolean));
       return Box(falsy(scope, generate(scope, arg), getNodeType(scope, arg)), Const(T.i32, TYPES.boolean));
     }
 
@@ -5432,18 +5444,33 @@ const feedbackPlan = (func, decl, body) => {
 // receiver still of that shape has no such key of its own, its prototype word says the holder is still its prototype,
 // and the holder still of its shape has the key where it was. An empty entry's shape is -1, so the holder is only
 // read where the entry is filled
-const icProtoHit = (scope, o, fast, ptr, shape) => {
-  const holder = Load('u32', fast, 20);
+// The same part serves what only the epoch keeps true, with no test of it here (the runtime empties those entries
+// when it moves, icBump): data further up the chain (icFastBound), and a key absent from the whole chain, whose
+// holder is a stand-in with undefined in its first slot (icFastAbsent). at: where the part is in the entry, 8 behind
+// a method's own part, 16 behind a read's two
+const icProtoHit = (scope, o, fast, ptr, shape, at = 8) => {
+  const holder = Load('u32', fast, at + 12);
   const hit = Bin('&&', T.i32,
-    Bin('&&', T.i32, Bin('==', T.u32, Load('u32', fast, 8), shape), Bin('==', T.u32, Load('u32', ptr, 8), Load('u32', fast, 16))),
-    Bin('==', T.u32, Load('u16', holder, 6), Load('u32', fast, 24)));
+    Bin('&&', T.i32, Bin('==', T.u32, Load('u32', fast, at), shape), Bin('==', T.u32, Load('u32', ptr, 8), Load('u32', fast, at + 8))),
+    Bin('==', T.u32, Load('u16', holder, 6), Load('u32', fast, at + 16)));
   const values = Load('u32', holder, 12);
-  const value = Bin('+', T.u32, values, Load('u16', fast, 12));
-  const type = Bin('+', T.u32, values, Load('u16', fast, 14));
+  const value = Bin('+', T.u32, values, Load('u16', fast, at + 4));
+  const type = Bin('+', T.u32, values, Load('u16', fast, at + 6));
   return [ value, type, hit ];
 };
+// A read whose key the object may well lack, or have from its prototype: one that is tested (`if (t.sphere)`,
+// `o.k ?? d`, `!o.k`, `o.k === undefined`), one destructured (an options object's keys), a constant by its name
+// (gl.FLOAT). Its site's inline entry gets the prototype's part behind its two own ones: without it every such read
+// that found nothing of the receiver's own called get_ic (birds' tiles, Pixi's draw options: four in ten of the
+// reads its sites sent there)
+const mayLack = node => {
+  if (node?.type === 'MemberExpression' && !node.computed) node._mayLack = true;
+  return node;
+};
+const nullishLiteral = node => (node.type === 'Literal' && node.value === null && node.raw === 'null') ||
+  (node.type === 'Identifier' && node.name === 'undefined') || (node.type === 'UnaryExpression' && node.operator === 'void');
 // ic keys are bytestrings, passed as their pointer
-const icGet = (scope, obj, key, site, inline, method = false, node = null) => {
+const icGet = (scope, obj, key, site, inline, method = false, node = null, lack = false) => {
   const { slot, fast } = site;
   if (!inline) return builtinCall(scope, '__Porffor_object_get_ic', [ obj, JvPtr(key), slot ]);
   const o = reuse(scope, coerceValue(obj, T.jsval)), s = slot, f = fast;
@@ -5460,7 +5487,11 @@ const icGet = (scope, obj, key, site, inline, method = false, node = null) => {
     // perches, made in two places) called get_ic for every read of the one its entry did not hold
     const values = Load('u32', ptr, 12);
     const hit2 = Bin('==', T.u32, Load('u32', f, 8), shape);
-    icCount(scope, s, 0, Bin('||', T.i32, hit, hit2), null, key);
+    if (lack) {
+      const [ pValue, pType, pHit ] = icProtoHit(scope, o, f, ptr, shape, 16);
+      icCount(scope, s, 0, Bin('||', T.i32, Bin('||', T.i32, hit, hit2), pHit), null, key);
+      read = Select(pHit, Box(Load('f64', pValue, 0), Load('u8', pType, 0)), read);
+    } else icCount(scope, s, 0, Bin('||', T.i32, hit, hit2), null, key);
     read = Select(hit, Box(Load('f64', value, 0), Load('u8', type, 0)),
       Select(hit2, Box(Load('f64', Bin('+', T.u32, values, Load('u16', f, 12)), 0), Load('u8', Bin('+', T.u32, values, Load('u16', f, 14)), 0)), read));
   }
@@ -5524,8 +5555,9 @@ const inLoop = (scope, gen) => {
 // entry is (a u16: its place in 8-byte steps, 0xfff for none, 0x4000 for a read, which has two entries, and 0x8000
 // for a method's read, whose entry has the prototype's part too), the site's number in its chunk, and a count the
 // runtime keeps (__Porffor_object_icFast). A chunk is 256 sites, then their inline entries: those are all the inline
-// code reads, 8 bytes a store's site, 16 a read's, 32 a method's read, side by side, where the sites themselves are
-// 88 bytes apart. An entry starts as -1s (no shape)
+// code reads, 8 bytes a store's site, 16 a read's, 32 a method's read, 40 a read's whose key may be lacking (both
+// marks: its two own entries, then the prototype's part), side by side, where the sites themselves are 88 bytes
+// apart. An entry starts as -1s (no shape)
 const IC_SLOT = 88, IC_SITES = 256 * IC_SLOT;
 const icSite = (scope, fastBytes = 0) => {
   const unit = unitOf(scope);
@@ -5538,7 +5570,7 @@ const icSite = (scope, fastBytes = 0) => {
   }
 
   const bytes = data[ic.chunk], at = index * IC_SLOT;
-  const place = fastBytes === 0 ? 0xfff : (ic.fast / 8) | (fastBytes === 32 ? 0x8000 : fastBytes === 16 ? 0x4000 : 0);
+  const place = fastBytes === 0 ? 0xfff : (ic.fast / 8) | (fastBytes === 40 ? 0xc000 : fastBytes === 32 ? 0x8000 : fastBytes === 16 ? 0x4000 : 0);
   bytes[at + 84] = place & 0xff;
   bytes[at + 85] = place >> 8;
   bytes[at + 86] = index;
@@ -5782,7 +5814,10 @@ const generateMember = (scope, decl, objValue = null) => {
       return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
     }
 
-    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) return icGet(scope, obj, key, icSite(scope, decl._methodRead ? 32 : 16), true, decl._methodRead, decl);
+    if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) {
+      const lack = !decl._methodRead && !globalThis.precompile && (decl._mayLack || (!decl.computed && /^[A-Z][A-Z0-9_]+$/.test(decl.property.name ?? '')));
+      return icGet(scope, obj, key, icSite(scope, decl._methodRead ? 32 : lack ? 40 : 16), true, decl._methodRead, decl, lack);
+    }
 
     return builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
   };

@@ -612,9 +612,14 @@ export const __Porffor_object_add = (obj: any, key: any, hash: i32, flags: i32):
   const size: i32 = Porffor.IR.loadU16(obj, 0);
   const shape: i32 = Porffor.IR.loadU16(obj, 6);
   if (shape != 0) {
-    // objects grown key by key past 256 are used as dictionaries (three.js materials have 65 to 120 keys)
+    // objects grown key by key past 256 are used as dictionaries (three.js materials have 65 to 120 keys): maps
+    // keyed by ids would use the shapes up. Not a constructor's prototype (it has `constructor`), to 2048 keys:
+    // porth's WebGL context has 129 methods and 552 constants on its own, and as a dictionary it had no shape for a
+    // site's entry to hold, so every gl.method read took the cache's slowest path (icSlow, icEntry, slotRead)
     let next: i32 = 0;
-    if (size < 256) next = __Porffor_object_shapeTransition(shape, key, hash, flags);
+    let grow: boolean = size < 256;
+    if (!grow) if (size < 2048) grow = __Porffor_object_find(obj, 'constructor', __Porffor_object_hash('constructor')) != 0;
+    if (grow) next = __Porffor_object_shapeTransition(shape, key, hash, flags);
     if (next != 0) {
       const values: i32 = __Porffor_object_ensureCapacity(obj, size + 1);
       Porffor.IR.storeU8(__Porffor_object_typeAt(values, size), 0, 0);
@@ -677,15 +682,34 @@ let icEpoch: i32 = 0;
 
 export const __Porffor_object_icEpoch = (): i32 => icEpoch;
 
+// The sites whose inline prototype part (icFastProto) holds what only the epoch keeps true: data further up the chain
+// than the receiver's own prototype, a key absent from the whole chain. The code at a site does not read the epoch:
+// when it moves these entries are emptied instead (0x2000 in a site's word 21: it is in the list)
+let icBound: i32 = 0;
+let icBoundCount: i32 = 0;
+// what an absent key's inline entry names as its holder: no object, 32 bytes laid out as one of shape 0xffff whose
+// first slot holds undefined
+let icAbsent: i32 = 0;
+
+export const __Porffor_object_icBump = (): void => {
+  icEpoch += 1;
+  for (let i: i32 = 0; i < icBoundCount; i++) {
+    const slot: i32 = Porffor.IR.loadI32(icBound + i * 4, 0);
+    Porffor.IR.storeU16(slot, 84, Porffor.IR.loadU16(slot, 84) & 0xdfff);
+    Porffor.IR.storeI32(__Porffor_object_icFastProtoAt(slot), 0, -1);
+  }
+  icBoundCount = 0;
+};
+
 export const __Porffor_object_icInvalidate = (obj: any): void => {
-  if (Porffor.IR.loadU8(obj, 4) & 0b10000) icEpoch += 1;
+  if (Porffor.IR.loadU8(obj, 4) & 0b10000) __Porffor_object_icBump();
 };
 
 export const __Porffor_object_icFlagProto = (obj: any): void => {
   const flags: i32 = Porffor.IR.loadU8(obj, 4);
   if ((flags & 0b10000) == 0) {
     Porffor.IR.storeU8(obj, 4, flags | 0b10000);
-    icEpoch += 1;
+    __Porffor_object_icBump();
   }
 };
 
@@ -842,15 +866,16 @@ export const __Porffor_object_underlyingPtr = (_obj: any): i32 => {
 };
 
 // these types materialize own props into their underlying object, reads of other types need not create one
-// The bytes of an element of a typed array that is as it was made: no value of its type has an underlying object (an
-// own property, another prototype), so its BYTES_PER_ELEMENT is its type's prototype's, which no program can change
+// The bytes of an element of a typed array that is as it was made: it has no underlying object (an own property,
+// another prototype), so its BYTES_PER_ELEMENT is its type's prototype's, which no program can change
 // (not writable, not configurable). 0 for anything else, read the generic way
 export const __Porffor_typedArray_plainElementSize = (obj: any): i32 => {
   const t: i32 = Porffor.type(obj);
   if (Porffor.fastOr(t < Porffor.TYPES.uint8clampedarray, t > Porffor.TYPES.float64array)) return 0;
   let used: i32 = 0;
   Porffor.c`used = (porf_underlying_types[((u32)t >> 5) & 7] >> ((u32)t & 31)) & 1;`;
-  if (used != 0) return 0;
+  // some array of the type has one (in birds every typed array type does): this one, then
+  if (used != 0) if (__Porffor_object_underlyingPtr(obj) != 0) return 0;
   if (t <= Porffor.TYPES.int8array) return 1;
   if (t <= Porffor.TYPES.int16array) return 2;
   if (t <= Porffor.TYPES.int32array) return 4;
@@ -967,7 +992,7 @@ export const __Porffor_object_underlying = (_obj: any): any => {
     }
 
     let obj: any = _obj;
-    Porffor.c`porf_underlying_types[((u32)objType >> 5) & 7] |= 1u << ((u32)objType & 31);`;
+    Porffor.c`porf_underlying_mark((i32)objType);`;
 
     let underlyingCapacity: i32 = 4;
     if (Porffor.fastOr(
@@ -1580,10 +1605,18 @@ export const __Porffor_object_icFastOwn = (slot: i32, shape: i32, i: i32, first:
 // the entry's prototype part (a method's read only), for data on the receiver's own prototype, a shaped one: the
 // receiver's shape, the offsets in the holder's values, the receiver's prototype word (0: Object.prototype), the
 // holder, the holder's shape (at >> 16; its slot at & 0xffff)
+// A read where the key may be lacking (0x4000 and 0x8000 both: codegen.js, mayLack) has the part behind its two own
+// entries
+export const __Porffor_object_icFastProtoAt = (slot: i32): i32 => {
+  let fast: i32 = __Porffor_object_icFast(slot) + 8;
+  if ((Porffor.IR.loadU16(slot, 84) & 0x4000) != 0) fast += 8;
+  return fast;
+};
+
 export const __Porffor_object_icFastProto = (slot: i32, shape: i32, protoWord: i32, holder: i32, at: i32, first: i32): void => {
   if (slot == 0) return;
   if ((Porffor.IR.loadU16(slot, 84) & 0x8000) == 0) return;
-  const fast: i32 = __Porffor_object_icFast(slot) + 8;
+  const fast: i32 = __Porffor_object_icFastProtoAt(slot);
   if (first) if (Porffor.IR.loadI32(fast, 0) != -1) return;
   const i: i32 = at & 0xffff;
   Porffor.IR.storeI32(fast, 0, shape);
@@ -1592,6 +1625,47 @@ export const __Porffor_object_icFastProto = (slot: i32, shape: i32, protoWord: i
   Porffor.IR.storeI32(fast, 8, protoWord);
   Porffor.IR.storeI32(fast, 12, holder);
   Porffor.IR.storeI32(fast, 16, (at >> 16) & 0xffff);
+};
+
+// The part for data further up the chain (a parent class's method called on a subclass's instance, a third of the
+// method reads birds' sites sent to get_ic): the same three tests at the site (the receiver's shape, its prototype
+// word, the holder's shape) say nothing of the prototypes between, which could gain the key. Those are flagged, so
+// such a change moves the epoch, and the site is in the list icBump empties
+export const __Porffor_object_icFastBound = (slot: i32, shape: i32, protoWord: i32, holder: i32, at: i32, first: i32): void => {
+  if (slot == 0) return;
+  const flags: i32 = Porffor.IR.loadU16(slot, 84);
+  if ((flags & 0x8000) == 0) return;
+  if ((flags & 0x2000) == 0) {
+    if (icBound == 0) icBound = Porffor.malloc(16384 * 4);
+    if (icBoundCount >= 16384) return;
+    Porffor.IR.storeI32(icBound + icBoundCount * 4, 0, slot);
+    icBoundCount += 1;
+    Porffor.IR.storeU16(slot, 84, flags | 0x2000);
+  }
+  __Porffor_object_icFastProto(slot, shape, protoWord, holder, at, first);
+};
+
+// The part for a key absent from the receiver and its whole chain (`if (t.sphere)` over tiles most of which have
+// none, an options object's keys nobody passed): as data in the first slot of icAbsent, which holds undefined, so
+// the site's code is the same. True while the receiver keeps its shape and prototype and no flagged prototype
+// changes (the epoch: icBump empties it)
+export const __Porffor_object_icFastAbsent = (slot: i32, shape: i32, protoWord: i32, first: i32): void => {
+  if (slot == 0) return;
+  if ((Porffor.IR.loadU16(slot, 84) & 0x8000) == 0) return;
+  if (icAbsent == 0) {
+    icAbsent = Porffor.malloc(32);
+    Porffor.IR.storeU16(icAbsent, 0, 1);
+    Porffor.IR.storeU16(icAbsent, 2, 1);
+    Porffor.IR.storeU16(icAbsent, 4, 0);
+    Porffor.IR.storeU16(icAbsent, 6, 0xffff);
+    Porffor.IR.storeI32(icAbsent, 8, 0);
+    Porffor.IR.storeI32(icAbsent, 12, icAbsent + 16);
+    Porffor.IR.storeI32(icAbsent, 16, 0);
+    Porffor.IR.storeI32(icAbsent, 20, 0);
+    Porffor.IR.storeF64(icAbsent, 24, 0);
+    Porffor.IR.storeU8(icAbsent, 16, Porffor.TYPES.undefined);
+  }
+  __Porffor_object_icFastBound(slot, shape, protoWord, icAbsent, -65536, first);
 };
 
 // a hit here is one the site's inline entry missed: every 16th moves the entry to this shape (a site that changed its
@@ -1644,7 +1718,10 @@ export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => 
         return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
       }
       // absent from the whole chain while no prototype on it changed
-      if (Porffor.fastAnd(holder == 0, epoch == icEpoch, Porffor.fastOr(proto == 0, (Porffor.IR.loadU8(proto, 4) & 0b10000) != 0))) return undefined;
+      if (Porffor.fastAnd(holder == 0, epoch == icEpoch, Porffor.fastOr(proto == 0, (Porffor.IR.loadU8(proto, 4) & 0b10000) != 0))) {
+        if (__Porffor_object_icFastMissed(slot)) __Porffor_object_icFastAbsent(slot, shape, proto, 0);
+        return undefined;
+      }
       // a getter on the receiver's own prototype, still of the shape that held it: the getter read now, not cached
       // (called in a function of its own, last: a call in get_ic itself would make every read through it save registers)
       if (Porffor.fastAnd(epoch == -3, Porffor.fastOr(holder == proto, proto == 0), Porffor.IR.loadU16(holder, 6) == ((at >> 16) & 0xffff)))
@@ -1655,6 +1732,7 @@ export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => 
       if (Porffor.fastAnd(holder != 0, epoch == icEpoch, at > 0xffff, Porffor.fastOr(proto == 0, (Porffor.IR.loadU8(proto, 4) & 0b10000) != 0), Porffor.IR.loadU16(holder, 6) == ((at >> 16) & 0xffff))) {
         const values: i32 = Porffor.IR.loadI32(holder, 12);
         const i: i32 = at & 0xffff;
+        if (__Porffor_object_icFastMissed(slot)) __Porffor_object_icFastBound(slot, shape, proto, holder, at, 0);
         return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
       }
     } else {
@@ -1956,6 +2034,7 @@ export const __Porffor_object_get_icMiss = (_obj: any, key: any, hash: i32, slot
       __Porffor_object_icStoreMega(shapeKey, hash, Porffor.IR.ptr(key), Porffor.IR.ptr(obj), at, epoch);
       __Porffor_object_icStoreProto(slot, shapeKey, Porffor.IR.ptr(obj), at, epoch);
       if (Porffor.fastAnd(tag == 0, epoch == -1, at > 0xffff)) __Porffor_object_icFastProto(slot, shape, Porffor.IR.loadI32(_obj, 8), Porffor.IR.ptr(obj), at, 1);
+      if (Porffor.fastAnd(tag == 0, epoch == icEpoch, at > 0xffff)) __Porffor_object_icFastBound(slot, shape, Porffor.IR.loadI32(_obj, 8), Porffor.IR.ptr(obj), at, 1);
       return __Porffor_object_slotRead(obj, found - 1, _obj);
     }
 
@@ -1966,6 +2045,7 @@ export const __Porffor_object_get_icMiss = (_obj: any, key: any, hash: i32, slot
       __Porffor_object_icFlagChainTo(first, lastProto);
       __Porffor_object_icStoreMega(shapeKey, hash, Porffor.IR.ptr(key), 0, 0, icEpoch);
       __Porffor_object_icStoreProto(slot, shapeKey, 0, 0, icEpoch);
+      if (tag == 0) __Porffor_object_icFastAbsent(slot, shape, Porffor.IR.loadI32(_obj, 8), 1);
       return undefined;
     }
     lastProto = obj;
@@ -2612,9 +2692,53 @@ export const __Porffor_object_setWithReceiver = (obj: any, key: any, value: any,
   return __Reflect_defineProperty(receiver, key, { value, writable: true, enumerable: true, configurable: true });
 };
 
-// per-site set caches, 12 words, empty words 0:
+// The setter a store reached, for set_ic: on the receiver's own prototype (epoch -3: held while that prototype keeps
+// its shape) or further up (the chain flagged: held while no flagged prototype changes, icEpoch). Only setters of
+// shaped holders, whose shape fixes that the slot is an accessor
+export const __Porffor_object_icStoreSetter = (_obj: any, key: any, hash: i32, slot: i32, shape: i32): void => {
+  if (Porffor.IR.loadU8(_obj, 5) != Porffor.TYPES.object) return;
+  const first: any = Porffor.as(Porffor.IR.loadI32(_obj, 8), Porffor.TYPES.object);
+  if (Porffor.IR.ptr(first) == 0) return;
+  let obj: any = first;
+  let last: any = first;
+  while (true) {
+    const found: i32 = __Porffor_object_find(obj, key, hash);
+    if (found != 0) {
+      const holderShape: i32 = Porffor.IR.loadU16(obj, 6);
+      if (holderShape == 0) return;
+      if ((__Porffor_object_slotFlags(obj, found - 1) & 0b0001) == 0) return;
+      let epoch: i32 = -3;
+      if (Porffor.IR.ptr(obj) != Porffor.IR.ptr(first)) {
+        __Porffor_object_icFlagChainTo(first, obj);
+        epoch = icEpoch;
+      }
+      let p: i32 = slot + 40;
+      if (Porffor.fastAnd(Porffor.IR.loadI32(p, 0) != shape, Porffor.IR.loadI32(p, 0) != 0)) p = slot + 56;
+      Porffor.IR.storeI32(p, 0, shape);
+      Porffor.IR.storeI32(p, 4, Porffor.IR.ptr(obj));
+      Porffor.IR.storeI32(p, 8, (holderShape << 16) | (found - 1));
+      Porffor.IR.storeI32(p, 12, epoch);
+      return;
+    }
+    obj = __Porffor_object_getPrototype(obj);
+    if (Porffor.type(obj) != Porffor.TYPES.object) return;
+    if (Porffor.fastOr(Porffor.IR.ptr(obj) == 0, Porffor.IR.ptr(obj) == Porffor.IR.ptr(last))) return;
+    last = obj;
+  }
+};
+
+// (called in a function of its own, last, as icGetter is)
+export const __Porffor_object_icSetter = (set: i32, receiver: any, value: any): any => {
+  Porffor.callThis(Porffor.as(set, Porffor.TYPES.function), receiver, value);
+  return value;
+};
+
+// per-site set caches, 18 words, empty words 0:
 //  0-3: own writable data hits, in the words reads use, each (shape << 16) | slot index
 //  4-6, 7-9: appends [from shape, to shape, epoch], held while the prototype chain stays flagged
+//  10-13, 14-17: setters [receiver shape, holder, (holder shape << 16) | holder slot index, epoch] (icStoreSetter):
+//   a store to an accessor went the whole generic way every time (Pixi's visible, x and alpha are setters, and so
+//   is each field of @pixi/3d's material data)
 export const __Porffor_object_set_ic = (_obj: any, key: i32, value: any, slot: i32, strict: i32): any => {
   if (Porffor.type(_obj) == Porffor.TYPES.object) {
     if (Porffor.IR.ptr(_obj) != 0) {
@@ -2648,6 +2772,22 @@ export const __Porffor_object_set_ic = (_obj: any, key: i32, value: any, slot: i
             return value;
           }
           break;
+        }
+
+        let q: i32 = slot + 40;
+        if (Porffor.IR.loadI32(q, 0) != shape) q = slot + 56;
+        if (Porffor.IR.loadI32(q, 0) == shape) {
+          const holder: i32 = Porffor.IR.loadI32(q, 4);
+          const at: i32 = Porffor.IR.loadI32(q, 8);
+          const epoch: i32 = Porffor.IR.loadI32(q, 12);
+          const proto: i32 = Porffor.IR.loadI32(_obj, 8);
+          if (Porffor.fastAnd(Porffor.IR.loadU16(holder, 6) == ((at >> 16) & 0xffff), proto != 0, Porffor.fastOr(
+            Porffor.fastAnd(epoch == -3, holder == proto),
+            Porffor.fastAnd(epoch == icEpoch, (Porffor.IR.loadU8(proto, 4) & 0b10000) != 0)
+          ))) {
+            const set: i32 = Porffor.IR.loadI32(__Porffor_object_valueAt(Porffor.IR.loadI32(holder, 12), at & 0xffff), 4);
+            if (set != 0) return __Porffor_object_icSetter(set, _obj, value);
+          }
         }
       }
     }
@@ -2698,6 +2838,9 @@ export const __Porffor_object_set_icMiss = (_obj: any, key: any, value: any, has
           Porffor.IR.storeI32(__Porffor_object_icOwnWord(slot, after), 0, (after << 16) | (found - 1));
           __Porffor_object_icFastOwn(slot, after, found - 1, 1);
         }
+      } else if (after == shape) {
+        // not the receiver's own after the store: a setter up its chain took it, or nothing did
+        __Porffor_object_icStoreSetter(_obj, key, hash, slot, shape);
       }
     }
   }

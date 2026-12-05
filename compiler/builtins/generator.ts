@@ -28,7 +28,8 @@ export const __Porffor_Generator_prototype_throw = function (this: __Porffor_Gen
 };
 
 
-// [ iterator, next method or index, done, kind (0 in place, 1 sync, 2 async), prev, depth ]
+// [ iterator, next method or index, done, kind (0 in place, 1 sync, 2 async, 3 sync and a Map's or a Set's own
+// iterator: stepBuiltin), prev, depth ]
 export const __Porffor_iterator_new = (iter: any, next: any, kind: i32): any[] => {
   const rec: any[] = Porffor.array.new(6);
   rec[0] = iter;
@@ -60,6 +61,18 @@ export const __Porffor_iterator_get = (obj: any): any[] => {
 
     // builtin iterators are arrays
     const next: any = iter.next;
+    // a Map's or a Set's own iterator, its next the builtin one: stepped on its record (stepBuiltin)
+    const it: i32 = Porffor.type(iter);
+    if (Porffor.fastOr(it == Porffor.TYPES.__porffor_mapiterator, it == Porffor.TYPES.__porffor_setiterator)) {
+      const inner: any[] = Porffor.as(iter, Porffor.TYPES.array);
+      const src: any = inner[0];
+      if (Porffor.fastAnd(it == Porffor.TYPES.__porffor_mapiterator, Porffor.type(src) == Porffor.TYPES.map)) {
+        if (next === __Porffor_MapIterator_prototype_next) return __Porffor_iterator_new(iter, next, 3);
+      }
+      if (Porffor.fastAnd(it == Porffor.TYPES.__porffor_setiterator, Porffor.type(src) == Porffor.TYPES.set)) {
+        if (next === __Porffor_SetIterator_prototype_next) return __Porffor_iterator_new(iter, next, 3);
+      }
+    }
     if (Porffor.fastOr(Porffor.type(next) == Porffor.TYPES.function, !__Porffor_iterator_inPlace(Porffor.type(iter)))) return __Porffor_iterator_new(iter, next, 1);
   }
 
@@ -89,11 +102,53 @@ export const __Porffor_iterator_next = (rec: any[]): any => {
   return res;
 };
 
+// A Map's or a Set's own iterator with the builtin next (`for (const t of map.values())`: what every for-of takes
+// that is not over an array, a Map or a Set itself): stepped on the iterator's own record as its next steps it
+// (__Porffor_iterator_inPlaceNext), with no call of next, no result object read back through two property reads,
+// and for a Map's keys or values no pair made. 2.6% of birds' frame was the general way round
+export const __Porffor_iterator_stepBuiltin = (rec: any[]): any => {
+  const inner: any[] = Porffor.as(rec[0], Porffor.TYPES.array);
+  if (inner[2]) {
+    rec[2] = true;
+    return undefined;
+  }
+
+  const src: any = inner[0];
+  const keys: any[] = Porffor.IR.loadI32(src, 0);
+  const entries: i32 = Porffor.IR.loadI32(keys, 4);
+  let i: i32 = inner[1];
+  while (i < keys.length && Porffor.IR.loadU64(entries + i * 8, 0) == -1) i++;
+  if (i >= keys.length) {
+    inner[2] = true;
+    rec[2] = true;
+    return undefined;
+  }
+
+  inner[1] = i + 1;
+  const kind: i32 = inner[6];
+  if (Porffor.type(src) == Porffor.TYPES.set) {
+    if (kind < 2) return keys[i];
+    const pair: any[] = Porffor.array.new(2);
+    pair[0] = keys[i];
+    pair[1] = keys[i];
+    return pair;
+  }
+
+  if (kind == 1) return keys[i];
+  const vals: any[] = Porffor.IR.loadI32(src, 4);
+  if (kind == 2) return vals[i];
+  const entry: any[] = Porffor.array.new(2);
+  entry[0] = keys[i];
+  entry[1] = vals[i];
+  return entry;
+};
+
 export const __Porffor_iterator_step = (rec: any[]): any => {
   if (rec[2]) return undefined;
 
   const iter: any = rec[0];
   if (rec[3] != 0) {
+    if (rec[3] == 3) return __Porffor_iterator_stepBuiltin(rec);
     const res: any = __Porffor_iterator_next(rec);
     if (rec[2]) return undefined;
 

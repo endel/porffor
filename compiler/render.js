@@ -1868,7 +1868,7 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
       // (an i32 global holding a block of the heap is a root only when named here: DataView's reinterpret scratch was
       // not, so the first full collection freed it, another object took its slot, and each float conversion wrote 8
       // bytes over that object: in birds a WebTransport prototype's method, scanned later as a function with garbage)
-      else if (g.type === T.ptr || (g.type === T.i32 && /(?:underlyingStore|underlyingBuckets|shapeTable|shapeHash|icMega|keyIcMega|__Porffor_regex_cache|__Porffor_dataview_reinterpretTemp)$/.test(g.name))) {
+      else if (g.type === T.ptr || (g.type === T.i32 && /(?:underlyingStore|underlyingBuckets|shapeTable|shapeHash|icMega|keyIcMega|icBound|icAbsent|__Porffor_regex_cache|__Porffor_dataview_reinterpretTemp)$/.test(g.name))) {
         if (/underlyingStore$/.test(g.name)) {
           const buckets = sanitize(g.name.replace(/underlyingStore$/, 'underlyingBuckets'));
           const bucketsCap = sanitize(g.name.replace(/underlyingStore$/, 'underlyingBucketsCap'));
@@ -5084,6 +5084,17 @@ static u32 porf_accessor_keys[64];
 // types some value of which was given an underlying object (__Porffor_object_underlying), a bit each
 static u32 porf_underlying_types[8];
 static inline __attribute__((always_inline)) i32 porf_type_has_underlying(i32 t) { return (i32)((porf_underlying_types[((u32)t >> 5) & 7] >> ((u32)t & 31)) & 1u); }
+// a value of type t gets an underlying object. PORF_UNDERLYING_TRACE=1 at run time names each type's first (what
+// turns the by-type shortcuts off for it), PORF_UNDERLYING_TRAP=<type> faults there, for the crash report's stack
+static void porf_underlying_mark(i32 t) {
+  u32* word = &porf_underlying_types[((u32)t >> 5) & 7];
+  const u32 bit = 1u << ((u32)t & 31);
+  if (*word & bit) return;
+  *word |= bit;
+  if (getenv("PORF_UNDERLYING_TRACE")) fprintf(stderr, "porth: the first underlying object of type %d\\n", t);
+  const char* trap = getenv("PORF_UNDERLYING_TRAP");
+  if (trap && atoi(trap) == t) __builtin_trap();
+}
 static u32 porf_promise_job_head = 0;
 static u32 porf_promise_job_len = 0;
 static u32 porf_promise_job_cap = 0;
