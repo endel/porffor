@@ -1620,28 +1620,10 @@ export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => 
       return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
     }
 
-    // a site seeing more shapes than its words hold (records made from one literal and a spread of another): the
-    // shared cache has the key's own slot by shape, under the hash the site keeps, a data slot read here
-    const hash: i32 = Porffor.IR.loadI32(slot, 80);
-    if (Porffor.fastAnd(hash != 0, icMega != 0, shape != 0)) {
-      const m: i32 = icMega + (__Porffor_object_hashAvalanche(hash ^ (shape << 15)) & 4095) * 20;
-      // -2 is data, as the shape fixes (own accessors are -4): no look at the shape's descriptors, a cache miss at
-      // a site cycling through many shapes
-      if (Porffor.fastAnd(Porffor.IR.loadI32(m, 0) == shape, Porffor.IR.loadI32(m, 16) == key, Porffor.IR.loadI32(m, 12) == -2)) {
-        const i: i32 = Porffor.IR.loadI32(m, 8) & 0xffff;
-        const values: i32 = Porffor.IR.loadI32(_obj, 12);
-        // The site learns the shape too, every 16th time: its own word and its inline entry. Without that a site whose
-        // first object had another shape than all that followed (birds' perches in nearestSeat, Pixi's geometries'
-        // buffers) came here for every read: the shared cache already had the later shape from other sites, so
-        // nothing ever told this one (on birds most reads the sites missed were these, at sites holding one shape)
-        if (__Porffor_object_icFastMissed(slot)) {
-          Porffor.IR.storeI32(__Porffor_object_icOwnWord(slot, shape), 0, (shape << 16) | i);
-          __Porffor_object_icFastOwn(slot, shape, i, 0);
-        }
-        return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
-      }
-    }
-
+    // What is not the receiver's own first (a getter, an inherited method, a constant on the prototype, an absent
+    // key: Pixi's draw reads four of those from its options a call, and a geometry's buffer through two getters):
+    // the site's entries for those are in its record, already in the cache, where the shared table below is a
+    // hash and most often a miss, and a shape with such an entry is never in it
     let p: i32 = slot + 16;
     if (Porffor.IR.loadI32(p, 0) != shape) {
       p = slot + 32;
@@ -1674,6 +1656,28 @@ export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => 
         const values: i32 = Porffor.IR.loadI32(holder, 12);
         const i: i32 = at & 0xffff;
         return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
+      }
+    } else {
+      // a site seeing more shapes than its words hold (records made from one literal and a spread of another): the
+      // shared cache has the key's own slot by shape, under the hash the site keeps, a data slot read here
+      const hash: i32 = Porffor.IR.loadI32(slot, 80);
+      if (Porffor.fastAnd(hash != 0, icMega != 0, shape != 0)) {
+        const m: i32 = icMega + (__Porffor_object_hashAvalanche(hash ^ (shape << 15)) & 4095) * 20;
+        // -2 is data, as the shape fixes (own accessors are -4): no look at the shape's descriptors, a cache miss at
+        // a site cycling through many shapes
+        if (Porffor.fastAnd(Porffor.IR.loadI32(m, 0) == shape, Porffor.IR.loadI32(m, 16) == key, Porffor.IR.loadI32(m, 12) == -2)) {
+          const i: i32 = Porffor.IR.loadI32(m, 8) & 0xffff;
+          const values: i32 = Porffor.IR.loadI32(_obj, 12);
+          // The site learns the shape too, every 16th time: its own word and its inline entry. Without that a site whose
+          // first object had another shape than all that followed (birds' perches in nearestSeat, Pixi's geometries'
+          // buffers) came here for every read: the shared cache already had the later shape from other sites, so
+          // nothing ever told this one (on birds most reads the sites missed were these, at sites holding one shape)
+          if (__Porffor_object_icFastMissed(slot)) {
+            Porffor.IR.storeI32(__Porffor_object_icOwnWord(slot, shape), 0, (shape << 16) | i);
+            __Porffor_object_icFastOwn(slot, shape, i, 0);
+          }
+          return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
+        }
       }
     }
   }
@@ -1723,12 +1727,31 @@ export const __Porffor_object_get_keyed = (_obj: any, key: any, slot: i32): any 
   return __Porffor_object_get(_obj, key);
 };
 
+// The site's entries missed (more shapes and keys than 8: Pixi's VAO caches, one per geometry, keyed by program; its
+// uniform sync, one function reading every group's uniforms by name): a table every keyed site shares, 4096 of the
+// same two words found by key and shape, before the generic find. An own data slot found that way fills both;
+// anything else (absent, an accessor, the prototype's) is read the generic way.
+// A global holding the heap's memory is a root only by name: keyIcMega is in render.js's list
+let keyIcMega: i32 = 0;
+
 // A computed read with a string key (`for (const name in uniforms) data[name]`, a table read by a kind's name): the
 // generic read hashes the key and finds it in the shape each time. The site keeps the key's address with the shape
 // and the slot instead, for an own data slot, and only for a string that is never freed, so that the address cannot
 // come to hold another: the shape's own key for that slot (what for-in and Object.keys give back; shapes and their
 // keys live forever), or a string in the program's static data (a literal). Any other key is read the generic way
 export const __Porffor_object_get_keyedString = (_obj: any, key: any, kp: i32, shape: i32, e: i32): any => {
+  let m: i32 = 0;
+  if (keyIcMega != 0) {
+    m = keyIcMega + (__Porffor_object_hashAvalanche(kp ^ (shape << 15)) & 4095) * 8;
+    const own: i32 = Porffor.IR.loadI32(m, 4);
+    if (Porffor.fastAnd(Porffor.IR.loadI32(m, 0) == kp, ((own >> 16) & 0xffff) == shape)) {
+      Porffor.IR.storeI32(e, 0, kp);
+      Porffor.IR.storeI32(e, 4, own);
+      const values: i32 = Porffor.IR.loadI32(_obj, 12);
+      const i: i32 = own & 0xffff;
+      return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
+    }
+  }
   const found: i32 = __Porffor_object_find(_obj, key, __Porffor_object_hash(key));
   if (Porffor.fastAnd(found != 0, found <= 0xffff)) {
     const i: i32 = found - 1;
@@ -1741,6 +1764,13 @@ export const __Porffor_object_get_keyedString = (_obj: any, key: any, kp: i32, s
         if (kept != 0) {
           Porffor.IR.storeI32(e, 0, kp);
           Porffor.IR.storeI32(e, 4, (shape << 16) | i);
+          if (keyIcMega == 0) {
+            keyIcMega = Porffor.malloc(4096 * 8);
+            Porffor.IR.fill(keyIcMega, 0, 4096 * 8);
+            m = keyIcMega + (__Porffor_object_hashAvalanche(kp ^ (shape << 15)) & 4095) * 8;
+          }
+          Porffor.IR.storeI32(m, 0, kp);
+          Porffor.IR.storeI32(m, 4, (shape << 16) | i);
         }
       }
       return __Porffor_object_slotValue(_obj, i);
@@ -1749,11 +1779,6 @@ export const __Porffor_object_get_keyedString = (_obj: any, key: any, kp: i32, s
   return __Porffor_object_get(_obj, key);
 };
 
-// the site's entries missed (more shapes and keys than 8: Pixi's VAO caches, one per geometry, keyed by program): a
-// table every keyed site shares, 4096 of the same two words found by key and shape, before the generic find. An own
-// data slot found that way fills both; anything else (absent, an accessor, the prototype's) is read the generic way.
-// A global holding the heap's memory is a root only by name: keyIcMega is in render.js's list
-let keyIcMega: i32 = 0;
 export const __Porffor_object_get_keyedMiss = (_obj: any, key: any, k: i32, shape: i32, e: i32): any => {
   let m: i32 = 0;
   if (keyIcMega != 0) {

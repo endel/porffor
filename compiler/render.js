@@ -5083,6 +5083,7 @@ static jsbits porf_async_context = JV_UNDEFINED_BITS;
 static u32 porf_accessor_keys[64];
 // types some value of which was given an underlying object (__Porffor_object_underlying), a bit each
 static u32 porf_underlying_types[8];
+static inline __attribute__((always_inline)) i32 porf_type_has_underlying(i32 t) { return (i32)((porf_underlying_types[((u32)t >> 5) & 7] >> ((u32)t & 31)) & 1u); }
 static u32 porf_promise_job_head = 0;
 static u32 porf_promise_job_len = 0;
 static u32 porf_promise_job_cap = 0;

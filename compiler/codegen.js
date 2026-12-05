@@ -2398,12 +2398,17 @@ const generateCall = (scope, decl) => {
         };
         // receivers with own state (regexps, typed arrays, maps/sets, functions, generators, wrappers) can shadow their methods
         const shadowable = calleeMember && !globalThis.precompile && definedKeys.has(protoName);
-        const shadowed = () => generate(scope, {
-          type: 'ConditionalExpression',
-          test: { type: 'CallExpression', callee: { type: 'Identifier', name: '__Porffor_object_underlyingIfAny' }, arguments: [ targetIdent ] },
-          consequent: fallbackCall,
-          alternate: builtinCallNode
-        });
+        // an own property is in the receiver's underlying object: asked for only when some value of its type has one
+        // (a bit a type, read in place), where the call that looks the receiver up was 0.8% of birds' frame, for
+        // map.get(k) and set.has(x) in a program whose classes have a get or a has
+        const shadowed = () => {
+          const res = tmp(scope, T.jsval);
+          emitIf(scope, Bin('&&', T.i32, Call('porf_type_has_underlying', [ JvType(targetTmp) ], T.i32),
+            JvTruthy(builtinCall(scope, '__Porffor_object_underlyingIfAny', [ targetTmp ]))),
+            () => assign(scope, res, coerceValue(generate(scope, fallbackCall), T.jsval)),
+            () => assign(scope, res, coerceValue(generate(scope, builtinCallNode), T.jsval)));
+          return res;
+        };
         const call = (owner === 'RegExp' || owner === 'TypedArray' || owner === 'Map' || owner === 'Set' || owner === 'Function' || owner === 'Porffor_Generator' || owner === 'Porffor_AsyncGenerator') && shadowable ? shadowed : () => generate(scope, builtinCallNode);
 
         if (owner === 'TypedArray') {
@@ -2778,10 +2783,12 @@ const inOptionalChain = node => {
 let sharedFuncs;
 // sites of new F(), each a pair in __Porffor_object_newProtoCached's cache
 let newProtoSites = 0;
-const sharedFunc = (src, strict = true) => {
-  const cacheKey = strict ? src : '#sloppy:' + src;
+// siteParam: the function takes its caller's cache site after its arguments (see keyedSite)
+const sharedFunc = (src, strict = true, siteParam = false) => {
+  const cacheKey = (strict ? src : '#sloppy:' + src) + (siteParam ? '#site' : '');
   if (sharedFuncs.has(cacheKey)) return sharedFuncs.get(cacheKey);
   const fn = semantic(parse(src)).body[0].expression;
+  fn._siteParam = siteParam;
   // named after its source: all are at offset 1 of theirs, and #anonymous_1, #anonymous_1_, ... in the order they
   // were made would rename the others whenever one came or went, in every unit that calls one
   let h = 0x811c9dc5;
@@ -5543,6 +5550,17 @@ const icSite = (scope, fastBytes = 0) => {
 };
 // a site with no inline entry (a literal's shape, a keyed read's entries)
 const icSlot = scope => icSite(scope).slot;
+// A keyed read's site. In the dispatch every o[k] outside a loop shares, the caller's: with one site for them all (birds
+// has 31,853 such reads) its 8 entries held whatever the last few callers read, and every read went on to the shared
+// table or to the key's hash and the shape's find
+const keyedSite = scope => scope.ast?._siteParam ? Local('#site', T.i32) : icSlot(scope);
+// code that runs once shares one site a unit: its reads do not come back
+let onceSites = new Map();
+const onceSite = scope => {
+  const unit = unitOf(scope);
+  if (!onceSites.has(unit)) onceSites.set(unit, icSlot(scope));
+  return onceSites.get(unit);
+};
 
 let memberDemands, globalDemands;
 // values that can be the global object: globalThis, this, a param such as (function (global) {})(this)
@@ -5757,9 +5775,9 @@ const generateMember = (scope, decl, objValue = null) => {
       // a key that can be an integer (records keyed by ids) through the site's keyed cache, its hit read in place; a
       // key known to be a string through the same cache, in the runtime (get_keyed keeps strings that are never freed)
       if (Prefs.ic && !runsOnce(scope) && (known == null || known === TYPES.object)) {
-        if (propertyKnown == null || propertyKnown === TYPES.number) return keyedGet(scope, obj, key, icSlot(scope));
+        if (propertyKnown == null || propertyKnown === TYPES.number) return keyedGet(scope, obj, key, keyedSite(scope));
         if ((propertyKnown === TYPES.bytestring || propertyKnown === TYPES.string) && prop[N_TYPE] === T.jsval)
-          return builtinCall(scope, '__Porffor_object_get_keyed', [ obj, key, icSlot(scope) ]);
+          return builtinCall(scope, '__Porffor_object_get_keyed', [ obj, key, keyedSite(scope) ]);
       }
       return builtinCall(scope, '__Porffor_object_get', [ obj, key ]);
     }
@@ -5826,12 +5844,13 @@ const generateMember = (scope, decl, objValue = null) => {
 
   // unknown receivers share one dispatch: array reads stay inline except in code that runs once, string reads in loops
   if (decl.computed && known == null && (propertyKnown == null || propertyKnown === TYPES.number) && !globalThis.precompile && !Prefs.d && !decl._sharedDispatch) {
-    const func = sharedFunc('((o, k) => o[k])');
-    if (runsOnce(scope)) return Call(func.index, [ obj, coerceValue(prop, T.jsval) ], func.retType);
+    const func = sharedFunc('((o, k) => o[k])', true, true);
+    if (runsOnce(scope)) return Call(func.index, [ obj, coerceValue(prop, T.jsval), onceSite(scope) ], func.retType);
 
     const o = reuse(scope, coerceValue(obj, T.jsval)), k = reuse(scope, coerceValue(prop, T.jsval));
     const res = tmp(scope, T.jsval);
-    const shared = () => assign(scope, res, Call(func.index, [ o, k ], func.retType));
+    const site = reuse(scope, icSlot(scope));
+    const shared = () => assign(scope, res, Call(func.index, [ o, k, site ], func.retType));
     const t = reuse(scope, JvType(o));
     // a Float32Array (a game's vertices, its matrices) inline after an array: anything else is a call
     const rest = !scope.loops ? shared : () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, Bin('|', T.i32, t, Const(T.i32, 0b10000000)), Const(T.i32, TYPES.bytestring)), JvIsNum(k)),
@@ -7030,6 +7049,7 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
     type: a.type ? (extractTypeAnnotation(a.type).irType ?? T.jsval) : (a.inferredType === TYPES.number ? T.f64 : T.jsval)
   });
   if (func.usesArguments) func.params.push({ name: '#allargs', type: T.jsval });
+  if (decl._siteParam) func.params.push({ name: '#site', type: T.i32 });
 
   for (const p of func.params) func.locals[p.name] = { type: p.type, metadata: { param: true } };
 
@@ -7265,6 +7285,7 @@ export default (program, opts = {}) => {
   currentFuncIndex = 0;
   unitFuncCounts = new Map();
   icSites = Object.create(null);
+  onceSites = new Map();
   sharedFuncs = new Map();
   newProtoSites = 0;
   usedTypes = new Set([ TYPES.undefined, TYPES.number, TYPES.boolean, TYPES.function ]);
