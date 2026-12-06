@@ -4531,10 +4531,27 @@ static void porf_gc_maybe_trim_memory(void) {
 // a collection since the last idle one, and when the latest ran
 static int porf_gc_busy = 0;
 static i64 porf_gc_last_cycle_ms = 0;
-static i64 porf_gc_now_ms(void) {
+static i64 porf_gc_now_ns(void) {
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
-  return (i64)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+  return (i64)now.tv_sec * 1000000000ll + now.tv_nsec;
+}
+static i64 porf_gc_now_ms(void) { return porf_gc_now_ns() / 1000000; }
+// PORF_GC_STATS=1 (diagnostic): at exit, how many collections ran and how long they took, where the collections of
+// the nursery spent it (their roots, the cards, the rest of marking, the sweep), what was allocated, the heap's
+// extent and the nursery's size. One line a process, written at once so that several processes' lines stay whole
+static int porf_gc_stats_on = -1;
+static u64 porf_gc_stats_minors, porf_gc_stats_minor_ns, porf_gc_stats_fulls, porf_gc_stats_full_ns, porf_gc_stats_bytes;
+static u64 porf_gc_stats_phase_ns[4];
+static u32 porf_gc_stats_largest;
+static void porf_gc_stats_print(void) {
+  char line[640];
+  const int n = snprintf(line, sizeof line, "porffor: gc (process %d, heap %u MB): %llu collections of the nursery in %.1f ms (roots %.1f, cards %.1f, the rest of marking %.1f, sweep %.1f), %llu full in %.1f ms, %llu MB allocated, nursery %u KB at the end, %u KB at its largest\\n",
+    (int)getpid(), (porf_heap_top - porf_heap_base) >> 20, (unsigned long long)porf_gc_stats_minors, (double)porf_gc_stats_minor_ns / 1e6,
+    (double)porf_gc_stats_phase_ns[0] / 1e6, (double)porf_gc_stats_phase_ns[1] / 1e6, (double)porf_gc_stats_phase_ns[2] / 1e6, (double)porf_gc_stats_phase_ns[3] / 1e6,
+    (unsigned long long)porf_gc_stats_fulls, (double)porf_gc_stats_full_ns / 1e6, (unsigned long long)(porf_gc_stats_bytes >> 20),
+    porf_gc_nursery_bytes >> 10, porf_gc_stats_largest >> 10);
+  if (n > 0) { const int w = (int)write(2, line, (size_t)(n < (int)sizeof line ? n : (int)sizeof line - 1)); (void)w; }
 }
 
 // percent of what was allocated since the last gc that survived it
@@ -4572,11 +4589,21 @@ static void porf_gc_cycle(i64 allocated) {
     else if ((ms > 1000 || porf_gc_nursery_bytes > cap) && porf_gc_nursery_bytes > 1048576u) porf_gc_nursery_bytes >>= 1;
   // PORF_GC_NURSERY=<bytes> (diagnostic): a fixed nursery, small to collect often
   { static i64 fixed = -1; if (fixed < 0) { const char* s = getenv("PORF_GC_NURSERY"); fixed = s ? atoll(s) : 0; } if (fixed > 0) porf_gc_nursery_bytes = (u32)fixed; }
+  if (porf_gc_stats_on < 0) { porf_gc_stats_on = getenv("PORF_GC_STATS") != NULL; if (porf_gc_stats_on) atexit(porf_gc_stats_print); }
+  const i64 start = porf_gc_stats_on ? porf_gc_now_ns() : 0;
+  if (porf_gc_nursery_bytes > porf_gc_stats_largest) porf_gc_stats_largest = porf_gc_nursery_bytes;
+  porf_gc_stats_bytes += (u64)allocated;
   // only full gcs while the heap is small or most allocations survive
   const int full = porf_gc_last_live_bytes < 8388608ull || porf_gc_survival > 50;
   porf_gc_collect(!full);
   porf_gc_survival = (i64)porf_gc_young_survived * 100 / (allocated > 0 ? allocated : 1);
-  if (!full && porf_gc_full_due(0)) porf_gc_collect(0);
+  const i64 collected = porf_gc_stats_on ? porf_gc_now_ns() : 0;
+  if (full) porf_gc_stats_fulls++, porf_gc_stats_full_ns += (u64)(collected - start);
+    else porf_gc_stats_minors++, porf_gc_stats_minor_ns += (u64)(collected - start);
+  if (!full && porf_gc_full_due(0)) {
+    porf_gc_collect(0);
+    porf_gc_stats_fulls++, porf_gc_stats_full_ns += (u64)(porf_gc_stats_on ? porf_gc_now_ns() - collected : 0);
+  }
 }
 
 // ms until a second without collections makes an idle one due, -1 when there is nothing to collect
@@ -4666,6 +4693,7 @@ static void porf_gc_verify_marks(void) {
 
 ${st}void porf_gc_collect(int minor) {
   if (porf_heap_base == 0) return;
+  const i64 stats0 = minor && porf_gc_stats_on > 0 ? porf_gc_now_ns() : 0;
   if (porf_gc_census_on < 0) porf_gc_census_on = getenv("PORF_GC_CENSUS") != NULL;
   if (porf_gc_census_on > 0) { memset(porf_gc_census, 0, sizeof(porf_gc_census)); memset(porf_gc_census_sizes, 0, sizeof(porf_gc_census_sizes)); }
   // PORF_GC_WATCH_OBJ=<object> (diagnostic): at each collection's start, the object's slots that changed since the
@@ -4722,14 +4750,17 @@ ${st}void porf_gc_collect(int minor) {
   porf_gc_holder = 2u; porf_gc_holder_type = 0;
   porf_gc_mark_global_roots();
   porf_gc_drain_mark_queue();
+  const i64 stats1 = stats0 ? porf_gc_now_ns() : 0;
   porf_gc_holder = 5u; porf_gc_holder_type = 0;
   if (minor) porf_gc_scan_cards();
+  const i64 stats2 = stats0 ? porf_gc_now_ns() : 0;
   porf_gc_holder = 6u; porf_gc_holder_type = 0;
   porf_gc_mark_global_raw_roots();
   porf_gc_drain_mark_queue();
   porf_gc_holder = 7u; porf_gc_holder_type = 0;
   porf_gc_process_weakmaps();
   porf_gc_drain_mark_queue();
+  const i64 stats3 = stats0 ? porf_gc_now_ns() : 0;
   { static int verify = -1; if (verify < 0) verify = getenv("PORF_GC_VERIFY") != NULL; if (verify && !minor) porf_gc_verify_marks(); }
   // PORF_GC_VERIFY_MINOR=<bytes> (diagnostic): in a minor collection, old objects in the first <bytes> of the heap must
   // not hold young blocks left unmarked (what a missed card frees)
@@ -4854,6 +4885,11 @@ ${st}void porf_gc_collect(int minor) {
   memset(porf_gc_active, 0, sizeof(porf_gc_active));
   porf_gc_window_bytes = 0;
   porf_gc_minor_mode = 0;
+  if (stats0) {
+    const i64 stats4 = porf_gc_now_ns();
+    porf_gc_stats_phase_ns[0] += (u64)(stats1 - stats0); porf_gc_stats_phase_ns[1] += (u64)(stats2 - stats1);
+    porf_gc_stats_phase_ns[2] += (u64)(stats3 - stats2); porf_gc_stats_phase_ns[3] += (u64)(stats4 - stats3);
+  }
 }
 `;
 };
