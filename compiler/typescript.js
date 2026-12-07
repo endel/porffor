@@ -295,7 +295,19 @@ const findMember = (s, name, which, depth = 0) => {
   return null;
 };
 // (what may be null or missing: the value is not believed, the object behind it is)
-const nullable = t => t && (t.shape || t.element || t.got || t.of || t.each || t.imported) ? { shape: t.shape, element: t.element, got: t.got, of: t.of, each: t.each, record: t.record, imported: t.imported } : null;
+const nullable = t => t && (t.shape || t.element || t.tuple || t.got || t.of || t.each || t.imported) ? { shape: t.shape, element: t.element, tuple: t.tuple, got: t.got, of: t.of, each: t.each, record: t.record, imported: t.imported } : null;
+// a tuple's element at an index written as a number: what the tuple says is there. Unlike an array's element it
+// cannot be past the end, as far as the types go; nothing after a rest element, and an optional one may be missing
+const tupleElement = (t, index) => {
+  if (!t?.tuple || index?.type !== 'Literal' || !Number.isInteger(index.value) || index.value < 0 || index.value >= t.tuple.nodes.length) return null;
+  for (let i = 0; i <= index.value; i++) if (t.tuple.nodes[i]?.type === 'TSRestType') return null;
+  let x = t.tuple.nodes[index.value];
+  if (x?.type === 'TSNamedTupleMember') {
+    if (x.optional) return null;
+    x = x.elementType;
+  }
+  return x ? t.tuple.home.resolve(x) : null;
+};
 // a type written in some module to what is known of a value of it that may be missing
 const valueOf = x => x ? nullable(x.home.resolve(x.node)) : null;
 const elementOf = t => valueOf(t?.element);
@@ -416,7 +428,7 @@ const moduleTypes = (program, typesOf) => {
     switch (a.type) {
       case 'TSNumberKeyword': case 'TSBooleanKeyword': return { wrap: a };
       case 'TSArrayType': return { wrap: a, element: { node: a.elementType, home } };
-      case 'TSTupleType': return { wrap: ANY_ARRAY };
+      case 'TSTupleType': return { wrap: ANY_ARRAY, tuple: { nodes: a.elementTypes ?? [], home } };
       case 'TSOptionalType': return nullable(resolve(a.typeAnnotation, depth + 1));
       case 'TSUnionType': {
         const rest = a.types.filter(x => !NULLISH.has(unwrap(x)?.type));
@@ -516,7 +528,7 @@ const moduleTypes = (program, typesOf) => {
         if (node.optional) return null;
         const t = typeOf(node.object, ctx, depth + 1);
         if (!t) return null;
-        if (node.computed) return elementOf(t);
+        if (node.computed) return tupleElement(t, node.property) ?? elementOf(t);
         if (memberStats && t.imported && depth === 0) memberStats.imported.set(t.imported, (memberStats.imported.get(t.imported) ?? 0) + 1);
         if (node.property.type !== 'Identifier' || !t.shape) return null;
         const m = findMember(t.shape, node.property.name, 'members');
@@ -772,7 +784,8 @@ const moduleTypes = (program, typesOf) => {
 
       case 'MemberExpression': {
         written(node, ctx);
-        if (!node.computed && !node.optional) {
+        // (by index only what a tuple says of that index: an array's element may be past its end)
+        if (!node.optional && (!node.computed || tupleElement(typeOf(node.object, ctx), node.property))) {
           const t = typeOf(node, ctx);
           if (t?.wrap) return as(node, t);
         }
