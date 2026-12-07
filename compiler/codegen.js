@@ -7001,13 +7001,15 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
       for (let i = 0; i < args.length; i++) {
         const { name: argName, def, destr, type, inferredType } = args[i];
         if (args[i].rest) allocVar(func, argName);
-        if (type) {
-          const typeAnno = extractTypeAnnotation(type);
-          addVarMetadata(func, argName, false, typeAnno);
-          if (typeAnno.types) for (const x of typeAnno.types) typeUsed(func, x);
-        } else if (inferredType != null) {
+        // what every call passes is known and an annotation is only believed: the finding first (a number then
+        // comes as an f64), unless the annotation asks for a raw type itself
+        const typeAnno = type ? extractTypeAnnotation(type) : null;
+        if (inferredType != null && typeAnno?.irType == null) {
           addVarMetadata(func, argName, false, { type: inferredType });
           typeUsed(func, inferredType);
+        } else if (typeAnno) {
+          addVarMetadata(func, argName, false, typeAnno);
+          if (typeAnno.types) for (const x of typeAnno.types) typeUsed(func, x);
         }
 
         if (args[i].rest) {
@@ -7074,20 +7076,22 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
   funcsByIndex[func.index] = func;
 
   // found to return only numbers and only called directly (inferDirectCallParamTypes): an f64 comes back
-  if (decl._directReturnType === TYPES.number && !(typedInput && decl.returnType) && !func.generator && !func.async && process.env.PORF_NO_RETURN_TYPES == null) {
+  // (an annotated return type does not turn these findings off: it adds what they did not find, below)
+  const returnAnno = typedInput && decl.returnType ? extractTypeAnnotation(decl.returnType, func.async && !func.generator) : null;
+  if (decl._directReturnType === TYPES.number && returnAnno?.irType == null && !func.generator && !func.async && process.env.PORF_NO_RETURN_TYPES == null) {
     func.retType = T.f64;
     func.constr = false;
     typeUsed(func, TYPES.number);
     func.returnType = TYPES.number;
   }
   // found to return only arrays (inferDirectCallParamTypes): still a boxed value, of a type its callers know
-  if (decl._directReturnType === TYPES.array && !(typedInput && decl.returnType) && !func.generator && !func.async) {
+  if (decl._directReturnType === TYPES.array && returnAnno?.irType == null && !func.generator && !func.async) {
     typeUsed(func, TYPES.array);
     func.returnType = TYPES.array;
   }
-  if (typedInput && decl.returnType) {
-    // unwrap Promise<T> for async functions
-    const { type, types, irType } = extractTypeAnnotation(decl.returnType, func.async && !func.generator);
+  if (returnAnno && func.returnType == null) {
+    // (Promise<T> was unwrapped for an async function)
+    const { type, types, irType } = returnAnno;
     if (irType != null) {
       func.retType = irType;
       // a raw return type cannot carry the constructed object
@@ -7163,7 +7167,7 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
   if (func.method) func.params.push({ name: '#this', type: T.jsval });
   for (const a of args) func.params.push(a.rest ? { name: '#rest', type: T.jsval } : {
     name: a.name,
-    type: a.type ? (extractTypeAnnotation(a.type).irType ?? T.jsval) : (a.inferredType === TYPES.number ? T.f64 : T.jsval)
+    type: (a.type ? extractTypeAnnotation(a.type).irType : null) ?? (a.inferredType === TYPES.number ? T.f64 : T.jsval)
   });
   if (func.usesArguments) func.params.push({ name: '#allargs', type: T.jsval });
   if (decl._siteParam) func.params.push({ name: '#site', type: T.i32 });
