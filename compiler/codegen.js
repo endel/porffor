@@ -794,7 +794,9 @@ const lookup = (scope, name, allowImplicitArguments = true, markFunctionReferenc
     return (globals[name].type ?? T.jsval) === T.f64 ? valNumber(global) : global;
   }
 
-  const hoisted = !(name in funcIndex) && lookupHoistedVar(scope, name);
+  // a function's own var is read before a function of that name declared elsewhere (a minifier reuses its names)
+  const ownVar = !scope.topLevel && scope.hoists?.get(name) === HOIST_DECL && !scope.namedFuncBindings?.[name];
+  const hoisted = (ownVar || !(name in funcIndex)) && lookupHoistedVar(scope, name);
   if (hoisted) return hoisted;
 
   // Porffor.TYPES.x folds to its id
