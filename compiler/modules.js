@@ -1,6 +1,6 @@
 import './prefs.js';
 import parse from './parser/index.js';
-import lowerTs from './typescript.js';
+import lowerTs, { moduleTypes } from './typescript.js';
 
 const fs = (typeof process?.version !== 'undefined' ? (await import('node:fs')) : undefined);
 
@@ -944,6 +944,27 @@ export default (entrySource, entryFile, opts = {}) => {
   const defines = { 'process.env.NODE_ENV': JSON.stringify(Prefs.d ? 'development' : 'production') };
   for (const k in Prefs) if (k.startsWith('define:')) defines[k.slice(7)] = String(Prefs[k]);
   let anyTs = false;
+  // another TypeScript module's types, for the reads of a module that imports them (typescript.js). Parsed for
+  // themselves: whether the module is linked in, and what lowering does to it, make no difference to them
+  const typeRecords = new Map();
+  const typesOf = (source, from) => {
+    if (source == null || Prefs.memberTypes === false || !Prefs.optTypes) return null;
+    let file;
+    try {
+      file = resolve(source, from, false, runtime);
+    } catch {
+      return null;
+    }
+    if (typeof file !== 'string' || !/[.][cm]?tsx?$/.test(file) || /[.]d[.][cm]?ts$/.test(file)) return null;
+    if (!typeRecords.has(file)) {
+      typeRecords.set(file, null);
+      try {
+        const src = runtime && file in runtime ? runtime[file] : fs.readFileSync(file, 'utf8');
+        typeRecords.set(file, moduleTypes(parse(src, { module: true, ts: true }), x => typesOf(x, file)));
+      } catch {}
+    }
+    return typeRecords.get(file);
+  };
 
   const load = (file, source = null, kind = null, entry = false) => {
     let mod = modules.get(file);
@@ -969,7 +990,7 @@ export default (entrySource, entryFile, opts = {}) => {
     mod.esm = entry ? !opts.script && !opts.cjs && !/\.c[jt]s$/.test(file) : isEsmSource(file, source);
     // cjs code is a function body to node
     const ast = parse(source, { module: mod.esm, ts, topReturn: !mod.esm && !(entry && opts.script) });
-    if (ts) lowerTs(ast);
+    if (ts) lowerTs(ast, source => typesOf(source, file));
     mod.body = ast.body;
     literalImports(mod.body);
     modules.set(file, mod);
