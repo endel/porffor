@@ -955,7 +955,14 @@ export default (entrySource, entryFile, opts = {}) => {
     } catch {
       return null;
     }
-    if (typeof file !== 'string' || !/[.][cm]?tsx?$/.test(file) || /[.]d[.][cm]?ts$/.test(file)) return null;
+    if (typeof file !== 'string' || /[.]d[.][cm]?ts$/.test(file)) return null;
+    if (!/[.][cm]?tsx?$/.test(file)) {
+      // a module whose TypeScript was compiled away before it came here may have its types beside it, as written:
+      // <file>.types.mts (porth writes one for a module it has to hand over compiled)
+      const beside = file + '.types.mts';
+      if (!(runtime && beside in runtime) && !fs.existsSync(beside)) return null;
+      file = beside;
+    }
     if (!typeRecords.has(file)) {
       typeRecords.set(file, null);
       try {
