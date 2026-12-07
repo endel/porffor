@@ -80,7 +80,8 @@ export const usedNames = (node, names, out = new Set()) => {
   if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') return usedNames(node.body, names, usedNames(node.superClass, names, usedNames(node.decorators, names, out)));
 
   for (const key in node) {
-    if (key[0] === '_' || key === 'start' || key === 'end') continue;
+    // a type names no value: `x as Response`, an arrow's return type, type arguments
+    if (key[0] === '_' || SKIP_KEYS.has(key)) continue;
     usedNames(node[key], names, out);
   }
 
@@ -1624,6 +1625,13 @@ export default (entrySource, entryFile, opts = {}) => {
     const names = new Set(Object.keys(globals)), used = new Set();
     for (const mod of modules.values()) if (!mod.file.startsWith(RUNTIME_ROOT)) usedNames(mod.body, names, used);
     usedNames([ ...vmSources.values() ], names, used);
+    // PORF_USED_GLOBALS=1 at compile time: which of node's globals the program names, and a module that names each
+    if (process.env.PORF_USED_GLOBALS) {
+      for (const name of [ ...used ].sort()) {
+        const by = [ ...modules.values() ].filter(mod => !mod.file.startsWith(RUNTIME_ROOT) && usedNames(mod.body, new Set([ name ])).size > 0);
+        console.error(`porffor: ${name} is named by ${by.length} modules: ${by.slice(0, 3).map(mod => mod.rel).join(', ')}`);
+      }
+    }
     if (used.size > 0) {
       let src = '';
       // dotted names (process.send) assign into globals, which are defined first

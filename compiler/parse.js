@@ -56,7 +56,10 @@ const stripTsWrappers = node => {
 // entry: link options for a program entry ({ file?, scripts? }), null for a lone source
 const parseProgram = (input, entry = null, evalContext = null) => {
   const types = Prefs.parseTypes || Prefs.t || globalThis.file?.endsWith('.ts');
-  globalThis.typedInput = types && Prefs.optTypes;
+  // a snippet parsed while the program compiles (a shared helper, a Function's body, an eval) has no entry and leaves
+  // alone what the program's own input said: it used to reset this, and a linked program's .ts modules lost their
+  // annotations at the first helper
+  if (entry) globalThis.typedInput = types && Prefs.optTypes;
 
   const file = entry?.file ?? globalThis.file;
   // cjs links as modules with a cjs entry
