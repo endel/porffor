@@ -1211,7 +1211,7 @@ const performOp = (scope, op, left, right, leftType, rightType, noBigint = false
   const numOperand = (node, ty) => {
     if (isRawNum(node) || ty === TYPES.number || ty === TYPES.bigint) return numValue(node);
     const v = reuse(scope, node);
-    return Select(JvIsNum(v), JvNum(v), numValue(builtinCall(scope, '__ecma262_ToNumeric', [ v ])));
+    return Select(JvIsNum(v), JvNum(v), numValue(builtinCall(scope, numbersOnly(scope) ? '__ecma262_ToNumber' : '__ecma262_ToNumeric', [ v ])));
   };
 
   if (eqEq) {
@@ -1273,7 +1273,8 @@ const performOp = (scope, op, left, right, leftType, rightType, noBigint = false
     const unknownL = knownLeft == null && !isRawNum(left), unknownR = knownRight == null && !isRawNum(right);
     const l = reuse(scope, unknownL ? coerceValue(left, T.jsval) : numValue(left));
     const r = reuse(scope, unknownR ? coerceValue(right, T.jsval) : numValue(right));
-    const func = sharedFunc(`((a, b) => a ${op} b)`);
+    // in a unit whose unknowns are no BigInts the call is ToNumber of each side, which throws on one
+    const func = sharedFunc(numbersOnly(scope) ? `((a, b) => +a ${op} +b)` : `((a, b) => a ${op} b)`);
     const num = x => x[N_TYPE] === T.jsval ? JvNum(x) : x;
     const box = x => x[N_TYPE] === T.jsval ? x : Box(x, Const(T.i32, TYPES.number));
     const fast = unknownL && unknownR ? Bin('&&', T.i32, JvIsNum(l), JvIsNum(r)) : JvIsNum(unknownL ? l : r);
@@ -1284,7 +1285,8 @@ const performOp = (scope, op, left, right, leftType, rightType, noBigint = false
   if (bigOp !== undefined && !noBigint && mayHaveBigInt) {
     const binop = (l, r) => builtinCall(scope, '__Porffor_bigint_binop', [ Const(T.i32, bigOp), l, r ]);
     if (knownLeft === TYPES.bigint || knownRight === TYPES.bigint) return binop(left, right);
-    const lMaybe = knownLeft == null && !isRawNum(left), rMaybe = knownRight == null && !isRawNum(right);
+    const unknownBig = unknownMayBeBigInt(scope);
+    const lMaybe = unknownBig && knownLeft == null && !isRawNum(left), rMaybe = unknownBig && knownRight == null && !isRawNum(right);
     // __Porffor_add takes BigInts itself
     if ((lMaybe || rMaybe) && !(op === '+' && (!globalThis.precompile || isStr(knownLeft) || isStr(knownRight)))) {
       const l = reuse(scope, left), r = reuse(scope, right);
@@ -1837,7 +1839,7 @@ const getNodeType = (scope, node) => {
 
       // + of a BigInt and a string or object may concat instead
       if (anyBigint && (node.operator !== '+' || allPrimitive)) ret = TYPES.bigint;
-      else if (node.operator !== '+') ret = anyUnknown && !anyNumeric && mayHaveBigInt && bigintOps[node.operator] !== undefined ? null : TYPES.number; // unknown operands may be BigInts
+      else if (node.operator !== '+') ret = anyUnknown && !anyNumeric && unknownMayBeBigInt(scope) && bigintOps[node.operator] !== undefined ? null : TYPES.number; // unknown operands may be BigInts
       // unknown operands and objects may convert to strings
       else if (globalThis.precompile ? anyKnown && !anyStringLike : allNumeric) ret = TYPES.number;
       else if (anyString) ret = TYPES.string;
@@ -1852,13 +1854,13 @@ const getNodeType = (scope, node) => {
     else if (node.operator === 'typeof') ret = TYPES.bytestring;
     else {
       const argType = getNodeType(scope, node.argument);
-      ret = argType === TYPES.bigint ? TYPES.bigint : (argType == null && mayHaveBigInt && (node.operator === '-' || node.operator === '~') ? null : TYPES.number);
+      ret = argType === TYPES.bigint ? TYPES.bigint : (argType == null && unknownMayBeBigInt(scope) && (node.operator === '-' || node.operator === '~') ? null : TYPES.number);
     }
   }
   else if (node.type === 'UpdateExpression') {
     // identifiers may hold BigInts (see generateUpdate)
     const argType = getNodeType(scope, node.argument);
-    ret = argType === TYPES.bigint ? TYPES.bigint : (argType == null && mayHaveBigInt && node.argument.type === 'Identifier' ? null : TYPES.number);
+    ret = argType === TYPES.bigint ? TYPES.bigint : (argType == null && unknownMayBeBigInt(scope) && node.argument.type === 'Identifier' ? null : TYPES.number);
   }
   else if (node.type === 'MemberExpression') {
     const name = node.computed ? null : node.property.name;
@@ -4020,6 +4022,11 @@ const generateUnary = (scope, decl) => {
   // numeric value of the argument (ToNumeric), skipping the call if already a number
   const toNumeric = () => {
     if (knownType(scope, getNodeType(scope, decl.argument)) === TYPES.number) return generate(scope, decl.argument);
+    // where an unknown is no BigInt, ToNumber: it throws on one
+    if (numbersOnly(scope)) {
+      const value = reuse(scope, coerceValue(generate(scope, decl.argument), T.jsval));
+      return Select(JvIsNum(value), value, valNumber(numValue(builtinCall(scope, '__ecma262_ToNumber', [ value ]))));
+    }
     // a number is its own ToNumeric: the call only for anything else, as generateUpdate has it (-v[0] in a physics
     // engine's loop was a call into the builtin for every number negated)
     if (!globalThis.precompile) {
@@ -4044,7 +4051,7 @@ const generateUnary = (scope, decl) => {
       {
         const argType = knownType(scope, getNodeType(scope, decl.argument));
         if (argType === TYPES.bigint) return builtinCall(scope, '__Porffor_bigint_arith', [ Const(T.i32, 1), Const(T.f64, 0), generate(scope, decl.argument) ]);
-        if (argType == null && mayHaveBigInt) {
+        if (argType == null && unknownMayBeBigInt(scope)) {
           const v = reuse(scope, coerceValue(toNumeric(), T.jsval));
           const out = tmp(scope, T.jsval);
           emitBigIntIf(scope, Bin('==', T.i32, JvType(v), Const(T.i32, TYPES.bigint)),
@@ -4061,7 +4068,7 @@ const generateUnary = (scope, decl) => {
       const numNot = v => Box(Convert(T.f64, Un('~', T.i32, Convert(T.i32, toUint32(scope, v), CONVERT_RANGE_KNOWN | CONVERT_SIGNED)), CONVERT_SIGNED), Const(T.i32, TYPES.number));
       const argType = knownType(scope, getNodeType(scope, decl.argument));
       if (argType === TYPES.bigint) return bigNot(generate(scope, decl.argument));
-      if (argType == null && mayHaveBigInt) {
+      if (argType == null && unknownMayBeBigInt(scope)) {
         const v = reuse(scope, coerceValue(toNumeric(), T.jsval));
         const out = tmp(scope, T.jsval);
         emitBigIntIf(scope, Bin('==', T.i32, JvType(v), Const(T.i32, TYPES.bigint)),
@@ -4153,7 +4160,7 @@ const generateUpdate = (scope, decl, valueUnused = false) => {
     const argType = knownType(scope, getNodeType(scope, decl.argument));
     if (ref[N_TYPE] === T.jsval && argType !== TYPES.number) {
       if (argType !== TYPES.bigint) emitIf(scope, Bin('!=', T.i32, JvType(ref), Const(T.i32, TYPES.number)),
-        () => assign(scope, ref, builtinCall(scope, '__ecma262_ToNumeric', [ ref ])));
+        () => assign(scope, ref, numbersOnly(scope) ? valNumber(numValue(builtinCall(scope, '__ecma262_ToNumber', [ ref ]))) : builtinCall(scope, '__ecma262_ToNumeric', [ ref ])));
       const stepBig = v => builtinCall(scope, '__Porffor_bigint_binop', [ Const(T.i32, decl.operator === '++' ? 0 : 1), v, generate(scope, { type: 'Literal', bigint: '1' }) ]);
       const update = (big, wantOld) => {
         const old = wantOld ? tmp(scope, T.jsval, ref) : ref;
@@ -4166,7 +4173,7 @@ const generateUpdate = (scope, decl, valueUnused = false) => {
         setType(scope, name, TYPES.bigint);
         return valueUnused ? valUndefined() : wantOld ? old : ref;
       }
-      if (argType == null && mayHaveBigInt) {
+      if (argType == null && unknownMayBeBigInt(scope)) {
         const out = tmp(scope, T.jsval);
         emitBigIntIf(scope, Bin('==', T.i32, JvType(ref), Const(T.i32, TYPES.bigint)),
           () => assign(scope, out, update(true, wantOld)),
@@ -4193,7 +4200,7 @@ const generateUpdate = (scope, decl, valueUnused = false) => {
   }
 
   let tmpName, one = { type: 'Literal', value: 1 };
-  if (mayHaveBigInt) {
+  if (unknownMayBeBigInt(scope)) {
     // ToNumeric, then step by 1n for bigints
     const old = tmp(scope, T.jsval);
     tmpName = old[N_A];
@@ -6487,6 +6494,14 @@ let objectHackShadowed = new Set();
 
 // without bigint literals or these names no BigInt can exist, so untyped values need no BigInt dispatch
 let mayHaveBigInt = true;
+// --bigint-by-unit: the same said of each unit (module) by itself, which is not JS: the units that name one. In a unit
+// that names none a value of unknown type is taken for no BigInt, so - * / % ** and the bitwise operators, unary - and
+// ~, ++ and -- give numbers there, as in a program that names none anywhere, and their slow paths ask ToNumber: a
+// BigInt another unit hands such code throws the TypeError of +1n where JS would compute. What is known to be a BigInt
+// (a literal, what BigInt() gave) computes as one in any unit, and + and the comparisons take one everywhere.
+let bigIntUnits = null;
+const numbersOnly = scope => bigIntUnits != null && !scope.name?.startsWith?.('#shared_') && !bigIntUnits.has(scope.unit ?? '');
+const unknownMayBeBigInt = scope => mayHaveBigInt && !numbersOnly(scope);
 const BIGINT_NAMES = new Set([ 'BigInt', 'BigInt64Array', 'BigUint64Array', 'getBigInt64', 'getBigUint64' ]);
 const usesBigInt = node => {
   if (!node || typeof node !== 'object') return false;
@@ -7514,6 +7529,21 @@ export default (program, opts = {}) => {
     }
   }
   mayHaveBigInt = globalThis.precompile || usesBigInt(program);
+  bigIntUnits = null;
+  if (Prefs.bigintByUnit && mayHaveBigInt && !globalThis.precompile) {
+    bigIntUnits = new Set();
+    const units = new Set();
+    for (const x of program.body) {
+      const unit = x._unit ?? x._hoistedUnit ?? '';
+      units.add(unit);
+      if (usesBigInt(x)) bigIntUnits.add(unit);
+    }
+    // PORF_BIGINT_UNITS=1 at compile time: which units keep BigInt arithmetic
+    if (process.env.PORF_BIGINT_UNITS) {
+      const names = new Map((program._units ?? []).map(x => [ x.id, x.name ]));
+      console.error(`porffor: ${bigIntUnits.size} of ${units.size} units name BigInt: ${[ ...bigIntUnits ].map(x => names.get(x) ?? (x || '(the program itself)')).join(', ')}`);
+    }
+  }
   if (mayHaveBigInt) usedTypes.add(TYPES.bigint);
   definedKeys = collectDefinedKeys(program);
   globalObjectUsed = usesGlobalObject(program, !Prefs.module);
