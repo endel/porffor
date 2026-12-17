@@ -15,11 +15,11 @@ Porffor.c`static struct termios porf_tty_orig[3];`;
 const setRaw = (fd, raw) => {
   let err = 0;
   Porffor.c`{
-  i32 f = (i32)porf_jv_val(fd);
+  i32 f = (i32)porf_jv_val(${fd});
   struct termios t;
-  if (tcgetattr(f, &t) != 0) err = errno;
+  if (tcgetattr(f, &t) != 0) ${err} = errno;
   else {
-    if (porf_jv_val(raw) != 0) {
+    if (porf_jv_val(${raw}) != 0) {
       if (f < 3) porf_tty_orig[f] = t;
       t.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
       t.c_oflag |= ONLCR;
@@ -28,7 +28,7 @@ const setRaw = (fd, raw) => {
       t.c_cc[VMIN] = 1;
       t.c_cc[VTIME] = 0;
     } else if (f < 3) t = porf_tty_orig[f];
-    if (tcsetattr(f, TCSADRAIN, &t) != 0) err = errno;
+    if (tcsetattr(f, TCSADRAIN, &t) != 0) ${err} = errno;
   }
 }`;
   return err;
@@ -102,7 +102,7 @@ W.getColorDepth = function (env = process.env) {
   if (env.COLORTERM === 'truecolor' || env.COLORTERM === '24bit') return COLORS_16m;
   if (env.TERM) {
     if (/truecolor/.test(env.TERM)) return COLORS_16m;
-    if (/^xterm-256/.test(env.TERM)) return COLORS_256;
+    if (env.TERM.startsWith('xterm-256')) return COLORS_256;
     const term = env.TERM.toLowerCase();
     if (TERM_ENVS.includes(term) || TERM_ENVS_REG_EXP.some(x => x.test(term))) return COLORS_16;
   }

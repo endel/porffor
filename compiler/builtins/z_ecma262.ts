@@ -1,5 +1,4 @@
 // general widely used ecma262/spec functions
-import type {} from './porffor.d.ts';
 
 // https://tc39.es/ecma262/#sec-samevaluezero: === but NaN equals NaN
 export const __ecma262_SameValueZero = (x: any, y: any): boolean => {
@@ -74,7 +73,7 @@ export const __ecma262_StringToNumber = (str: string|bytestring): number => {
   if (str.length == 0) return 0;
 
   let n: f64 = 0;
-  Porffor.c`n = porf_str_to_num(str, 1);`;
+  Porffor.c`${n} = porf_str_to_num(${str}, 1);`;
   return n;
 };
 
@@ -142,7 +141,7 @@ export const __Porffor_compare = (x: any, y: any): i32 => {
   const sy: boolean = (Porffor.type(y) | 0b10000000) == Porffor.TYPES.bytestring;
   if (sx && sy) {
     let c: i32 = 0;
-    Porffor.c`c = porf_cmp(x, y);`;
+    Porffor.c`${c} = porf_cmp(${x}, ${y});`;
     return c;
   }
 

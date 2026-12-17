@@ -1,5 +1,3 @@
-import type {} from './porffor.d.ts';
-
 export const Array = function (...args: any[]): any[] {
   const argsLen: number = args.length;
   if (argsLen == 0) {
@@ -102,9 +100,7 @@ export const __Porffor_array_iteratorCloseThrow = (iterator: any): void => {
 // 23.1.2.1 Array.from (items [, mapper [, thisArg]])
 // https://tc39.es/ecma262/#sec-array.from
 export const __Array_from = function (this: any, items: any, mapper: any = undefined, thisArg: any = undefined): any {
-  // 1. Let C be the this value.
-  const C: any = this;
-  const custom: boolean = Porffor.fastAnd(C !== Array, ecma262.IsConstructor(C));
+  const custom: boolean = Porffor.fastAnd(this !== Array, ecma262.IsConstructor(this));
 
   // 2. If mapper is undefined, let mapping be false.
   // 3. Else, if IsCallable(mapper) is false, throw a TypeError exception; else let mapping be true.
@@ -136,7 +132,7 @@ export const __Array_from = function (this: any, items: any, mapper: any = undef
     if (Porffor.type(usingIterator) != Porffor.TYPES.function) throw new TypeError('Symbol.iterator is not a function');
 
     // a. If IsConstructor(C) is true, let A be ? Construct(C); else let A be ! ArrayCreate(0).
-    const A: any = custom ? Porffor.call(C, [], null, C) : Porffor.array.new(4);
+    const A: any = custom ? Porffor.call(this, [], null, this) : Porffor.array.new(4);
 
     // b. Let iteratorRecord be ? GetIteratorFromMethod(items, usingIterator).
     const iterator: any = usingIterator.call(items);
@@ -183,7 +179,7 @@ export const __Array_from = function (this: any, items: any, mapper: any = undef
   const len: number = __Porffor_array_lengthOf(arrayLike);
 
   // 9. If IsConstructor(C) is true, let A be ? Construct(C, « 𝔽(len) »); else let A be ? ArrayCreate(len).
-  const A: any = custom ? Porffor.call(C, [ len ], null, C) : __Porffor_array_create(len);
+  const A: any = custom ? Porffor.call(this, [ len ], null, this) : __Porffor_array_create(len);
 
   // 10. Let k be 0.
   // 11. Repeat, while k < len,
@@ -208,9 +204,7 @@ export const __Array_from = function (this: any, items: any, mapper: any = undef
 // 23.1.2.2 Array.fromAsync (items [, mapper [, thisArg]])
 // https://tc39.es/proposal-array-from-async/
 export const __Array_fromAsync = async function (this: any, items: any, mapper: any = undefined, thisArg: any = undefined) {
-  // 1. Let C be the this value.
-  const C: any = this;
-  const custom: boolean = Porffor.fastAnd(C !== Array, ecma262.IsConstructor(C));
+  const custom: boolean = Porffor.fastAnd(this !== Array, ecma262.IsConstructor(this));
 
   // 3.a. If mapper is undefined, let mapping be false.
   // 3.b. Else, if IsCallable(mapper) is false, throw a TypeError exception; else let mapping be true.
@@ -233,7 +227,7 @@ export const __Array_fromAsync = async function (this: any, items: any, mapper: 
   // f. If iteratorRecord is not undefined, then
   if (Porffor.fastOr(usingAsyncIterator != null, usingSyncIterator != null)) {
     // i. If IsConstructor(C) is true, let A be ? Construct(C); else let A be ! ArrayCreate(0).
-    const A: any = custom ? Porffor.call(C, [], null, C) : Porffor.array.new(4);
+    const A: any = custom ? Porffor.call(this, [], null, this) : Porffor.array.new(4);
 
     // e. Let iteratorRecord be GetIteratorFromMethod (sync iterators act as CreateAsyncFromSyncIterator).
     const isAsync: boolean = usingAsyncIterator != null;
@@ -303,7 +297,7 @@ export const __Array_fromAsync = async function (this: any, items: any, mapper: 
   const len: number = __Porffor_array_lengthOf(arrayLike);
 
   //   iv. If IsConstructor(C) is true, let A be ? Construct(C, « 𝔽(len) »); else let A be ? ArrayCreate(len).
-  const A: any = custom ? Porffor.call(C, [ len ], null, C) : __Porffor_array_create(len);
+  const A: any = custom ? Porffor.call(this, [ len ], null, this) : __Porffor_array_create(len);
 
   //   v. Let k be 0.
   //   vi. Repeat, while k < len,
@@ -499,8 +493,8 @@ export const __Porffor_array_defineLength = (A: any[], desc: any): void => {
   const flags: i32 = Porffor.IR.loadU8(entryPtr, 16);
   const oldWritable: boolean = (flags & 0b1000) != 0;
 
-  if ('configurable' in desc) if (!!desc.configurable) throw new TypeError('Cannot redefine property: length');
-  if ('enumerable' in desc) if (!!desc.enumerable) throw new TypeError('Cannot redefine property: length');
+  if ('configurable' in desc) if (desc.configurable) throw new TypeError('Cannot redefine property: length');
+  if ('enumerable' in desc) if (desc.enumerable) throw new TypeError('Cannot redefine property: length');
   if (Porffor.fastOr('get' in desc, 'set' in desc)) throw new TypeError('Cannot redefine property: length');
 
   let newWritable: boolean = oldWritable;
@@ -662,7 +656,7 @@ export const __Array_prototype_push = function (this: any, ...items: any[]) {
     const arr: any[] = this;
     const arrLen: i32 = arr.length;
     const u: any = __Porffor_object_underlyingIfAny(arr);
-    if (Porffor.fastAnd(arrLen + itemsLen <= 2147483647, __Porffor_object_indexKeysUsed() == 0, Porffor.fastOr(u == null, !Porffor.object.isInextensible(u)))) {
+    if (Porffor.fastAnd(arrLen >= 0, arrLen + itemsLen <= 2147483647, __Porffor_object_indexKeysUsed() == 0, Porffor.fastOr(u == null, !Porffor.object.isInextensible(u)))) {
       if (u != null) __Porffor_array_setLengthOf(arr, arrLen); // throws for non-writable length
 
       for (let i: i32 = 0; i < itemsLen; i++) {
@@ -904,7 +898,7 @@ export const __Array_prototype_unshift = function (this: any, ...items: any[]) {
   if (Porffor.type(this) == Porffor.TYPES.array) {
     const arr: any[] = this;
     const arrLen: i32 = arr.length;
-    if (arrLen + argCount <= 2147483647) if (__Porffor_array_fastMove(arr, 0, arrLen)) {
+    if (Porffor.fastAnd(arrLen >= 0, arrLen + argCount <= 2147483647)) if (__Porffor_array_fastMove(arr, 0, arrLen)) {
       const newLen: i32 = arrLen + argCount;
       if (argCount > 0) {
         const entries: i32 = __Porffor_array_ensure(arr, newLen);
@@ -929,6 +923,7 @@ export const __Array_prototype_unshift = function (this: any, ...items: any[]) {
   if (argCount > 0) {
     // a. If len + argCount > 2**53 - 1, throw a TypeError exception.
     if (len + argCount > 9007199254740991) throw new TypeError('Array length exceeds max safe integer');
+    if (Porffor.fastAnd(Porffor.type(O) == Porffor.TYPES.array, len + argCount > 4294967295)) throw new RangeError('Invalid array length');
 
     // b. Let k be len.
     // c. Repeat, while k > 0,
@@ -1502,17 +1497,22 @@ export const __Array_prototype_concat = function (this: any, ...items: any[]) {
 
       // ii. If n + len > 2**53 - 1, throw a TypeError exception.
       if (n + len > 9007199254740991) throw new TypeError('Array length exceeds max safe integer');
+      if (Porffor.fastAnd(fresh, Porffor.type(E) == Porffor.TYPES.array, n + len > 4294967295)) throw new RangeError('Invalid array length');
 
       // iii. Let k be 0.
       // iv. Repeat, while k < len,
-      if (Porffor.fastAnd(fresh, Porffor.type(E) == Porffor.TYPES.array)) {
+      if (Porffor.fastAnd(fresh, Porffor.type(E) == Porffor.TYPES.array, Porffor.fastOr(len <= 2147483647, __Porffor_object_indexKeysUsed() == 0))) {
         const src: any[] = E;
         const out: any[] = A;
-        for (let j: i32 = 0; j < len; j++) {
+        // past its storage an array is only holes, unless index keys are used
+        let stop: i32 = Porffor.IR.loadI32(src, 8);
+        if (Porffor.fastOr(len < stop, __Porffor_object_indexKeysUsed() != 0)) stop = len;
+        for (let j: i32 = 0; j < stop; j++) {
           if (__Porffor_array_has(src, j)) out[n] = src[j];
             else if (__Porffor_array_hasProperty(src, j)) out[n] = __Porffor_object_get(src, j);
           n++;
         }
+        n += len - stop;
         continue;
       }
 
@@ -1698,7 +1698,7 @@ export const __Array_prototype_filter = function (this: any, callbackFn: any, th
         else if (__Porffor_array_hasProperty(arr, i)) kValue = __Porffor_object_get(arr, i);
         else continue;
 
-      if (!!callbackFn.call(thisArg, kValue, i, O)) out[to++] = kValue;
+      if (callbackFn.call(thisArg, kValue, i, O)) out[to++] = kValue;
     }
 
     return out;
@@ -1714,7 +1714,7 @@ export const __Array_prototype_filter = function (this: any, callbackFn: any, th
 
       // ii. Let selected be ToBoolean(? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »)).
       // iii. If selected is true, then
-      if (!!callbackFn.call(thisArg, kValue, k, O)) {
+      if (callbackFn.call(thisArg, kValue, k, O)) {
         // 1. Perform ? CreateDataPropertyOrThrow(A, ! ToString(𝔽(to)), kValue).
         // 2. Set to to to + 1.
         __Porffor_array_createDataProperty(A, to++, kValue);
@@ -1839,7 +1839,7 @@ export const __Array_prototype_some = function (this: any, callbackFn: any, this
         else if (__Porffor_array_hasProperty(arr, i)) kValue = __Porffor_object_get(arr, i);
         else continue;
 
-      if (!!callbackFn.call(thisArg, kValue, i, O)) return true;
+      if (callbackFn.call(thisArg, kValue, i, O)) return true;
     }
 
     return false;
@@ -1853,7 +1853,7 @@ export const __Array_prototype_some = function (this: any, callbackFn: any, this
       // i. Let kValue be ? Get(O, Pk).
       // ii. Let testResult be ToBoolean(? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »)).
       // iii. If testResult is true, return true.
-      if (!!callbackFn.call(thisArg, O[k], k, O)) return true;
+      if (callbackFn.call(thisArg, O[k], k, O)) return true;
     }
     // d. Set k to k + 1.
   }
@@ -1870,7 +1870,7 @@ export const __Porffor_array_findViaPredicate = (O: any, predicate: any, thisArg
   for (let i: number = 0; i < len; i++) {
     const k: number = ascending ? i : len - 1 - i;
     const kValue: any = __Porffor_array_get(O, k);
-    if (!!predicate.call(thisArg, kValue, k, O)) {
+    if (predicate.call(thisArg, kValue, k, O)) {
       if (index) return k;
       return kValue;
     }
@@ -2591,6 +2591,6 @@ export const __Array_prototype_entries = function (this: any) {
 
 export const __Porffor_array_fastPush = (arr: any[], el: any): i32 => {
   let len: i32 = 0;
-  Porffor.c`len = (i32)porf_arr_push((u32)arr.val, el).val;`;
+  Porffor.c`${len} = (i32)porf_arr_push((u32)${arr}.val, ${el}).val;`;
   return len;
 };

@@ -1,5 +1,3 @@
-import type {} from './porffor.d.ts';
-
 // __memory layout__
 // per object (16):
 //  size (u16, 2)
@@ -205,7 +203,7 @@ export const __Porffor_object_newAt = (capacity: i32, site: i32): object => {
   if (newRecent == 0) newRecent = Porffor.malloc(1024);
   let hint: i32 = Porffor.IR.loadU16(site, 0);
   let off: i32 = 0;
-  Porffor.c`off = porf_new_sites_is_off();`;
+  Porffor.c`${off} = porf_new_sites_is_off();`;
   if (off != 0) hint = 0;
   if (hint > capacity) capacity = hint;
   const obj: object = __Porffor_object_new(capacity);
@@ -219,7 +217,7 @@ export const __Porffor_object_newFromProtoAt = (capacity: i32, proto: any, site:
   if (newRecent == 0) newRecent = Porffor.malloc(1024);
   let hint: i32 = Porffor.IR.loadU16(site, 0);
   let off: i32 = 0;
-  Porffor.c`off = porf_new_sites_is_off();`;
+  Porffor.c`${off} = porf_new_sites_is_off();`;
   if (off != 0) hint = 0;
   if (hint > capacity) capacity = hint;
   const obj: object = __Porffor_object_newFromProto(capacity, proto);
@@ -311,6 +309,8 @@ export const __Porffor_object_shapeHashSlot = (shape: i32, hash: i32, flags: i32
 
 export const __Porffor_object_shapeDescriptors = (shape: i32): i32 => Porffor.IR.loadI32(shapeTable + shape * 24, 8);
 
+export const __Porffor_object_shapeHasIndexKey = (shape: i32): i32 => Porffor.IR.loadU8(shapeTable + shape * 24, 22);
+
 // child of shape adding key with flags (the prototype for roots 2 and 3), 0 when out of shapes, symbols by pointer
 export const __Porffor_object_shapeTransition = (shape: i32, key: any, hash: i32, flags: i32): i32 => {
   let id: i32 = hash;
@@ -369,6 +369,7 @@ export const __Porffor_object_shapeTransition = (shape: i32, key: any, hash: i32
     Porffor.IR.storeI32(node, 16, Porffor.IR.ptr(key));
     Porffor.IR.storeU8(node, 21, Porffor.type(key));
     Porffor.IR.storeU16(node, 6, count + 1);
+    Porffor.IR.storeU8(node, 22, Porffor.fastOr(Porffor.IR.loadU8(parent, 22) != 0, __Porffor_array_propertyKeyIndex(key) != -1));
 
     // append to the parent's descriptors while they end at it, else copy its prefix
     let desc: i32 = Porffor.IR.loadI32(parent, 8);
@@ -567,15 +568,33 @@ export const __Porffor_object_slotValue = (obj: any, i: i32): any => {
 export const __Porffor_rope_flat = (value: any): any => {
   if (Porffor.type(value) != Porffor.TYPES.__porffor_rope) return value;
   let out: any = value;
-  Porffor.c`out = porf_rope_flat(value);`;
+  Porffor.c`${out} = porf_rope_flat(${value});`;
   return out;
+};
+
+// string a + b, may extend a in place: strseal before it escapes
+export const __Porffor_strappend = (a: any, b: any): any => {
+  let out: any = a;
+  Porffor.c`${out} = porf_str_append(${a}, ${b});`;
+  return out;
+};
+
+// string a + number b in place, else a normal +
+export const __Porffor_numappend = (a: any, b: any): any => {
+  if (Porffor.fastAnd((Porffor.type(a) | 0b10000000) == Porffor.TYPES.bytestring, Porffor.type(b) == Porffor.TYPES.number)) return __Porffor_strappend(a, __ecma262_ToString(b));
+  return __Porffor_add(a, b);
+};
+
+export const __Porffor_strseal = (a: any): any => {
+  Porffor.c`porf_str_seal(${a});`;
+  return a;
 };
 
 // obj[key] += b: strings may become or extend ropes, which only own data properties keep
 export const __Porffor_rope_add = (a: any, b: any): any => {
   if ((Porffor.type(b) | 0b10000000) == Porffor.TYPES.bytestring) {
     let out: any = a;
-    Porffor.c`out = porf_rope_add(a, b);`;
+    Porffor.c`${out} = porf_rope_add(${a}, ${b});`;
     return out;
   }
   return __Porffor_add(__Porffor_rope_flat(a), b);
@@ -885,7 +904,7 @@ export const __Porffor_object_underlyingPtr = (_obj: any): i32 => {
   // this before it calls Map.prototype.get, and the table below is a cache miss among every function's entry
   const objType: i32 = Porffor.type(_obj);
   let used: i32 = 0;
-  Porffor.c`used = (porf_underlying_types[((u32)objType >> 5) & 7] >> ((u32)objType & 31)) & 1;`;
+  Porffor.c`${used} = (porf_underlying_types[((u32)${objType} >> 5) & 7] >> ((u32)${objType} & 31)) & 1;`;
   if (used == 0) return 0;
   if (underlyingBuckets == 0) __Porffor_underlyingRebuild();
 
@@ -920,7 +939,7 @@ export const __Porffor_typedArray_plainElementSize = (obj: any): i32 => {
   const t: i32 = Porffor.type(obj);
   if (Porffor.fastOr(t < Porffor.TYPES.uint8clampedarray, t > Porffor.TYPES.float64array)) return 0;
   let used: i32 = 0;
-  Porffor.c`used = (porf_underlying_types[((u32)t >> 5) & 7] >> ((u32)t & 31)) & 1;`;
+  Porffor.c`${used} = (porf_underlying_types[((u32)${t} >> 5) & 7] >> ((u32)${t} & 31)) & 1;`;
   // some array of the type has one (in birds every typed array type does): this one, then
   if (used != 0) if (__Porffor_object_underlyingPtr(obj) != 0) return 0;
   if (t <= Porffor.TYPES.int8array) return 1;
@@ -1039,7 +1058,7 @@ export const __Porffor_object_underlying = (_obj: any): any => {
     }
 
     let obj: any = _obj;
-    Porffor.c`porf_underlying_mark((i32)objType);`;
+    Porffor.c`porf_underlying_mark((i32)${objType});`;
 
     let underlyingCapacity: i32 = 4;
     if (Porffor.fastOr(
@@ -1340,7 +1359,7 @@ export const __Porffor_object_checkAllFlags = (obj: any, dataAnd: i32, accessorA
 
 // keys that can intercept or block assignments up a prototype chain: accessors and non-writable data
 export const __Porffor_object_markSetKey = (hash: i32): void => {
-  Porffor.c`porf_accessor_keys[((u32)hash >> 5) & 63] |= 1u << ((u32)hash & 31);`;
+  Porffor.c`porf_accessor_keys[((u32)${hash} >> 5) & 63] |= 1u << ((u32)${hash} & 31);`;
 };
 
 export const __Porffor_object_markAllSetKeys = (obj: any): void => {
@@ -1368,7 +1387,7 @@ export const __Porffor_object_mayHaveSetter = (hash: i32): boolean => {
 // whether any accessor was ever defined with a key of this hash, Proxy aside
 export const __Porffor_object_mayHaveAccessorKey = (hash: i32): boolean => {
   let bit: i32 = 0;
-  Porffor.c`bit = (porf_accessor_keys[((u32)hash >> 5) & 63] >> ((u32)hash & 31)) & 1;`;
+  Porffor.c`${bit} = (porf_accessor_keys[((u32)${hash} >> 5) & 63] >> ((u32)${hash} & 31)) & 1;`;
   return bit != 0;
 };
 
@@ -1884,7 +1903,7 @@ export const __Porffor_object_get_keyedString = (_obj: any, key: any, kp: i32, s
       if (kp > 0) {
         let kept: i32 = Porffor.IR.loadI32(__Porffor_object_shapeDescriptors(shape) + 8 + i * 12, 4) == kp;
         if (kept == 0) {
-          Porffor.c`kept = (u32)kp < porf_heap_base;`;
+          Porffor.c`${kept} = (u32)${kp} < porf_heap_base;`;
         }
         if (kept != 0) {
           Porffor.IR.storeI32(e, 0, kp);
@@ -2243,7 +2262,8 @@ export const __Porffor_object_set = (_obj: any, key: any, value: any): any => {
       if (needed > Porffor.IR.loadI32(arr, 0)) Porffor.IR.storeI32(arr, 0, needed);
 
       const entry: i32 = entries + index * 8;
-      if (Porffor.fastAnd(Porffor.type(value) == Porffor.TYPES.number, value === 0, 1 / value == Infinity)) {
+      // 1 / an object would run its valueOf
+      if (Porffor.type(value) == Porffor.TYPES.number && Porffor.fastAnd(value === 0, 1 / value == Infinity)) {
         Porffor.IR.storeU64(entry, 0, -2243003720663040);
       } else {
         Porffor.IR.storeJv(entry, 0, value);
@@ -2508,7 +2528,8 @@ export const __Porffor_object_setStrict = (_obj: any, key: any, value: any): any
       if (needed > Porffor.IR.loadI32(arr, 0)) Porffor.IR.storeI32(arr, 0, needed);
 
       const entry: i32 = entries + index * 8;
-      if (Porffor.fastAnd(Porffor.type(value) == Porffor.TYPES.number, value === 0, 1 / value == Infinity)) {
+      // 1 / an object would run its valueOf
+      if (Porffor.type(value) == Porffor.TYPES.number && Porffor.fastAnd(value === 0, 1 / value == Infinity)) {
         Porffor.IR.storeU64(entry, 0, -2243003720663040);
       } else {
         Porffor.IR.storeJv(entry, 0, value);
@@ -3255,17 +3276,17 @@ export const __Porffor_typeProfile = (site: i32, value: any): void => {
   Porffor.c`{
     static int on = -1; static double after = 0; static unsigned long long total;
     static unsigned sites[65536]; static unsigned masks[65536]; static unsigned long long counts[65536];
-    // what each site returned over the whole run, rewritten to PORTH_TYPE_PROFILE_OUT with each summary as
-    // "site mask count" lines (scripts/type-feedback.mjs joins them with the build's site names)
+    // what each ${site} returned over the whole run, rewritten to PORTH_TYPE_PROFILE_OUT with each summary as
+    // "${site} mask count" lines (scripts/type-feedback.mjs joins them with the build's ${site} names)
     static unsigned allmasks[65536]; static unsigned long long allcounts[65536];
     static const char* out_path = 0;
     if (on < 0) { const char* s = getenv("PORTH_TYPE_PROFILE"); on = s != 0; after = s ? atof(s) * 1000.0 : 0; out_path = getenv("PORTH_TYPE_PROFILE_OUT"); }
     if (on && porf_performance_now() >= after) {
-      const unsigned t = (unsigned)porf_jv_type(value);
-      unsigned h = ((unsigned)site * 2654435761u) >> 16;
+      const unsigned t = (unsigned)porf_jv_type(${value});
+      unsigned h = ((unsigned)${site} * 2654435761u) >> 16;
       for (int n = 0; n < 65536; n++, h = (h + 1) & 65535u) {
-        if (sites[h] == 0) { sites[h] = (unsigned)site; masks[h] = 0; counts[h] = 0; }
-        if (sites[h] == (unsigned)site) {
+        if (sites[h] == 0) { sites[h] = (unsigned)${site}; masks[h] = 0; counts[h] = 0; }
+        if (sites[h] == (unsigned)${site}) {
           const unsigned bit = 1u << (t == 1 ? 1 : t == 0 ? 0 : t == 2 ? 2 : t == 7 ? 3 : t == 72 ? 4 : t == 6 ? 5 : (t & 0x80) ? 6 : t >= 0x40 && t < 0x50 ? 7 : 8);
           masks[h] |= bit; counts[h]++; allmasks[h] |= bit; allcounts[h]++;
           break;

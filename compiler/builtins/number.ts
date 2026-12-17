@@ -1,5 +1,3 @@
-import type {} from './porffor.d.ts';
-
 // 21.1.1.1 Number (value)
 // https://tc39.es/ecma262/multipage/numbers-and-dates.html#sec-number-constructor-number-value
 export const Number = function (value: any): number|any {
@@ -62,7 +60,7 @@ export const __Number_prototype_toString = function (this: number, radix: any) {
   }
 
   let out: bytestring = '';
-  Porffor.c`out = porf_num_to_radix(n, (i32)radix.val);`;
+  Porffor.c`${out} = porf_num_to_radix(${n}, (i32)${radix}.val);`;
   return out;
 };
 
@@ -74,7 +72,7 @@ export const __Number_prototype_toFixed = function (this: number, fractionDigits
   }
 
   let out: bytestring = '';
-  Porffor.c`out = porf_num_to_fixed(n, (i32)fractionDigits.val);`;
+  Porffor.c`${out} = porf_num_to_fixed(${n}, (i32)${fractionDigits}.val);`;
   return out;
 };
 
@@ -92,7 +90,7 @@ export const __Number_prototype_toExponential = function (this: number, fraction
   if (Porffor.type(fractionDigits) != Porffor.TYPES.undefined) f = digits;
 
   let out: bytestring = '';
-  Porffor.c`out = porf_num_to_exponential(n, f);`;
+  Porffor.c`${out} = porf_num_to_exponential(${n}, ${f});`;
   return out;
 };
 
@@ -100,7 +98,7 @@ export const __Number_prototype_toPrecision = function (this: number, precision:
   let n: number = this;
   let out: bytestring = '';
   if (Porffor.type(precision) == Porffor.TYPES.undefined) {
-    Porffor.c`out = porf_num_to_str(n);`;
+    Porffor.c`${out} = porf_num_to_str(${n});`;
     return out;
   }
 
@@ -109,7 +107,7 @@ export const __Number_prototype_toPrecision = function (this: number, precision:
     throw new RangeError('toPrecision() argument must be between 1 and 100');
   }
 
-  Porffor.c`out = porf_num_to_precision(n, p);`;
+  Porffor.c`${out} = porf_num_to_precision(${n}, ${p});`;
   return out;
 };
 
@@ -127,7 +125,7 @@ export const parseInt = (input: any, radix: any): f64 => {
   if (!Number.isFinite(radix)) radix = 0;
 
   let n: f64 = 0;
-  Porffor.c`n = porf_parse_int(input, (i32)radix.val);`;
+  Porffor.c`${n} = porf_parse_int(${input}, (i32)${radix}.val);`;
   return n;
 };
 
@@ -138,7 +136,7 @@ export const parseFloat = (input: any): f64 => {
   if (input.length == 0) return NaN;
 
   let n: f64 = 0;
-  Porffor.c`n = porf_str_to_num(input, 0);`;
+  Porffor.c`${n} = porf_str_to_num(${input}, 0);`;
   return n;
 };
 

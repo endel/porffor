@@ -2,9 +2,9 @@ import {
   K, T, FX, N_KIND, N_TYPE, N_FX, N_A, N_B, N_C,
   Const, JvConst, DataRef, Local, Global, Assign,
   Bin, Un, Select, Convert, CONVERT_SIGNED, StrJoin, CONVERT_RANGE_KNOWN, CONVERT_CHECKED,
-  Reinterpret, Box, JvType, JvNum, JvPtr, JvBits, JvIsNum, Eq, Add, Cmp, JvTruthy, JvFalsy, JvNullish,
+  Box, JvType, JvNum, JvPtr, JvBits, JvIsNum, Eq, Add, Cmp, JvTruthy, JvFalsy, JvNullish,
   Load, Store, MemCopy, MemFill,
-  If, Loop, Break, Continue, BlockStmt, TypeSwitch, Return, Unreachable,
+  If, Loop, Break, Continue, BlockStmt, TypeSwitch, Return,
   Call, CallDynamic, Try, Throw, ThrowNew, Await, Yield,
   Alloc, GcBarrier, ArrGet, ArrPrefetch, ArrSet, ArrLenSet, LenGet, LenSet, RawC, FuncIdx, FuncRec
 } from './ir.js';
@@ -767,7 +767,11 @@ const internalThrow = (scope, constructor, message) => {
   return valUndefined();
 };
 
-const lookup = (scope, name, allowImplicitArguments = true, markFunctionReferenced = true) => {
+// a function or class expression's own name, only bound inside it
+const expressionNamed = func => func?.ast?.type === 'FunctionExpression' && !func.ast._porfDefaultName && !func.ast._varInit;
+
+// unresolved: a source name with no binding in scope
+const lookup = (scope, name, allowImplicitArguments = true, markFunctionReferenced = true, unresolved = false) => {
   if (globalThis.precompile && name === '_argc' && scope.usesArguments)
     return Box(Convert(T.f64, LenGet(JvPtr(Local('#allargs', T.jsval)))), Const(T.i32, TYPES.number));
 
@@ -788,15 +792,16 @@ const lookup = (scope, name, allowImplicitArguments = true, markFunctionReferenc
   // self-reference reads the function's own value (#callee), preserving identity
   if (scope.selfAware && name === scope.name && !scope.ast._reassigned) return Local('#callee', T.jsval);
 
+  // a function's own var shadows globals and outer functions of its name
+  const ownVar = !scope.topLevel && scope.hoists?.get(name) === HOIST_DECL && !scope.namedFuncBindings?.[name];
+
   // a function declared in an enclosing function shadows a global of the same name
-  if (name in globals && !hasScopedNamedFunction(scope, name)) {
+  if (name in globals && !ownVar && !hasScopedNamedFunction(scope, name)) {
     const global = Global(name, globals[name].type ?? T.jsval);
     return (globals[name].type ?? T.jsval) === T.f64 ? valNumber(global) : global;
   }
 
-  // a function's own var is read before a function of that name declared elsewhere (a minifier reuses its names)
-  const ownVar = !scope.topLevel && scope.hoists?.get(name) === HOIST_DECL && !scope.namedFuncBindings?.[name];
-  const hoisted = (ownVar || !(name in funcIndex)) && lookupHoistedVar(scope, name);
+  const hoisted = (!(name in funcIndex) || ownVar) && lookupHoistedVar(scope, name);
   if (hoisted) return hoisted;
 
   // Porffor.TYPES.x folds to its id
@@ -807,7 +812,7 @@ const lookup = (scope, name, allowImplicitArguments = true, markFunctionReferenc
 
   // a declared function shadows a builtin (function String() {}), included builtins with getters still use them
   const namedFunc = resolveNamedFunction(scope, name);
-  if (namedFunc && !(namedFunc.internal && ('#get_' + name) in builtinFuncs)) return materializeFunctionValue(scope, namedFunc, markFunctionReferenced);
+  if (namedFunc && !(namedFunc.internal && ('#get_' + name) in builtinFuncs) && !(unresolved && expressionNamed(namedFunc))) return materializeFunctionValue(scope, namedFunc, markFunctionReferenced);
 
   // builtin value globals like Number.MAX_VALUE
   if (name in builtinVars) {
@@ -823,7 +828,7 @@ const lookup = (scope, name, allowImplicitArguments = true, markFunctionReferenc
 
   if (name in builtinFuncs && !(name in funcIndex)) includeBuiltin(scope, name);
   const globalFunc = globalFuncByName(scope, name);
-  if (globalFunc) return materializeFunctionValue(scope, globalFunc);
+  if (globalFunc && !(unresolved && expressionNamed(globalFunc))) return materializeFunctionValue(scope, globalFunc);
 
   // missing member of an existing namespace reads as undefined
   if (name.startsWith('__')) {
@@ -892,7 +897,8 @@ const generateIdent = (scope, decl) => {
     if (shadow) return local(scope, shadow.shadow, T.f64);
   }
   if (decl.name in scope.locals) (scope.locals[decl.name].metadata ??= {}).read = true;
-  const out = lookup(scope, decl.name, !(decl.name === 'arguments' && decl._resolvedBinding), decl._markFunctionReferenced !== false);
+  const out = lookup(scope, decl.name, !(decl.name === 'arguments' && decl._resolvedBinding), decl._markFunctionReferenced !== false,
+    decl.start != null && !decl._resolvedBinding && !globalThis.precompile);
   if (out) return sealAppended(decl, out);
 
   // a variable of a module whose unit comes later
@@ -954,6 +960,8 @@ const generateYield = (scope, decl) => {
     return value;
   }
 
+  // AsyncGeneratorYield(? Await(value))
+  if (scope.async) arg = { type: 'AwaitExpression', argument: arg };
   return Yield(coerceValue(generate(scope, arg), T.jsval));
 };
 
@@ -967,7 +975,8 @@ const jvIsObject = (v, t) => Bin('&&', T.i32,
     Bin('!=', T.i32, t, Const(T.i32, TYPES.bytestring))));
 
 const generateReturn = (scope, decl) => {
-  const arg = decl.argument ?? DEFAULT_VALUE;
+  let arg = decl.argument ?? DEFAULT_VALUE;
+  if (scope.async && scope.generator && decl.argument) arg = { type: 'AwaitExpression', argument: arg };
 
   // inside try/catch with a finally: park the value and let the finalizer complete the return
   const fin = scope.finallyStack?.[scope.finallyStack.length - 1];
@@ -1044,10 +1053,17 @@ const generateReturn = (scope, decl) => {
 // a + b: both known primitive strings -> direct strcat, else the coercing concatStrings builtin
 const knownStr = ty => ty === TYPES.string || ty === TYPES.bytestring;
 // x += y on an append target (see porf_str_append): strings may extend x in place, else a normal +
+// numbers append their ToString, out of line so number adds stay inline
 const appendOp = (scope, left, right, leftType, rightType) => {
-  if (left[N_TYPE] !== T.jsval || right[N_TYPE] !== T.jsval || leftType === TYPES.number || rightType === TYPES.number) return performOp(scope, '+', left, right, leftType, rightType);
-  const l = reuse(scope, left), r = reuse(scope, right);
+  const numRight = rightType === TYPES.number || (right[N_TYPE] !== T.jsval && isRawNum(right));
+  if (left[N_TYPE] !== T.jsval || leftType === TYPES.number || (right[N_TYPE] !== T.jsval && !numRight)) return performOp(scope, '+', left, right, leftType, rightType);
+  const l = reuse(scope, left), r = reuse(scope, coerceValue(right, T.jsval));
   if (knownStr(leftType) && knownStr(rightType)) return Call('porf_str_append', [ l, r ]);
+  if (knownStr(leftType) && numRight) return Call('porf_str_append', [ l, builtinCall(scope, '__ecma262_ToString', [ r ]) ]);
+  if (leftType != null && !knownStr(leftType)) return performOp(scope, '+', l, r, leftType, rightType);
+  const add = () => Select(Bin('&&', T.i32, JvIsNum(l), JvIsNum(r)), Box(Bin('+', T.f64, JvNum(l), JvNum(r)), Const(T.i32, TYPES.number)), builtinCall(scope, '__Porffor_numappend', [ l, r ]));
+  if (numRight) return add();
+  if (rightType != null && !knownStr(rightType)) return performOp(scope, '+', l, r, leftType, rightType);
 
   const isStrVal = x => Bin('==', T.i32, Bin('|', T.i32, JvType(x), Const(T.i32, 0b10000000)), Const(T.i32, TYPES.bytestring));
   const bothStr = tmp(scope, T.i32, Const(T.i32, 0));
@@ -1055,7 +1071,7 @@ const appendOp = (scope, left, right, leftType, rightType) => {
   const out = tmp(scope, T.jsval);
   emitIf(scope, bothStr,
     () => assign(scope, out, Call('porf_str_append', [ l, r ])),
-    () => assign(scope, out, coerceValue(performOp(scope, '+', l, r, leftType, rightType), T.jsval)));
+    () => assign(scope, out, add()));
   return out;
 };
 // obj[key] += y: strings may become or extend ropes (see porf_rope_add)
@@ -1464,10 +1480,7 @@ const usesAnyType = types => {
 };
 
 const builtinGlobal = (name, type, init) => {
-  if (!(name in globals)) {
-    const idx = globals['#ind']++;
-    globals[name] = { idx, type };
-  }
+  if (!(name in globals)) globals[name] = { type };
   if (init !== undefined && !includedBuiltinGlobalInits.has(name)) {
     includedBuiltinGlobalInits.add(name);
     builtinGlobalInits.push(Assign(Global(name, type), init));
@@ -1499,32 +1512,26 @@ const irBuiltinHelpers = (scope, name, def) => ({
     }
     return dataSeg('builtins', key, bytes);
   },
-  remapAllocSite: id => id,
   global: builtinGlobal,
-  // top-level user bindings are own props of the global object: fill `sync` (inside
-  // #get_globalThis) with add-or-update writes reading current binding values, deferred
-  // until all globals exist. rerun-safe (the finalizer fixpoint runs every finalizer each pass)
-  globalThisUserSync: (objJv, sync) => {
-    const finalizer = () => {
-      sync.length = 0;
+  // define script globals once, then sync only changed bindings on access
+  globalThisUserSync: (objJv, initial, sync) => {
+    onFinalize(() => {
+      initial.length = sync.length = 0;
       const seen = new Set();
-      // after the first sync, only bindings whose value changed since they were last written
-      const first = [], changed = [];
-      // bindings only made by globalThis.x writes are not props until assigned
       const push = (key, value, appended = false, unset = false) => {
         seen.add(key);
         const exposed = preludeGlobals.get(key);
         if (exposed === false) return;
-        const read = appended ? Call('porf_str_seal', [ value ]) : value;
-        const write = [
-          exposed ? builtinCall(scope, '__Porffor_object_define', [ objJv, makeString(scope, key), read, Const(T.i32, 0b1010) ]) :
-            builtinCall(scope, '__Porffor_object_set', [ objJv, makeString(scope, key), read ]),
-          Assign(builtinGlobal('#gsync_' + key, T.jsval), value)
-        ];
-        const update = If(Bin('!=', T.u64, JvBits(value), JvBits(builtinGlobal('#gsync_' + key, T.jsval))), write, null);
-        if (unset) first.push(update);
-          else first.push(...write);
-        changed.push(update);
+        const args = [ objJv, makeString(scope, key), appended ? Call('porf_str_seal', [ value ]) : value ];
+        const last = builtinGlobal('#gsync_' + key, T.jsval);
+        const save = Assign(last, value);
+        const define = builtinCall(scope, '__Porffor_object_define', [ ...args, Const(T.i32, exposed ? 0b1010 : 0b1100) ]);
+        const write = exposed ? define : builtinCall(scope, '__Porffor_object_set', args);
+        const update = If(Bin('!=', T.u64, JvBits(value), JvBits(last)), [ write, save ], null);
+        // globalThis.x properties only exist after assignment, eval vars stay configurable
+        if (unset) initial.push(update);
+          else initial.push(scriptVariables?.[key]?.inEval ? write : define, save);
+        sync.push(update);
       };
 
       for (const name in topLevelFunc?.namedFuncBindings ?? {}) {
@@ -1539,12 +1546,7 @@ const irBuiltinHelpers = (scope, name, def) => ({
         const type = globals[name].type ?? T.jsval;
         push(name, type === T.jsval ? Global(name, T.jsval) : valNumber(Global(name, type)), globals[name].metadata.appended, globals[name].metadata.globalThisWrite);
       }
-
-      const done = builtinGlobal('#gsync', T.i32);
-      sync.push(If(done, changed, [ ...first, Assign(done, Const(T.i32, 1)) ]));
-    };
-
-    onFinalize(finalizer);
+    });
   }
 });
 
@@ -1671,10 +1673,13 @@ const generateLogicExp = (scope, decl, valueUnused = false) => {
   const check = logicalChecks[decl.operator];
   mayLack(decl.left);
   const res = tmp(scope, T.jsval, coerceValue(generate(scope, decl.left), T.jsval));
+  // the right may not run
+  inferBranchStart(scope);
   emitIf(scope, check(scope, res, getNodeType(scope, decl.left)), () => {
     if (valueUnused) exprStmt(scope, generate(scope, decl.right, undefined, true));
       else assign(scope, res, coerceValue(generate(scope, decl.right), T.jsval));
   });
+  inferBranchEnd(scope);
   return res;
 };
 
@@ -1878,13 +1883,7 @@ const getNodeType = (scope, node) => {
     if (types.includes(TYPES.string) || !node.quasis.every(x => byteStringable(x.value.cooked))) ret = TYPES.string;
       else if (types.every(t => t === TYPES.number || t === TYPES.boolean || t === TYPES.undefined || t === TYPES.bigint || t === TYPES.bytestring)) ret = TYPES.bytestring;
   }
-  else if (node.type === 'TaggedTemplateExpression') {
-    switch (node.tag.name) {
-      case '__Porffor_bs': ret = TYPES.bytestring; break;
-      case '__Porffor_s': ret = TYPES.string; break;
-      default: ret = getNodeType(scope, { type: 'CallExpression', callee: node.tag, arguments: [] });
-    }
-  }
+  else if (node.type === 'TaggedTemplateExpression') ret = getNodeType(scope, { type: 'CallExpression', callee: node.tag, arguments: [] });
   else if (node.type === 'ThisExpression') {
     if (node._closureThisFunc) return getNodeType(scope, closureEnvNode(scope, '#this', node._closureThisFunc));
     if (scope.overrideThisType) ret = scope.overrideThisType;
@@ -2205,7 +2204,7 @@ const canReferenceCheck = (scope, v) => {
 
 const generateIRIntrinsic = (scope, op, args) => {
   const a = i => {
-    const v = knownValue(scope, args[i]);
+    const v = knownValue(args[i]);
     return v !== unknownValue && typeof v === 'number' ? Const(Number.isInteger(v) ? T.i32 : T.f64, v) : generate(scope, args[i]);
   };
   const rawPtr = v => v[N_TYPE] === T.ptr || v[N_TYPE] === T.u32 || v[N_TYPE] === T.i32 ? v : JvPtr(v);
@@ -2218,7 +2217,7 @@ const generateIRIntrinsic = (scope, op, args) => {
   if (m = /^(load|store)(Un)?(\w+)$/.exec(op)) {
     const ct = m[3] === 'Jv' ? 'jsval' : m[3].toLowerCase();
     const unaligned = m[2] != null;
-    const off = args[1] == null ? 0 : knownValue(scope, args[1]);
+    const off = args[1] == null ? 0 : knownValue(args[1]);
     if (typeof off !== 'number') throw new Error(`Porffor.IR.${op}: offset must be a compile-time constant`);
     if (m[1] === 'load') return Load(ct, rawPtr(a(0)), off, unaligned);
     const ptr = rawPtr(a(0));
@@ -2226,10 +2225,8 @@ const generateIRIntrinsic = (scope, op, args) => {
     const out = Store(ct, ptr, off, value, unaligned);
     return out;
   }
-  if (op === 'bitsToF32') return Reinterpret(T.f64, rawI32(a(0)), 'bitsToF32');
-  if (op === 'f32ToBits') return Reinterpret(T.i32, numValue(a(0)), 'f32ToBits');
-  if (op === 'bitsToF64') return Reinterpret(T.f64, a(0));
-  if (op === 'f64ToBits') return Reinterpret(T.u64, a(0));
+  if (op === 'bitsToF32') return Un(op, T.f64, rawI32(a(0)));
+  if (op === 'f32ToBits') return Un(op, T.i32, numValue(a(0)));
   if (op === 'copy') return MemCopy(rawPtr(a(0)), rawPtr(a(1)), rawI32(a(2)));
   if (op === 'fill') return MemFill(rawPtr(a(0)), rawI32(a(1)), rawI32(a(2)));
   if (op === 'ptr')  return JvPtr(generate(scope, args[0]));
@@ -2257,7 +2254,7 @@ const depdWrapperBody = (scope, node) => {
   const parts = [];
   const flatten = x => x.type === 'BinaryExpression' && x.operator === '+' ? (flatten(x.left), flatten(x.right)) : parts.push(x);
   flatten(node);
-  const values = parts.map(x => knownValue(scope, x));
+  const values = parts.map(x => knownValue(x));
   const hole = values.indexOf(unknownValue);
   if (hole === -1 || parts[hole].type !== 'Identifier' || values.some((x, i) => i !== hole && typeof x !== 'string')) return unknownValue;
   const before = values.slice(0, hole).join(''), after = values.slice(hole + 1).join('');
@@ -2292,6 +2289,12 @@ const generateCall = (scope, decl) => {
   // Number() of nothing is 0, of undefined NaN
   if (decl.callee.name === 'Number' && !decl.callee._resolvedVariable && decl.arguments.length === 0) decl = { ...decl, arguments: [ { type: 'Literal', value: 0 } ] };
 
+  // inline Math.imul of two numbers
+  if (name === '__Math_imul' && !decl._new && decl.arguments.length === 2 && decl.arguments.every(x => x.type !== 'SpreadElement' && knownType(scope, getNodeType(scope, x)) === TYPES.number)) {
+    const [ a, b ] = generateArgs(scope, decl.arguments).map(x => toUint32(scope, numValue(x)));
+    return Box(Convert(T.f64, Convert(T.i32, Bin('*', T.u32, a, b), CONVERT_RANGE_KNOWN | CONVERT_SIGNED), CONVERT_SIGNED), Const(T.i32, TYPES.number));
+  }
+
   // JSON.parse only compiles its reviver path when a reviver can be passed
   if (name === '__JSON_parse' && !globalThis.precompile && (decl.arguments.length > 1 || decl.arguments.some(x => x.type === 'SpreadElement'))) includeBuiltin(scope, '__Porffor_json_reviverUsed');
 
@@ -2324,7 +2327,7 @@ const generateCall = (scope, decl) => {
 
   // new Function with compile-time-known strings compiles right here
   if (!decl._funcIdx && name === 'Function') {
-    const knowns = decl.arguments.map(x => knownValue(scope, x));
+    const knowns = decl.arguments.map(x => knownValue(x));
     if (knowns.at(-1) === unknownValue) knowns[knowns.length - 1] = depdWrapperBody(scope, decl.arguments.at(-1));
     if (knowns.every(x => x !== unknownValue)) {
       const code = knowns.length ? String(knowns[knowns.length - 1]) : '';
@@ -2454,7 +2457,7 @@ const generateCall = (scope, decl) => {
           const out = tmp(scope, T.jsval);
           emitIf(scope, Bin('==', T.i32, JvType(targetTmp), Const(T.i32, TYPES.object)),
             () => assign(scope, out, coerceValue(generate(scope, fallbackCall), T.jsval)),
-            () => assign(scope, out, Call(func.index, [ targetTmp, ...args.map(x => coerceValue(generate(scope, x), T.jsval)) ], func.retType)));
+            () => assign(scope, out, Call(func.index, [ targetTmp, ...generateArgs(scope, args).map(x => coerceValue(x, T.jsval)) ], func.retType)));
           return out;
         }
 
@@ -2488,7 +2491,7 @@ const generateCall = (scope, decl) => {
   if (decl.callee.type === 'Super') {
     const superCtor = reuse(scope, decl.callee._home ? generateSuper(scope, decl.callee) : generate(scope, scope.ast._superClassExpr));
     const spreadArr = spreadArgs();
-    const argVals = userArgs.map(a => reuse(scope, generate(scope, a)));
+    const argVals = generateArgs(scope, userArgs);
     emitIf(scope, JvFalsy(builtinCall(scope, '__ecma262_IsConstructor', [ superCtor ])),
       () => internalThrow(scope, 'TypeError', 'Super constructor is not a constructor'));
     const newTarget = reuse(scope, generate(scope, decl.callee._newTarget ?? { type: 'MetaProperty', meta: { name: 'new' }, property: { name: 'target' } }));
@@ -2559,6 +2562,7 @@ const generateCall = (scope, decl) => {
       isBuiltin = true;
     } else if (!func && !isLocal && !closureBacked && name) {
       func = resolveNamedFunction(scope, name) ?? globalFuncByName(scope, name);
+      if (decl.callee.start != null && !decl.callee._resolvedBinding && !globalThis.precompile && expressionNamed(func)) func = null;
       if (getClosureSnapshotCaptureNames(func).length > 0) directCallEnv = closureEnvFor(scope, func);
       if (!func && name in builtinFuncs) isBuiltin = true;
     }
@@ -2572,7 +2576,7 @@ const generateCall = (scope, decl) => {
 
   if (isBuiltin && !hasSpread) {
     const f = includeBuiltin(scope, name);
-    const argv = userArgs.map(a => reuse(scope, generate(scope, a)));
+    const argv = generateArgs(scope, userArgs);
     if (decl._new && f.constr === false) return internalThrow(scope, 'TypeError', `${unhackName(name)} is not a constructor`);
     const newTargetVal = decl._new ? materializeFunctionValue(scope, f, false) : null;
     return Call(f.index, buildDirectArgs(scope, decl, f, argv, newTargetVal, decl._thisArg ? reuse(scope, generate(scope, decl._thisArg)) : null), f.retType ?? T.jsval);
@@ -2588,7 +2592,7 @@ const generateCall = (scope, decl) => {
 
     // evaluate every arg left-to-right up front, before #this creation (C doesn't order
     // call args), args beyond the callee's arity still run
-    const argv = userArgs.map(a => reuse(scope, generate(scope, a)));
+    const argv = generateArgs(scope, userArgs);
     if (decl._new && func.constr === false) return internalThrow(scope, 'TypeError', `${unhackName(name)} is not a constructor`);
     const newTargetVal = decl._new ? materializeFunctionValue(scope, func, false) : null;
     const args = buildDirectArgs(scope, decl, func, argv, newTargetVal, decl._thisArg ? reuse(scope, generate(scope, decl._thisArg)) : null, directCallEnv);
@@ -2621,7 +2625,7 @@ const generateCall = (scope, decl) => {
   }
 
   const spreadArr = spreadArgs();
-  const argVals = userArgs.map(a => reuse(scope, generate(scope, a)));
+  const argVals = generateArgs(scope, userArgs);
 
   if (decl._new) {
     emitIf(scope, JvFalsy(builtinCall(scope, '__ecma262_IsConstructor', [ calleeVal ])),
@@ -2691,7 +2695,8 @@ const derivedThis = (scope, binding) => {
 };
 
 const generateThis = (scope, decl) => {
-  if (decl._classThis) return generate(scope, decl._classThis);
+  // static initializers see the decorated class
+  if (decl._classThis) return generate(scope, scope.overrideThis ?? decl._classThis);
 
   // arrows read the enclosing `this` out of the closure env
   if (decl._closureThisFunc) return generate(scope, closureEnvNode(scope, '#this', decl._closureThisFunc));
@@ -3157,6 +3162,20 @@ const generatePatternDstr = (scope, tmpPrefix, pattern, init, defaultValue, emit
       return { type: 'ConditionalExpression', test, consequent: iterated, alternate: indexed };
     };
 
+    // defaults and non-name targets can grow the array, stay done once past its end
+    const doneName = pattern.elements.some(e => e && e.type !== 'Identifier' && !(e.type === 'RestElement' && e.argument.type === 'Identifier')) ? '#dstr_done' + uniqId(scope) : null;
+    if (doneName) generateVarDstr(scope, 'let', doneName, { type: 'Literal', value: false }, undefined, false);
+    const indexedAt = i => {
+      const element = memberNode(identNode(tmpName), { type: 'Literal', value: i }, true);
+      if (!doneName) return element;
+      return {
+        type: 'ConditionalExpression',
+        test: { type: 'LogicalExpression', operator: '||', left: identNode(doneName), right: { type: 'BinaryExpression', operator: '>=', left: { type: 'Literal', value: i }, right: memberNode(identNode(tmpName), identNode('length')) } },
+        consequent: { type: 'SequenceExpression', expressions: [ { type: 'AssignmentExpression', operator: '=', left: identNode(doneName), right: { type: 'Literal', value: true } }, identNode('undefined') ] },
+        alternate: element
+      };
+    };
+
     let i = 0;
     const elements = pattern.elements.slice();
     for (const e of elements) {
@@ -3170,7 +3189,7 @@ const generatePatternDstr = (scope, tmpPrefix, pattern, init, defaultValue, emit
         if (e.argument.type === 'ArrayPattern' && !rec) {
           elements.push(...e.argument.elements);
         } else {
-          emit(e.argument, read({
+          const slice = {
             type: 'CallExpression',
             callee: { type: 'Identifier', name: '__Array_prototype_slice' },
             arguments: [
@@ -3178,14 +3197,16 @@ const generatePatternDstr = (scope, tmpPrefix, pattern, init, defaultValue, emit
             ],
             _thisArg: identNode(tmpName),
             _protoInternalCall: true
-          }, iterCall('__Porffor_iterator_rest')));
+          };
+          emit(e.argument, read(doneName ? { type: 'ConditionalExpression', test: identNode(doneName), consequent: { type: 'ArrayExpression', elements: [] }, alternate: slice } : slice,
+            iterCall('__Porffor_iterator_rest')));
         }
 
         continue;
       }
 
       emit(e.type === 'AssignmentPattern' ? e.left : e,
-        read(memberNode(identNode(tmpName), { type: 'Literal', value: i }, true), iterCall('__Porffor_iterator_step')),
+        read(indexedAt(i), iterCall('__Porffor_iterator_step')),
         e.type === 'AssignmentPattern' ? e.right : undefined);
 
       i++;
@@ -3238,8 +3259,7 @@ const generateVarDstr = (scope, kind, pattern, init, defaultValue, global) => {
     if (init?.type === 'MemberExpression' && init.computed && init.property.type === 'Identifier' && scope.inductions?.length > 0 &&
       scope.inductions[scope.inductions.length - 1] === init.property.name && prefetches()) init._prefetch = true;
 
-    // decorators may replace the class
-    if (init?.type === 'ClassExpression' && init.decorators.length > 0) setDefaultFuncName(init, name);
+    if (init?.type === 'ClassExpression' && (init.decorators.length > 0 || init._inLoop)) setDefaultFuncName(init, name);
     else if (init && isFuncType(init.type)) {
       // opt: declare directly from the function expression
       setDefaultFuncName(init, name);
@@ -3487,8 +3507,8 @@ const generateVar = (scope, decl) => {
       if (scope._feedbackFast) {
         const ref = Local(x.id.name, scope.locals[x.id.name]?.type ?? T.jsval);
         if (ref[N_TYPE] === T.jsval) emitIf(scope, Bin('!=', T.i32, JvType(ref), Const(T.i32, TYPES.number)), () => {
-          stmt(scope, RawC('porf_tf_fallback(' + planned.label.slice(3) + ')'));
-          stmt(scope, RawC('goto ' + planned.label));
+          stmt(scope, RawC([ 'porf_tf_fallback(' + planned.label.slice(3) + ')' ]));
+          stmt(scope, RawC([ 'goto ' + planned.label ]));
         });
         assign(scope, local(scope, planned.shadow, T.f64), ref[N_TYPE] === T.jsval ? JvNum(ref) : coerceValue(ref, T.f64));
       } else stmt(scope, RawC(planned.label + ':;', false));
@@ -3520,7 +3540,7 @@ const propertyNameForError = decl => {
   const prop = getProperty(decl, true);
   if (prop.type === 'Literal' && prop.value !== undefined) return String(prop.value);
 
-  const value = knownValue(null, prop);
+  const value = knownValue(prop);
   if (value !== unknownValue && value !== undefined) return String(value);
 };
 
@@ -3544,12 +3564,16 @@ const propertyErrorMessage = (action, target, decl) => {
 const globalThisBindingName = (scope, decl) => {
   if (decl.type !== 'MemberExpression') return;
   const viaThis = decl.object.type === 'ThisExpression' && scope.topLevel && !Prefs.module;
-  if (!viaThis && (decl.object.type !== 'Identifier' || decl.object.name !== 'globalThis')) return;
+  if (!viaThis && (decl.object.type !== 'Identifier' || decl.object.name !== 'globalThis' || decl.object._resolvedBinding)) return;
 
   const name = propertyNameForError(decl);
   // top-level this only reaches declared globals, the rest stay plain properties
   if (viaThis && name != null && lookupName(scope, name)[0] == null && lookupHoistedVar(scope, name) == null) return;
-  if (name != null && /^[A-Za-z_$][0-9A-Za-z_$]*$/.test(name) && !(name in builtinVars)) return name;
+  // only script vars and functions are global object properties
+  if (name == null || moduleVars.has(name)) return;
+  const kind = scriptVariables?.[name]?.kind ?? lookupName(scope, name)[0]?.metadata?.kind;
+  if (kind != null && kind !== 'var') return;
+  if (/^[A-Za-z_$][0-9A-Za-z_$]*$/.test(name) && !(name in builtinVars)) return name;
 };
 
 const bindMemberTarget = (scope, member, prefix, coerceKey = false) => {
@@ -3621,6 +3645,31 @@ const ctHash = prop => {
 };
 
 
+// node can't change a variable
+const runsNoCode = (scope, node) => {
+  const t = node.type;
+  return t === 'Literal' || (t === 'Identifier' && !ifIdentifierErrors(scope, node)) || t === 'ThisExpression';
+};
+
+// a binding only its own function writes is unchanged by from..to unless it writes it or suspends
+let dynamicScope, suspendAt;
+const unwrittenIn = (ident, from, to) => {
+  const v = !dynamicScope && ident?.type === 'Identifier' && ident._resolvedVariable;
+  if (!v || v.node._foreignWrite || v.inParams || typeof from !== 'number' || typeof to !== 'number') return false;
+  if (v.kind !== 'let' && (v.kind !== 'var' || v.scope?.type === 'Program')) return false;
+  return !v.node._writeAt?.some(x => x >= from && x < to) && !suspendAt.some(x => x >= from && x < to);
+};
+
+// x @= y reads x before y, which may reassign it (x += (x = 1))
+const readBeforeRight = (scope, cur, right, target = null) => runsNoCode(scope, right) || unwrittenIn(target, right.start, right.end) ? cur : snapshot(scope, cur);
+
+// copy reads a later argument may change (f(x, x++))
+const generateArgs = (scope, args) => {
+  let last = args.length - 1;
+  while (last >= 0 && runsNoCode(scope, args[last])) last--;
+  return args.map((a, i) => i < last && !unwrittenIn(a, args[i + 1].start, args[last].end) ? snapshot(scope, generate(scope, a)) : reuse(scope, generate(scope, a)));
+};
+
 const generateAssign = (scope, decl, valueUnused = false) => {
   // NamedEvaluation, not for parenthesized targets
   if (decl.left.type === 'Identifier' && decl.left._resolvedVariable && decl.left.start === decl.start && isFuncType(decl.right.type) && [ '=', '||=', '&&=', '??=' ].includes(decl.operator)) setDefaultFuncName(decl.right, decl.left.name);
@@ -3630,6 +3679,23 @@ const generateAssign = (scope, decl, valueUnused = false) => {
     return internalThrow(scope, 'ReferenceError', `Cannot access '${unhackName(decl.left.name)}' before initialization`);
   }
   if (decl.left._tdzCheck) tdzCheck(scope, decl.left.name);
+
+  // const assignment throws after the right side runs
+  if (decl.left.type === 'Identifier' && decl.left._resolvedVariable?.kind === 'const') {
+    const op = assignmentOp(decl.operator), check = logicalChecks[op];
+    const fail = () => internalThrow(scope, 'TypeError', `Cannot assign to constant variable ${unhackName(decl.left.name)}`);
+    if (check) {
+      const cur = reuse(scope, coerceValue(generate(scope, decl.left), T.jsval));
+      emitIf(scope, check(scope, cur, getNodeType(scope, decl.left)), () => {
+        exprStmt(scope, generate(scope, decl.right));
+        fail();
+      });
+      return cur;
+    }
+    exprStmt(scope, op === '=' ? generate(scope, decl.right)
+      : performOp(scope, op, readBeforeRight(scope, generate(scope, decl.left), decl.right), generate(scope, decl.right), getNodeType(scope, decl.left), getNodeType(scope, decl.right)));
+    return fail();
+  }
 
   if (decl.left.type === 'Identifier' && decl.left._selfBinding) {
     if (scope.strict || decl.left._classBinding) return internalThrow(scope, 'TypeError', `Cannot assign to constant variable ${decl.left.name}`);
@@ -3659,6 +3725,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
   }
 
   const op = assignmentOp(decl.operator);
+  const compound = (cur, curType = null) => performOp(scope, op, readBeforeRight(scope, cur, decl.right), generate(scope, decl.right), curType, getNodeType(scope, decl.right));
 
   // logical assignment ops short-circuit: x @= y is x @ (x = y), NOT x = x @ y
   // (the store only happens on the branch that evaluates the right)
@@ -3697,9 +3764,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
     const base = reuse(scope, generate(scope, decl.left.object));
     if (op !== '=') key = reuse(scope, toPropertyKey(scope, key, decl.left.computed));
 
-    const value = reuse(scope, coerceValue(op === '=' ? generate(scope, decl.right) : performOp(scope, op,
-      builtinCall(scope, '__Porffor_object_getWithReceiver', [ base, key, thisVal ]),
-      generate(scope, decl.right), null, getNodeType(scope, decl.right)), T.jsval));
+    const value = reuse(scope, coerceValue(op === '=' ? generate(scope, decl.right) : compound(builtinCall(scope, '__Porffor_object_getWithReceiver', [ base, key, thisVal ])), T.jsval));
     const ok = builtinCall(scope, '__Porffor_object_setWithReceiver', [ base, key, value, thisVal ]);
     if (scope.strict) emitIf(scope, JvFalsy(ok), () => internalThrow(scope, 'TypeError', 'Cannot assign to super property'));
       else exprStmt(scope, ok);
@@ -3708,8 +3773,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
 
   if (type === 'MemberExpression' && decl.left.property.type === 'PrivateIdentifier') {
     const obj = reuse(scope, generate(scope, decl.left.object));
-    const value = reuse(scope, coerceValue(op === '=' ? generate(scope, decl.right) : performOp(scope, op,
-      privateGet(scope, decl.left.property, obj), generate(scope, decl.right), null, getNodeType(scope, decl.right)), T.jsval));
+    const value = reuse(scope, coerceValue(op === '=' ? generate(scope, decl.right) : compound(privateGet(scope, decl.left.property, obj)), T.jsval));
     exprStmt(scope, privateSet(scope, decl.left.property, obj, value));
     return valueUnused ? valUndefined() : value;
   }
@@ -3735,9 +3799,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
 
     const storeLength = (p, ensureArray = null) => {
       const ptr = reuse(scope, p);
-      const newVal = reuse(scope, op === '=' ? generate(scope, decl.right) : performOp(scope, op,
-        Box(Convert(T.f64, LenGet(ptr)), Const(T.i32, TYPES.number)),
-        generate(scope, decl.right), TYPES.number, getNodeType(scope, decl.right)));
+      const newVal = reuse(scope, op === '=' ? generate(scope, decl.right) : compound(Box(Convert(T.f64, LenGet(ptr)), Const(T.i32, TYPES.number)), TYPES.number));
       const lenValue = Convert(T.u32, numValue(newVal));
       // user arrays go through ArraySetLength (RangeError, non-writable length, non-configurable elements)
       const arrLenSet = () => globalThis.precompile ? stmt(scope, ArrLenSet(ptr, lenValue))
@@ -3776,7 +3838,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
     const globalThisName = op === '=' && globalThisBindingName(scope, decl.left);
     const objectType = getNodeType(scope, object);
     const objectKnown = knownType(scope, objectType);
-    const objectKnownValue = knownValue(scope, object);
+    const objectKnownValue = knownValue(object);
 
     // opt: do not mark prototype funcs as referenced to optimize this in them
     if (object?.property?.name === 'prototype' && isFuncType(decl.right.type)) decl.right._doNotMarkFuncRef = true;
@@ -3825,7 +3887,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       const get = () => hash == null ? builtinCall(scope, '__Porffor_object_get', [ obj, key ])
         : cached ? icGet(scope, obj, key, icSite(scope, 16), true)
         : builtinCall(scope, '__Porffor_object_get_withHash', [ obj, key, Const(T.i32, hash) ]);
-      return set(op === '=' ? simpleValue : performOp(scope, op, get(), generate(scope, decl.right), null, getNodeType(scope, decl.right)));
+      return set(op === '=' ? simpleValue : compound(get()));
     };
 
     const arraySet = () => {
@@ -3834,7 +3896,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       const res = tmp(scope, T.jsval);
       emitIf(scope, valid, () => {
         const v = reuse(scope, op === '=' ? simpleValue
-          : performOp(scope, op, ArrGet(arr, idx), generate(scope, decl.right), null, getNodeType(scope, decl.right)));
+          : compound(ArrGet(arr, idx)));
         stmt(scope, ArrSet(arr, idx, v));
         assign(scope, res, v[N_TYPE] === T.jsval ? v : valNumber(v));
       }, () => assign(scope, res, genericMemberSet()));
@@ -3843,14 +3905,14 @@ const generateAssign = (scope, decl, valueUnused = false) => {
 
     const taSet = t => () => {
       const v = reuse(scope, op === '=' ? simpleValue
-        : performOp(scope, op, typedArrayGet(scope, obj, prop, t), generate(scope, decl.right), null, getNodeType(scope, decl.right)));
+        : compound(typedArrayGet(scope, obj, prop, t)));
       typedArraySet(scope, obj, prop, t, v);
       return v[N_TYPE] === T.jsval ? v : valNumber(v);
     };
 
     const taSetCall = () => {
       const v = reuse(scope, op === '=' ? simpleValue
-        : performOp(scope, op, builtinCall(scope, '__Porffor_typedArray_getIndex', [ obj, prop ]), generate(scope, decl.right), null, getNodeType(scope, decl.right)));
+        : compound(builtinCall(scope, '__Porffor_typedArray_getIndex', [ obj, prop ])));
       return builtinCall(scope, '__Porffor_typedArray_setIndex', [ obj, prop, v ]);
     };
 
@@ -3977,16 +4039,15 @@ const generateAssign = (scope, decl, valueUnused = false) => {
   }
 
   // compound assignment: left @= right -> left = left @ right
-  const cur = isGlobal ? Global(name, globals[name]?.type ?? T.jsval) : Local(name, scope.locals[name]?.type ?? T.jsval);
+  const cur = readBeforeRight(scope, isGlobal ? Global(name, globals[name]?.type ?? T.jsval) : Local(name, scope.locals[name]?.type ?? T.jsval), decl.right, decl.left);
   const appended = op === '+' && decl.left._resolvedVariable?.node._appended;
-  const right = generate(scope, decl.right);
+  const leftType = getType(scope, name), resultType = getNodeType(scope, decl);
+  const right = generate(scope, decl.right), rightType = getNodeType(scope, decl.right);
   const newVal = appended
-    ? appendOp(scope, cur, right, getType(scope, name), getNodeType(scope, decl.right))
-    : performOp(scope, op, cur, right, getType(scope, name), getNodeType(scope, decl.right));
-  setInferred(scope, name, knownType(scope, getNodeType(scope, decl)), isGlobal);
-
-  if (valueUnused) { setLocalWithType(scope, name, isGlobal, newVal, false, getNodeType(scope, decl)); return valUndefined(); }
-  const value = setLocalWithType(scope, name, isGlobal, newVal, true, getNodeType(scope, decl));
+    ? appendOp(scope, cur, right, leftType, rightType)
+    : performOp(scope, op, cur, right, leftType, rightType);
+  const value = setLocalWithType(scope, name, isGlobal, newVal, !valueUnused, resultType);
+  if (valueUnused) return valUndefined();
   return appended ? sealAppended(decl.left, value) : value;
 };
 
@@ -4005,6 +4066,44 @@ const usesGlobalObject = (node, top) => {
   return false;
 };
 
+// an assigned class declaration becomes let K = class K {}, K inside stays the class
+const letAssignedClasses = program => {
+  const assigned = new Set();
+  const scan = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) return node.forEach(scan);
+    if (node.type === 'AssignmentExpression' && node.left.type === 'Identifier') assigned.add(node.left.name);
+    if (node.type === 'UpdateExpression' && node.argument.type === 'Identifier') assigned.add(node.argument.name);
+    for (const k in node) if (k[0] !== '_') scan(node[k]);
+  };
+  scan(program);
+  if (assigned.size === 0) return;
+
+  const asLet = x => x?.type === 'ClassDeclaration' && assigned.has(x.id?.name) && !x.decorators?.length ? {
+    type: 'VariableDeclaration', kind: 'let', start: x.start, end: x.end, _unit: x._unit,
+    declarations: [ { type: 'VariableDeclarator', start: x.start, end: x.end, id: { ...x.id }, init: { ...x, type: 'ClassExpression' } } ]
+  } : x;
+  const rewrite = node => {
+    if (!node || typeof node !== 'object' || node.type === 'ExportDefaultDeclaration') return;
+    for (const k in node) {
+      if (k[0] === '_') continue;
+      const v = node[k];
+      if (Array.isArray(v)) for (let i = 0; i < v.length; i++) rewrite(v[i] = asLet(v[i]));
+        else if (v && typeof v === 'object') rewrite(node[k] = asLet(v));
+    }
+  };
+  rewrite(program);
+};
+
+// with or direct eval anywhere, and where code can suspend
+const scanDynamicScope = node => {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) return node.forEach(scanDynamicScope);
+  if (node.type === 'WithStatement' || node._evalParsed || (node.type === 'CallExpression' && node.callee.type === 'Identifier' && node.callee.name === 'eval')) dynamicScope = true;
+  if (node.type === 'YieldExpression' || node.type === 'AwaitExpression' || (node.type === 'ForOfStatement' && node.await)) suspendAt.push(node.start);
+  for (const k in node) if (k[0] !== '_') scanDynamicScope(node[k]);
+};
+
 const globalHash = (scope, name) => {
   const hash = ctHash({ property: { name } });
   return hash != null ? Const(T.i32, hash) : builtinCall(scope, '__Porffor_object_hash', [ makeString(scope, name) ], T.i32);
@@ -4014,7 +4113,7 @@ const globalGet = (scope, name) => builtinCall(scope, '__Porffor_global_get', [ 
 const ifIdentifierErrors = (scope, decl) => {
   if (decl.type === 'Identifier') {
     if (decl._resolvedBinding || decl._closureFunc || (!decl._skipClosureOwnLocals && scope.closureOwnLocals?.[decl.name])) return false;
-    if (lookup(scope, decl.name, true) == null) return true;
+    if (lookup(scope, decl.name, true, true, decl.start != null && !globalThis.precompile) == null) return true;
   }
 
   return false;
@@ -4095,12 +4194,25 @@ const generateUnary = (scope, decl) => {
       return valUndefined();
 
     case 'delete': {
+      // a short-circuited delete o?.a is true
+      if (decl.argument.type === 'ChainExpression' && decl.argument.expression.type === 'MemberExpression') {
+        const res = generateChain(scope, { ...decl.argument, expression: { ...decl, argument: decl.argument.expression } });
+        emitIf(scope, Bin('==', T.i32, JvType(res), Const(T.i32, TYPES.undefined)), () => assign(scope, res, valBool(true)));
+        return res;
+      }
       if (decl.argument.type === 'MemberExpression') {
         const object = decl.argument.object;
         if (object.type === 'Super') return internalThrow(scope, 'ReferenceError', 'Cannot delete super property');
+        // script vars and functions are non-configurable
+        const globalName = globalThisBindingName(scope, decl.argument);
+        if (globalName && scriptVariables?.[globalName]?.kind === 'var' && !scriptVariables[globalName].inEval) return scope.strict ? internalThrow(scope, 'TypeError', `Cannot delete property '${globalName}' of #<Object>`) : valBool(false);
 
         const property = getProperty(decl.argument);
         const obj = reuse(scope, generate(scope, object));
+        if (decl.argument.optional) emitIf(scope, nullish(scope, obj, knownType(scope, getNodeType(scope, object))), () => {
+          assign(scope, scope.chainRes, valUndefined());
+          stmt(scope, Break(scope.chainLabel));
+        });
         const key = decl.argument.computed ? builtinCall(scope, '__ecma262_ToPropertyKey', [ generate(scope, property) ]) : generate(scope, property);
         return builtinCall(scope, scope.strict ? '__Porffor_object_deleteStrict' : '__Porffor_object_delete', [ obj, key ]);
       }
@@ -4137,6 +4249,10 @@ const generateUnary = (scope, decl) => {
 };
 
 const generateUpdate = (scope, decl, valueUnused = false) => {
+  if (decl.argument.type === 'Identifier' && decl.argument._resolvedVariable?.kind === 'const') {
+    exprStmt(scope, generate(scope, decl.argument));
+    return internalThrow(scope, 'TypeError', `Cannot assign to constant variable ${unhackName(decl.argument.name)}`);
+  }
   if (decl.argument.type === 'Identifier' && (decl.argument._closureFunc || scope.closureOwnLocals?.[decl.argument.name])) {
     return generateUpdate(scope, {
       ...decl,
@@ -4302,7 +4418,7 @@ const getComptimeFlag = (scope, node) => {
   const { quasis, expressions } = node.quasi;
   let out = quasis[0].value.raw;
   for (let i = 0; i < expressions.length; i++) {
-    const value = knownValue(scope, expressions[i]);
+    const value = knownValue(expressions[i]);
     if (value === unknownValue) return null;
     out += value + quasis[i + 1].value.raw;
   }
@@ -4611,8 +4727,10 @@ const generateForIn = (scope, decl) => {
       // dictionaries and objects with inherited enumerable keys take the slow path, else the shape's keys
       const objPtr = reuse(scope, JvPtr(Local(objName, T.jsval)));
       const shape = reuse(scope, Load('u16', objPtr, 6));
-      emitIf(scope, Bin('||', T.i32, Bin('==', T.u32, shape, Const(T.u32, 0)),
-        truthy(scope, builtinCall(scope, '__Porffor_object_hasInheritedEnumerable', [ Local(objName, T.jsval) ], T.i32))), () => genStmt(scope, forInKeys()), () => {
+      // as do objects with array index keys
+      emitIf(scope, Bin('||', T.i32, Bin('||', T.i32, Bin('==', T.u32, shape, Const(T.u32, 0)),
+        truthy(scope, builtinCall(scope, '__Porffor_object_hasInheritedEnumerable', [ Local(objName, T.jsval) ], T.i32))),
+        builtinCall(scope, '__Porffor_object_shapeHasIndexKey', [ shape ], T.i32)), () => genStmt(scope, forInKeys()), () => {
         pendingLabels = labels;
         const counter = tmp(scope, T.i32);
         const pointer = tmp(scope, T.u32);
@@ -4934,7 +5052,7 @@ const printStaticStr = (scope, str) => {
   if (str.length === 0) return [];
   let literal = '';
   for (let i = 0; i < str.length; i++) literal += '\\' + str.charCodeAt(i).toString(8).padStart(3, '0');
-  return [ RawC(`printf("%.*s", ${str.length}, "${literal}")`) ];
+  return [ RawC`printf("%.*s", ${str.length}, "${literal}");` ];
 };
 
 const byteStringable = str => {
@@ -4948,11 +5066,11 @@ const byteStringable = str => {
 // big regexp unicode tables and v-mode classes are only linked in when some string could name them / be v flags
 const regexTableUses = [ [ /sc=|scx=|Script/, '__Porffor_regex_ucdScUsed' ], [ /Emoji/, '__Porffor_regex_ucdStrsUsed' ], [ /^[dgimsuy]*v[dgimsuyv]*$/, '__Porffor_regex_vUsed' ] ];
 
-const makeString = (scope, str, bytestring = true) => {
+const makeString = (scope, str) => {
   if (!globalThis.precompile) for (const [ re, marker ] of regexTableUses) {
     if (!(marker in funcIndex) && re.test(str)) includeBuiltin(scope, marker);
   }
-  for (let i = 0; i < str.length; i++) if (str.charCodeAt(i) > 0xFF) { bytestring = false; break; }
+  const bytestring = byteStringable(str);
   typeUsed(scope, bytestring ? TYPES.bytestring : TYPES.string);
 
   if (str.length === 0) return valOf(Const(T.u32, 0), bytestring ? TYPES.bytestring : TYPES.string);
@@ -5100,6 +5218,7 @@ const typedArrayElements = {
   [TYPES.int16array]: [ 'i16', 2, true ],
   [TYPES.uint32array]: [ 'u32', 4, false ],
   [TYPES.int32array]: [ 'i32', 4, true ],
+  [TYPES.float16array]: [ 'u16', 2, false ],
   [TYPES.float32array]: [ 'f32', 4, true ],
   [TYPES.float64array]: [ 'f64', 8, true ],
   [TYPES.bigint64array]: [ 'i64', 8, true ],
@@ -5131,6 +5250,7 @@ const typedArrayIndex = (scope, obj, prop, write = false) => {
 const typedArrayLoad = (scope, obj, idx, t) => {
   const [ ctype, size, signed ] = typedArrayElements[t];
   const loaded = Load(ctype, typedArrayElementAddr(obj, idx, size), 4);
+  if (t === TYPES.float16array) return coerceValue(builtinCall(scope, '__Porffor_dataview_f16ToF64', [ loaded ]), T.jsval);
   const big = ctype === 'i64' ? builtinCall(scope, signed ? '__Porffor_bigint_fromS64' : '__Porffor_bigint_fromU64', [ loaded ]) : null;
   return big
     ? (big[N_TYPE] === T.jsval ? big : Box(big, Const(T.i32, TYPES.bigint)))
@@ -5164,6 +5284,7 @@ const typedArraySet = (scope, obj, prop, t, v) => {
     let stored;
     if (ctype === 'i64') stored = builtinCall(scope, '__Porffor_bigint_toI64', [ n ]);
       else if (ctype === 'f32' || ctype === 'f64') stored = n;
+      else if (t === TYPES.float16array) stored = coerceValue(builtinCall(scope, '__Porffor_dataview_f64ToF16', [ n ]), T.u32);
       else if (t === TYPES.uint8clampedarray) stored = Convert(T.u32, Un('nearest', T.f64, Bin('min', T.f64, n, Const(T.f64, 255))), 0);
       else stored = toUint32(scope, n);
     stmt(scope, Store(ctype, addr, 4, stored));
@@ -5813,7 +5934,7 @@ const generateMember = (scope, decl, objValue = null) => {
   if (demanded && mayBeIterator(known)) iteratorDemands.add(demanded);
   const propertyType = getNodeType(scope, property);
   const propertyKnown = knownType(scope, propertyType);
-  const objectKnownValue = knownValue(scope, object);
+  const objectKnownValue = knownValue(object);
 
   const obj = reuse(scope, objectValue);
 
@@ -5985,6 +6106,7 @@ const bindClassFieldInitializer = (node, owner, currentArrow = null, root = node
   if (node.type === 'Identifier') {
     // captures of bindings declared inside the initializer stay within it
     if (node._closureFunc && !(node._closureFunc.start >= root.start && node._closureFunc.end <= root.end)) owner._closurePassThrough = true;
+    if (node._perIteration) owner._captures = { ...owner._captures, [node.name]: node._perIteration };
     return;
   }
 
@@ -6004,12 +6126,12 @@ const bindClassFieldInitializer = (node, owner, currentArrow = null, root = node
 
   if (node.type === 'ArrowFunctionExpression') {
     currentArrow = node;
-  } else if (
-    node.type === 'FunctionDeclaration' ||
-    node.type === 'FunctionExpression' ||
-    node.type === 'ClassDeclaration' ||
-    node.type === 'ClassExpression'
-  ) {
+  } else if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression') {
+    return;
+  } else if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') {
+    // decorators, heritage, computed keys and static elements run where the class is evaluated
+    for (const x of [ ...node.decorators, node.superClass, ...node.body.body.flatMap(x => [ ...x.decorators ?? [], x.computed ? x.key : null, x.static ? x.value : x.type === 'StaticBlock' ? x.body : null ]) ])
+      bindClassFieldInitializer(x, owner, currentArrow, root);
     return;
   }
 
@@ -6102,6 +6224,13 @@ const declareClass = (scope, decl) => {
     if (x.ctorMap) bindClassFieldInitializer(x.ctorMap, constructorDecl);
     if (x.ctorFn) bindClassFieldInitializer(x.ctorFn, constructorDecl);
   }
+  // classes in loops snapshot their private names and decorations like a loop's lets
+  if (decl._inLoop) {
+    const captures = constructorDecl._captures = { ...constructorDecl._captures };
+    for (const x of [ ...Object.values(decl._privates).flatMap(x => x.fn ? [ x.map, x.fn ] : [ x.map ]), decl._decorations ]) {
+      if (x?._variable && x._variable.scope.type !== 'Program') captures[x.name] = { func: x._variable.func, kind: 'let', node: x, perIteration: true };
+    }
+  }
   if (decl._decorationsCtor) bindClassFieldInitializer(decl._decorationsCtor, constructorDecl);
 
   const [ func ] = generateFunc(scope, constructorDecl);
@@ -6146,8 +6275,8 @@ const generateClass = (scope, decl) => {
   const evalDecorators = list => {
     const overrideThis = scope.overrideThis;
     scope.overrideThis = outerThis;
-    const elements = list.flatMap(({ expression: x }) => {
-      if (x.type !== 'MemberExpression') return [ DEFAULT_VALUE, named(reuseNamed(scope, generate(scope, x))) ];
+    const elements = list.flatMap(({ expression: x, _parenthesized }) => {
+      if (x.type !== 'MemberExpression' || _parenthesized) return [ DEFAULT_VALUE, named(reuseNamed(scope, generate(scope, x))) ];
       const object = reuseNamed(scope, generate(scope, x.object.type === 'Super' ? thisNode() : x.object));
       return [ named(object), named(reuseNamed(scope, generate(scope, x.object.type === 'Super' ? x : { ...x, object: named(object) }))) ];
     });
@@ -6160,15 +6289,25 @@ const generateClass = (scope, decl) => {
   if (classDecorators && !expr && decl._variable.scope.type === 'Program') allocVar(scope, name, true);
   if (decl._boxed) generateVarDstr(scope, 'let', decl.id, { type: 'ObjectExpression', properties: [] }, undefined, scope.topLevel);
 
-  const classRoot = reuseNamed(scope, decl._writes && !classDecorators ? generate(scope, root) : materializeFunctionValue(scope, func));
+  // before the class so loops snapshot them, decorations are filled in later
+  for (const x of privates) writeBinding(scope, x.map, builtinCall(scope, '__Porffor_private_new', []), TYPES.symbol);
+  if (decl._decorations) writeBinding(scope, decl._decorations, generate(scope, { type: 'ArrayExpression', elements: [] }));
+  const classRoot = reuseNamed(scope, decl._inLoop ? materializeFunctionExpr(scope, func) : materializeFunctionValue(scope, func));
   const rootIdent = { type: 'Identifier', name: classRoot[N_A] };
+  // a binding written elsewhere holds the class like a var, in loops before methods snapshot it
+  const bindClass = value => {
+    allocVar(scope, name, scope.topLevel);
+    setLocalWithType(scope, name, scope.topLevel, value, false, TYPES.function);
+    if (scope.closureOwnLocals?.[name]) mirrorToClosureEnv(scope, name);
+  };
+  const bindsClass = decl._writes && !classDecorators && !expr && !decl._boxed;
+  if (bindsClass && decl._inLoop) bindClass(classRoot);
 
   const classProto = reuse(scope, generate(scope, getObjProp(rootIdent, 'prototype')));
   // static elements already see the class binding
   if (!expr && scope.closureOwnLocals?.[name]) mirrorToClosureEnv(scope, name);
 
   if (decl._home._refs) writeBinding(scope, decl._home, classRoot, TYPES.function);
-  for (const x of privates) writeBinding(scope, x.map, builtinCall(scope, '__Porffor_private_new', []), TYPES.symbol);
 
   // wire constructor + prototype chains to the superclass, null superclass included
   let sup = null;
@@ -6330,7 +6469,10 @@ const generateClass = (scope, decl) => {
   for (const group of decorations) for (const x of group) x();
   for (const x of defines) x();
   if (instanceExtra) instanceDecorations[0] = named(instanceExtra);
-  if (decl._decorations) writeBinding(scope, decl._decorations, generate(scope, { type: 'ArrayExpression', elements: instanceDecorations }));
+  if (decl._decorations) {
+    const list = reuse(scope, generate(scope, identNode(decl._decorations.name)));
+    for (const x of instanceDecorations) exprStmt(scope, builtinCall(scope, '__Porffor_array_fastPush', [ list, x ? generate(scope, x) : valUndefined() ]));
+  }
   // instance extra initializers run before the fields
   if (instanceExtra) fieldInits.splice(elementInits, 0, () => exprStmt(func, builtinCall(func, '__Porffor_decorate_extra', [ generate(func, thisNode()),
     generate(func, memberNode({ ...decl._decorationsCtor }, { type: 'Literal', value: 0 }, true)) ])));
@@ -6340,18 +6482,17 @@ const generateClass = (scope, decl) => {
     classValue = reuseNamed(scope, builtinCall(scope, '__Porffor_decorate', [ classDecorators, makeString(scope, 'class'), classRoot,
       name.startsWith('#') ? valUndefined() : makeString(scope, name.split('#')[0]), valBool(false), valUndefined(), metadata, classExtra ]));
     if (decl._boxed) genStmt(scope, { type: 'AssignmentExpression', operator: '=', left: memberNode(decl.id, identNode('v')), right: named(classValue) });
-      else if (!expr) {
-        allocVar(scope, name, scope.topLevel);
-        setLocalWithType(scope, name, scope.topLevel, classValue, false, TYPES.function);
-        if (scope.closureOwnLocals?.[name]) mirrorToClosureEnv(scope, name);
-      }
+      else if (!expr) bindClass(classValue);
   }
-  if (decorated) exprStmt(scope, builtinCall(scope, '__Porffor_object_class_value', [ classValue, generate(scope, getObjProp('Symbol', 'metadata')), metadata ]));
+  // C[Symbol.metadata] is only configurable
+  if (decorated) exprStmt(scope, builtinCall(scope, '__Porffor_object_define', [ classValue, generate(scope, getObjProp('Symbol', 'metadata')), metadata, Const(T.i32, 0b0010) ]));
   if (staticExtra) exprStmt(scope, builtinCall(scope, '__Porffor_decorate_extra', [ classValue, staticExtra ]));
 
   scope.overrideThis = named(classValue);
+  if (decl._staticThis?._refs) writeBinding(scope, decl._staticThis, classValue, TYPES.function);
   for (const x of staticInits) x();
   if (classExtra) exprStmt(scope, builtinCall(scope, '__Porffor_decorate_extra', [ classValue, classExtra ]));
+  if (bindsClass && !decl._inLoop) bindClass(classValue);
   if (decl._tdzCheck) tdzInit(scope, name);
 
   scope.overrideThis = outerThis;
@@ -6411,46 +6552,29 @@ const generateTemplate = (scope, decl) => {
 
 const generateTaggedTemplate = (scope, decl) => {
   const isRawCDefinitionBlock = str => /^\s*(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s+)+(?:\*\s*)?[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\)\s*\{/.test(str);
-  const intrinsics = {
-    __proto__: null,
-
-    __Porffor_c: str => {
-      if (Prefs.safe) throw new Error('Porffor.c is not allowed in --safe');
-      if (scope.topLevel || isRawCDefinitionBlock(str)) {
-        rawHead.push(str);
-        return valUndefined();
-      }
-      stmt(scope, RawC(str, false));
-      return valUndefined();
-    },
-
-    // a native library the program must link
-    __Porffor_link: str => {
-      if (Prefs.safe) throw new Error('Porffor.link is not allowed in --safe');
-      linkLibs.add(str.trim());
-      return valUndefined();
-    },
-
-    __Porffor_bs: str => makeString(scope, str, true),
-    __Porffor_s: str => makeString(scope, str, false)
-  };
-
   const { quasis, expressions } = decl.quasi;
-  if (decl.tag.name in intrinsics) {
-    let str = quasis[0].value.raw;
-
-    for (let i = 0; i < expressions.length; i++) {
-      const e = expressions[i];
-      if (!e.name) {
-        if (e.type === 'BinaryExpression' && e.operator === '+' && e.left.type === 'Identifier' && e.right.type === 'Literal') {
-          str += lookupName(scope, e.left.name)[0].idx + e.right.value;
-        }
-      } else str += lookupName(scope, e.name)[0].idx;
-
-      str += quasis[i + 1].value.raw;
+  if (decl.tag.name === '__Porffor_c') {
+    if (Prefs.safe) throw new Error('Porffor.c is not allowed in --safe');
+    const strings = quasis.map(x => x.value.raw);
+    if (!expressions.length && (scope.topLevel || isRawCDefinitionBlock(strings[0]))) {
+      rawHead.push(strings[0]);
+      return valUndefined();
     }
 
-    return intrinsics[decl.tag.name](str);
+    const refs = expressions.map(expr => {
+      const [ binding, global ] = lookupName(scope, expr.name);
+      if (expr.type !== 'Identifier' || !binding) throw new Error('Porffor.c expects a local or global variable');
+      return global ? Global(expr.name, binding.type) : Local(expr.name, binding.type);
+    });
+    stmt(scope, RawC(strings, ...refs));
+    return valUndefined();
+  }
+
+  if (decl.tag.name === '__Porffor_link') {
+    if (Prefs.safe) throw new Error('Porffor.link is not allowed in --safe');
+    if (expressions.length) throw new Error('Porffor.link expects a literal');
+    linkLibs.add(quasis[0].value.raw.trim());
+    return valUndefined();
   }
 
   const strings = reuseNamed(scope, generate(scope, {
@@ -6576,13 +6700,13 @@ const ffiWrapper = node => {
   if (codes.some(x => x === 9 || x === 10)) sig |= 1n << 40n;
 
   const params = args.map((_, i) => 'a' + i).join(', ');
-  const cArgs = Array.from({ length: 8 }, (_, i) => i < args.length ? 'a' + i : 'JV_UNDEFINED').join(', ');
+  const cArgs = Array.from({ length: 8 }, (_, i) => i < args.length ? '${a' + i + '}' : 'JV_UNDEFINED').join(', ');
   return parse(`(ptr, generic) => {
   let fn = ptr;
   return [ (${params}) => {
     const f = fn;
     let out, done = 0;
-    Porffor.c\`done = porf_ffi_direct((u64)f.val, 0x${sig.toString(16)}ull, ${cArgs}, &out);\`;
+    Porffor.c\`\${done} = porf_ffi_direct((u64)\${f}.val, 0x${sig.toString(16)}ull, ${cArgs}, &\${out});\`;
     return done ? out : generic(${params});
   }, () => { fn = 0; } ];
 }`).body[0].expression;
@@ -6616,7 +6740,7 @@ const specializeFfi = program => {
 let definedKeys = new Set();
 let preludeGlobals = new Map();
 // linked modules' top-level variables, global storage even before their unit is generated
-let moduleVars = new Set();
+let moduleVars = new Set(), scriptVariables;
 const collectDefinedKeys = program => {
   const out = new Set();
   const walk = (node, called = false) => {
@@ -6678,9 +6802,17 @@ const assignedBuiltinMembers = program => {
   };
   const add = target => {
     if (target?.type !== 'MemberExpression') return;
-    const p = path(target);
-    // builtins never read Math methods back, so writes to them can stay static globals (constants are read-only)
-    if (p != null && p.includes('_') && !/^Math_[a-z]/.test(p)) out.add('__' + p);
+    let p = path(target);
+    if (p?.startsWith('globalThis_')) p = p.slice(11);
+    if (p != null && p.includes('_')) out.add('__' + p);
+  };
+  // polyfill guards (Math.x = Math.x || ..., Math.x ||= ...) keep the builtin
+  const sameMember = (a, b) => a?.type === 'MemberExpression' && b?.type === 'MemberExpression' && path(a) != null && path(a) === path(b);
+  const keepsBuiltin = node => {
+    const p = path(node.left);
+    if (p == null || !hasFuncWithName('__' + p)) return false;
+    if (node.operator === '||=' || node.operator === '??=') return true;
+    return node.operator === '=' && node.right.type === 'LogicalExpression' && (node.right.operator === '||' || node.right.operator === '??') && sameMember(node.left, node.right.left);
   };
   const walk = node => {
     if (!node || typeof node !== 'object') return;
@@ -6688,12 +6820,59 @@ const assignedBuiltinMembers = program => {
       for (const x of node) walk(x);
       return;
     }
-    if (node.type === 'AssignmentExpression') add(node.left);
+    if (node.type === 'AssignmentExpression' && !keepsBuiltin(node)) add(node.left);
       else if (node.type === 'UpdateExpression') add(node.argument);
       else if (node.type === 'UnaryExpression' && node.operator === 'delete') add(node.argument);
     for (const k in node) if (k[0] !== '_' && k !== 'loc' && k !== 'range') walk(node[k]);
   };
   walk(program);
+  return out;
+};
+
+// builtin namespace names (Math, JSON, ...) bound per scope, X.y stays a property access where X is bound
+let hackScopeStack = null;
+const hackShadowed = name => hackScopeStack ? hackScopeStack.some(x => x.has(name)) : objectHackShadowed.has(name);
+const hackScopeNames = node => {
+  let out = null;
+  const add = id => { if (id?.type === 'Identifier' && objectHackers.includes(id.name)) (out ??= new Set()).add(id.name); };
+  const pattern = p => {
+    if (!p) return;
+    if (p.type === 'Identifier') return add(p);
+    if (p.type === 'ObjectPattern') for (const x of p.properties) pattern(x.type === 'RestElement' ? x.argument : x.value);
+    else if (p.type === 'ArrayPattern') for (const x of p.elements) pattern(x);
+    else if (p.type === 'AssignmentPattern') pattern(p.left);
+    else if (p.type === 'RestElement') pattern(p.argument);
+  };
+  // var and function declarations, not in nested functions or classes
+  const hoisted = n => {
+    if (!n || typeof n !== 'object') return;
+    if (Array.isArray(n)) { for (const x of n) hoisted(x); return; }
+    if (n.type === 'FunctionDeclaration') return add(n.id);
+    if (n.type === 'FunctionExpression' || n.type === 'ArrowFunctionExpression' || n.type === 'ClassDeclaration' || n.type === 'ClassExpression') return;
+    if (n.type === 'VariableDeclaration' && n.kind === 'var') for (const d of n.declarations) pattern(d.id);
+    for (const k in n) if (k[0] !== '_' && k !== 'start' && k !== 'end') hoisted(n[k]);
+  };
+  const lexical = body => {
+    for (const x of body) {
+      const d = x?.type === 'ExportNamedDeclaration' || x?.type === 'ExportDefaultDeclaration' ? x.declaration : x;
+      if (d?.type === 'VariableDeclaration') for (const y of d.declarations) pattern(y.id);
+        else if (d?.type === 'ClassDeclaration' || d?.type === 'FunctionDeclaration') add(d.id);
+    }
+  };
+  switch (node.type) {
+    case 'FunctionDeclaration': case 'FunctionExpression': case 'ArrowFunctionExpression':
+      if (node.type === 'FunctionExpression') add(node.id);
+      for (const x of node.params) pattern(x);
+      hoisted(node.body);
+      break;
+    case 'Program': hoisted(node.body); lexical(node.body); break;
+    case 'BlockStatement': case 'StaticBlock': lexical(node.body); break;
+    case 'SwitchStatement': for (const c of node.cases) lexical(c.consequent); break;
+    case 'ForStatement': if (node.init?.type === 'VariableDeclaration') lexical([ node.init ]); break;
+    case 'ForInStatement': case 'ForOfStatement': if (node.left.type === 'VariableDeclaration') lexical([ node.left ]); break;
+    case 'CatchClause': pattern(node.param); break;
+    case 'ClassExpression': add(node.id); break;
+  }
   return out;
 };
 
@@ -6724,7 +6903,7 @@ const objectHack = node => {
 
       if (node.object.type !== 'Identifier' && node.object.type !== 'MemberExpression') return;
       if (objectName && ['undefined', 'null', 'NaN', 'Infinity'].includes(objectName)) return;
-      if (node.object.type === 'Identifier' && objectHackShadowed.has(objectName)) return;
+      if (node.object.type === 'Identifier' && hackShadowed(objectName)) return;
 
       let objectOut;
       if (!objectName) {
@@ -6758,6 +6937,8 @@ const objectHack = node => {
     };
   }
 
+  const names = hackScopeStack && hackScopeNames(node);
+  if (names) hackScopeStack.push(names);
   for (const x in node) {
     if (x[0] === '_') continue;
     const value = node[x];
@@ -6771,6 +6952,7 @@ const objectHack = node => {
       }
     }
   }
+  if (names) hackScopeStack.pop();
 
   return node;
 };
@@ -6794,7 +6976,8 @@ const globalFuncByName = (scope, name) => {
     for (let cursor = scope; cursor; cursor = cursor.parentFunc) if (cursor === func) return func;
     return null;
   }
-  if (!func?.closureAware) return func;
+  // one declared in a function is only bound inside it
+  if (!func?.closureAware && (!func || func.internal || !func.parentFunc || func.parentFunc.topLevel || func.parentFunc.ast._evalBody)) return func;
   for (let cursor = scope; cursor; cursor = cursor.parentFunc) if (cursor === func.parentFunc) return func;
   return null;
 };
@@ -7393,7 +7576,6 @@ let globals, funcs, funcsByIndex, funcIndex, funcNameCollisions, currentFuncInde
 export default (program, opts = {}) => {
   const entryName = opts.entryName ?? '#main';
   globals = Object.create(null);
-  globals['#ind'] = 0;
   funcs = []; funcsByIndex = [];
   methodFuncs = Object.create(null);
   typeSiteKeys = [];
@@ -7520,11 +7702,14 @@ export default (program, opts = {}) => {
   // todo/perf: make this lazy per func (again)
   // semantic relies on object hack happening before
   program = desugarUsing(program);
+  letAssignedClasses(program);
   specializeFunctionSources(program);
   specializeFfi(program);
   objectHackAssigned = assignedBuiltinMembers(program);
   objectHackShadowed = globalThis.precompile ? new Set() : shadowedBuiltinNames(program);
+  hackScopeStack = globalThis.precompile ? null : [];
   program = objectHack(program);
+  hackScopeStack = null;
   if (Prefs.closures) program = semantic(program);
   // module classes are declared before their unit runs, their hidden bindings with them
   for (const x of program.body) if (x._unit != null && x._home && x.type === 'ClassDeclaration') {
@@ -7553,8 +7738,11 @@ export default (program, opts = {}) => {
   if (mayHaveBigInt) usedTypes.add(TYPES.bigint);
   definedKeys = collectDefinedKeys(program);
   globalObjectUsed = usesGlobalObject(program, !Prefs.module);
+  dynamicScope = false, suspendAt = [];
+  scanDynamicScope(program);
   if (Prefs.p) {
-    const last = getLastNode(program.body);
+    // skip statements the linker appends
+    const last = getLastNode(program.body.filter(x => !x._linkerAppended));
     const lastIndex = program.body.indexOf(last);
     if (lastIndex !== -1 && last.type === 'ExpressionStatement') {
       program.body.splice(lastIndex, 1,
@@ -7575,6 +7763,7 @@ export default (program, opts = {}) => {
     }
   }
   inferDirectCallParamTypes(program);
+  scriptVariables = program._variables;
 
   generateFunc({}, {
     type: 'Program',
@@ -7632,7 +7821,6 @@ export default (program, opts = {}) => {
 
   const renderGlobals = [];
   for (const name in globals) {
-    if (name === '#ind') continue;
     renderGlobals.push({ name, type: globals[name].type ?? T.jsval });
   }
 

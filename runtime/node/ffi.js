@@ -60,7 +60,7 @@ static inline __attribute__((always_inline)) jsval porf_ffi_value(u64 r, u32 t) 
     case PORF_FFI_U32: return porf_box_num((u32)r);
     case PORF_FFI_I64: return porf_ffi_bigint((i64)r < 0 ? -r : r, (i64)r < 0);
     case PORF_FFI_F32: return porf_box_num(porf_bits_to_f32((u32)r));
-    case PORF_FFI_F64: return porf_box_num(porf_bits_to_f64_bits(r));
+    case PORF_FFI_F64: return porf_box_num(porf_bits_to_f64(r));
     case PORF_FFI_CHAR: return porf_box_num((char)r);
   }
   return porf_ffi_bigint(r, 0);
@@ -127,8 +127,8 @@ static PORF_NOINLINE jsval porf_ffi_call(u64 fn, u64 sig, const jsval *args) {
 
   const u32 rt = sig & 15;
   #define PORF_FFI_ARGS ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], ints[6], ints[7], \
-    porf_bits_to_f64_bits(floats[0]), porf_bits_to_f64_bits(floats[1]), porf_bits_to_f64_bits(floats[2]), porf_bits_to_f64_bits(floats[3]), \
-    porf_bits_to_f64_bits(floats[4]), porf_bits_to_f64_bits(floats[5]), porf_bits_to_f64_bits(floats[6]), porf_bits_to_f64_bits(floats[7])
+    porf_bits_to_f64(floats[0]), porf_bits_to_f64(floats[1]), porf_bits_to_f64(floats[2]), porf_bits_to_f64(floats[3]), \
+    porf_bits_to_f64(floats[4]), porf_bits_to_f64(floats[5]), porf_bits_to_f64(floats[6]), porf_bits_to_f64(floats[7])
   if (out.type != PORF_FFI_BAD) out = porf_ffi_value(PORF_FFI_IS_FLOAT(rt) ? porf_f64_to_bits(((porf_ffi_ffn)fn)(PORF_FFI_ARGS)) : ((porf_ffi_ifn)fn)(PORF_FFI_ARGS), rt);
   #undef PORF_FFI_ARGS
 
@@ -165,8 +165,8 @@ static inline __attribute__((always_inline)) int porf_ffi_direct(u64 fn, u64 sig
 
   const u32 rt = sig & 15;
   #define PORF_FFI_ARGS x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], \
-    porf_bits_to_f64_bits(d[0]), porf_bits_to_f64_bits(d[1]), porf_bits_to_f64_bits(d[2]), porf_bits_to_f64_bits(d[3]), \
-    porf_bits_to_f64_bits(d[4]), porf_bits_to_f64_bits(d[5]), porf_bits_to_f64_bits(d[6]), porf_bits_to_f64_bits(d[7])
+    porf_bits_to_f64(d[0]), porf_bits_to_f64(d[1]), porf_bits_to_f64(d[2]), porf_bits_to_f64(d[3]), \
+    porf_bits_to_f64(d[4]), porf_bits_to_f64(d[5]), porf_bits_to_f64(d[6]), porf_bits_to_f64(d[7])
   if (!(sig & PORF_FFI_FLOATS)) *out = porf_ffi_value(((porf_ffi_xfn)fn)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]), rt);
     else if (PORF_FFI_IS_FLOAT(rt)) *out = porf_ffi_value(porf_f64_to_bits(((porf_ffi_ffn)fn)(PORF_FFI_ARGS)), rt);
     else *out = porf_ffi_value(((porf_ffi_ifn)fn)(PORF_FFI_ARGS), rt);
@@ -208,7 +208,7 @@ static u64 porf_ffi_cb_run(u32 slot, const u64 *ints, const f64 *floats) {
   static f64 porf_ffi_cbf##n(PORF_FFI_CB_PARAMS) { \
     const u64 ints[8] = { a0, a1, a2, a3, a4, a5, a6, a7 }; \
     const f64 floats[8] = { d0, d1, d2, d3, d4, d5, d6, d7 }; \
-    return porf_bits_to_f64_bits(porf_ffi_cb_run(0##n, ints, floats)); \
+    return porf_bits_to_f64(porf_ffi_cb_run(0##n, ints, floats)); \
   }
 #define PORF_FFI_CB8(b) PORF_FFI_CB(b##0) PORF_FFI_CB(b##1) PORF_FFI_CB(b##2) PORF_FFI_CB(b##3) PORF_FFI_CB(b##4) PORF_FFI_CB(b##5) PORF_FFI_CB(b##6) PORF_FFI_CB(b##7)
 PORF_FFI_CB8(0) PORF_FFI_CB8(1) PORF_FFI_CB8(2) PORF_FFI_CB8(3) PORF_FFI_CB8(4) PORF_FFI_CB8(5) PORF_FFI_CB8(6) PORF_FFI_CB8(7)
@@ -284,11 +284,11 @@ const wrap = (name, ptr, sig, compiled) => {
     const f = fn, s = sig;
     let out, status = 0;
     Porffor.c`{
-  const u64 sig = (u64)s.val;
-  if (f.val == 0) status = -1;
-    else if (sig & PORF_FFI_FLOATS) out = porf_ffi_call((u64)f.val, sig, (const jsval[8]){ a0, a1, a2, a3, a4, a5, a6, a7 });
-    else out = porf_ffi_call_ints((u64)f.val, sig, a0, a1, a2, a3, a4, a5, a6, a7);
-  if (out.type == PORF_FFI_BAD) status = out.val;
+  const u64 sig = (u64)${s}.val;
+  if (${f}.val == 0) ${status} = -1;
+    else if (sig & PORF_FFI_FLOATS) ${out} = porf_ffi_call((u64)${f}.val, sig, (const jsval[8]){ ${a0}, ${a1}, ${a2}, ${a3}, ${a4}, ${a5}, ${a6}, ${a7} });
+    else ${out} = porf_ffi_call_ints((u64)${f}.val, sig, ${a0}, ${a1}, ${a2}, ${a3}, ${a4}, ${a5}, ${a6}, ${a7});
+  if (${out}.type == PORF_FFI_BAD) ${status} = ${out}.val;
 }`;
     if (status !== 0) throw callError(status, sig);
     return out;
@@ -315,8 +315,8 @@ const dispatch = (slot, ...args) => {
 const callbackSlot = (lib, pointer) => {
   let slot = -1;
   Porffor.c`{
-  const u64 p = porf_ffi_u64(pointer.val);
-  for (i32 i = 0; i < PORF_FFI_CALLBACKS; i++) if ((u64)porf_ffi_cbs[0][i] == p || (u64)porf_ffi_cbs[1][i] == p) slot = i;
+  const u64 p = porf_ffi_u64(${pointer}.val);
+  for (i32 i = 0; i < PORF_FFI_CALLBACKS; i++) if ((u64)porf_ffi_cbs[0][i] == p || (u64)porf_ffi_cbs[1][i] == p) ${slot} = i;
 }`;
   if (slot === -1 || owners[slot] !== lib) throw invalid('Unknown callback pointer');
   return slot;
@@ -334,11 +334,11 @@ export class DynamicLibrary {
     if (path !== null && typeof path !== 'string') throw codedError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string or null');
     let handle = 0, err;
     Porffor.c`{
-  char *p = path.type == 0 || path.type == 7 ? NULL : porf_node_bytes(path, NULL);
+  char *p = ${path}.type == 0 || ${path}.type == 7 ? NULL : porf_node_bytes(${path}, NULL);
   void *h = dlopen(p, RTLD_LAZY);
   free(p);
-  if (h) handle = (f64)(u64)h;
-    else err = porf_node_cstr(dlerror());
+  if (h) ${handle} = (f64)(u64)h;
+    else ${err} = porf_node_cstr(dlerror());
 }`;
     if (handle === 0) throw callFailed(`dlopen failed: ${err}`);
     this.#handle = handle;
@@ -363,7 +363,7 @@ export class DynamicLibrary {
     this.#handle = 0;
     for (const x of this.#invalidators) x();
     for (let i = 0; i < 64; i++) if (owners[i] === this) callbacks[i] = owners[i] = undefined;
-    Porffor.c`dlclose((void*)(u64)handle.val);`;
+    Porffor.c`dlclose((void*)(u64)${handle}.val);`;
   }
 
   [Symbol.dispose]() {
@@ -378,12 +378,12 @@ export class DynamicLibrary {
 
     let ptr = 0, err;
     Porffor.c`{
-  char *n = porf_node_bytes(name, NULL);
+  char *n = porf_node_bytes(${name}, NULL);
   dlerror();
-  void *p = dlsym((void*)(u64)handle.val, n);
+  void *p = dlsym((void*)(u64)${handle}.val, n);
   free(n);
-  if (p) ptr = (f64)(u64)p;
-    else err = porf_node_cstr(dlerror());
+  if (p) ${ptr} = (f64)(u64)p;
+    else ${err} = porf_node_cstr(dlerror());
 }`;
     if (ptr === 0) throw callFailed(`dlsym failed: ${err}`);
     return this.#symbols[name] = BigInt(ptr);
@@ -431,9 +431,9 @@ export class DynamicLibrary {
 
     const d = dispatch;
     let ptr = 0;
-    Porffor.c`porf_ffi_dispatch = d;
-porf_ffi_cb_sigs[(i32)slot] = (u64)sig.val & (PORF_FFI_FLOATS - 1);
-ptr = (f64)(u64)porf_ffi_cbs[PORF_FFI_IS_FLOAT((u64)sig.val & 15)][(i32)slot];`;
+    Porffor.c`porf_ffi_dispatch = ${d};
+porf_ffi_cb_sigs[(i32)${slot}] = (u64)${sig}.val & (PORF_FFI_FLOATS - 1);
+${ptr} = (f64)(u64)porf_ffi_cbs[PORF_FFI_IS_FLOAT((u64)${sig}.val & 15)][(i32)${slot}];`;
     return BigInt(ptr);
   }
 
@@ -513,14 +513,14 @@ const load = (pointer, offset, type) => {
   checkPointer(pointer);
   let out;
   Porffor.c`{
-  const u8 *p = (const u8*)porf_ffi_u64(pointer.val) + (i64)offset.val;
-  const u32 t = (u32)type.val;
+  const u8 *p = (const u8*)porf_ffi_u64(${pointer}.val) + (i64)${offset}.val;
+  const u32 t = (u32)${type}.val;
   u64 r = 0;
   if (t == PORF_FFI_I8 || t == PORF_FFI_U8) r = *p;
     else if (t == PORF_FFI_I16 || t == PORF_FFI_U16) r = *(const u16*)p;
     else if (t == PORF_FFI_I32 || t == PORF_FFI_U32 || t == PORF_FFI_F32) r = *(const u32*)p;
     else memcpy(&r, p, 8);
-  out = porf_ffi_value(r, t);
+  ${out} = porf_ffi_value(r, t);
 }`;
   return out;
 };
@@ -529,11 +529,11 @@ const store = (pointer, offset, value, type) => {
   checkPointer(pointer);
   let ok = 0;
   Porffor.c`{
-  u8 *p = (u8*)porf_ffi_u64(pointer.val) + (i64)offset.val;
-  const u32 t = (u32)type.val;
+  u8 *p = (u8*)porf_ffi_u64(${pointer}.val) + (i64)${offset}.val;
+  const u32 t = (u32)${type}.val;
   u64 r = 0;
-  if (porf_ffi_arg(value, t, &r, NULL)) {
-    ok = 1;
+  if (porf_ffi_arg(${value}, t, &r, NULL)) {
+    ${ok} = 1;
     if (t == PORF_FFI_I8 || t == PORF_FFI_U8) *p = (u8)r;
       else if (t == PORF_FFI_I16 || t == PORF_FFI_U16) *(u16*)p = (u16)r;
       else if (t == PORF_FFI_I32 || t == PORF_FFI_U32 || t == PORF_FFI_F32) *(u32*)p = (u32)r;
@@ -569,8 +569,8 @@ export const toString = pointer => {
   checkPointer(pointer);
   let out = null;
   Porffor.c`{
-  const char *p = (const char*)porf_ffi_u64(pointer.val);
-  if (p) out = porf_node_cstr(p);
+  const char *p = (const char*)porf_ffi_u64(${pointer}.val);
+  if (p) ${out} = porf_node_cstr(p);
 }`;
   return out;
 };
@@ -578,7 +578,7 @@ export const toString = pointer => {
 const copyFrom = (pointer, length, copy, target) => {
   checkPointer(pointer);
   if (copy === false) throw callFailed('Zero-copy views of native memory are not supported');
-  Porffor.c`memcpy(porf_node_u8(target), (const void*)porf_ffi_u64(pointer.val), (size_t)length.val);`;
+  Porffor.c`memcpy(porf_node_u8(${target}), (const void*)porf_ffi_u64(${pointer}.val), (size_t)${length}.val);`;
   return target;
 };
 
@@ -590,9 +590,9 @@ export const getRawPointer = source => {
   let out = 0, ok = 0;
   Porffor.c`{
   u64 p = 0;
-  if (source.type != 67 && source.type != 195 && source.type != 0 && source.type != 7 && source.type != 4 && porf_ffi_arg(source, PORF_FFI_PTR, &p, NULL)) {
-    ok = 1;
-    out = (f64)p;
+  if (${source}.type != 67 && ${source}.type != 195 && ${source}.type != 0 && ${source}.type != 7 && ${source}.type != 4 && porf_ffi_arg(${source}, PORF_FFI_PTR, &p, NULL)) {
+    ${ok} = 1;
+    ${out} = (f64)p;
   }
 }`;
   if (!ok) throw codedError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "source" argument must be an instance of Buffer, ArrayBuffer, SharedArrayBuffer, or ArrayBufferView');
@@ -604,9 +604,9 @@ const exportBytes = (source, byteLength, pointer, length, terminator) => {
   if (length < byteLength + terminator) throw codedError(RangeError, 'ERR_OUT_OF_RANGE', `The value of "length" is out of range. It must be >= ${byteLength + terminator}. Received ${length}`);
   const from = getRawPointer(source);
   Porffor.c`{
-  u8 *p = (u8*)porf_ffi_u64(pointer.val);
-  memcpy(p, (const void*)porf_ffi_u64(from.val), (size_t)byteLength.val);
-  memset(p + (size_t)byteLength.val, 0, (size_t)terminator.val);
+  u8 *p = (u8*)porf_ffi_u64(${pointer}.val);
+  memcpy(p, (const void*)porf_ffi_u64(${from}.val), (size_t)${byteLength}.val);
+  memset(p + (size_t)${byteLength}.val, 0, (size_t)${terminator}.val);
 }`;
 };
 

@@ -8,11 +8,28 @@ import {
   errSocketClosed, errServerNotRunning, errServerAlreadyListen, errMissingArgs, errInvalidIpAddress, errInvalidArgType, errOutOfRange, validatePort,
   errSocketClosedBeforeConnection
 } from './internal/errors.js';
-import { validateNumber, validateInteger, validateString, validateFunction } from './internal/validators.js';
+import { validateNumber, validateInteger, validateInt32, validateString, validateFunction } from './internal/validators.js';
 import { isIP, isIPv4, isIPv6 } from './internal/ip.js';
+import { SocketAddress, BlockList } from './internal/blocklist.js';
 import * as uv from './internal/uv.js';
 
-export { isIP, isIPv4, isIPv6 };
+export { isIP, isIPv4, isIPv6, SocketAddress, BlockList };
+
+let autoSelectFamily = true, autoSelectFamilyAttemptTimeout = 500;
+
+export const getDefaultAutoSelectFamily = () => autoSelectFamily;
+
+export const setDefaultAutoSelectFamily = value => {
+  if (typeof value !== 'boolean') throw errInvalidArgType('value', 'boolean', value);
+  autoSelectFamily = value;
+};
+
+export const getDefaultAutoSelectFamilyAttemptTimeout = () => autoSelectFamilyAttemptTimeout;
+
+export const setDefaultAutoSelectFamilyAttemptTimeout = value => {
+  validateInt32(value, 'value', 1);
+  autoSelectFamilyAttemptTimeout = Math.max(value, 10);
+};
 
 // a uv handle whose events go to owner._onuv while it is owner's current (or closing) handle
 const openHandle = (owner, pipe) => {
@@ -179,14 +196,17 @@ const lookupAndConnect = (socket, options) => {
   }
 
   socket._host = host;
-  const family = options.family === 'IPv4' ? 4 : options.family === 'IPv6' ? 6 : options.family | 0;
+  const family = options.family === 'IPv4' ? 4 : options.family === 'IPv6' ? 6 : options.family;
   const lookup = options.lookup || dnsLookup;
-  lookup(host, { family, hints: options.hints || (family ? 0 : ADDRCONFIG), all: true }, (err, addresses) => {
+  const opts = { family, hints: options.hints || (family ? 0 : ADDRCONFIG) };
+  if (!family && !localAddress && (options.autoSelectFamily ?? autoSelectFamily)) opts.all = true;
+  lookup(host, opts, (err, addresses, resolvedFamily) => {
     if (!socket.connecting) return;
     if (err) {
       socket.emit('lookup', err, undefined, undefined, host);
       return nextTick(() => socket.destroy(err));
     }
+    if (!opts.all) addresses = [ { address: addresses, family: resolvedFamily } ];
     for (const { address, family } of addresses) socket.emit('lookup', null, address, family, host);
     const first = addresses[0];
     if (!isIP(first?.address)) return nextTick(() => socket.destroy(errInvalidIpAddress(first?.address)));
@@ -237,7 +257,7 @@ const connectAll = (socket, addresses, port, localAddress, localPort) => {
       socket._connectAttempt.timer = startTimeout(() => {
         errors.push(connectException(uv.ETIMEDOUT, address, port));
         if (socket.connecting) next();
-      }, 2500);
+      }, autoSelectFamilyAttemptTimeout);
     }
   };
   next();
@@ -617,4 +637,7 @@ Object.defineProperty(V, 'listening', {
 
 export const createServer = (options, listener) => new Server(options, listener);
 
-export default { Socket, Server, connect, createConnection, createServer, isIP, isIPv4, isIPv6 };
+export default {
+  Socket, Server, BlockList, SocketAddress, connect, createConnection, createServer, isIP, isIPv4, isIPv6, getDefaultAutoSelectFamily,
+  setDefaultAutoSelectFamily, getDefaultAutoSelectFamilyAttemptTimeout, setDefaultAutoSelectFamilyAttemptTimeout
+};

@@ -53,6 +53,9 @@ const isLoopScope = scope =>
   scope?.type === 'WhileStatement' ||
   scope?.type === 'DoWhileStatement';
 
+// evaluated again by a loop of the current function
+const inLoopHere = () => scopes.slice(scopes.lastFuncs.at(-1) + 1).some(isLoopScope);
+
 const bindingHasLoopScope = variable => {
   const funcInd = scopes.indexOf(variable.func);
   const scopeInd = scopes.indexOf(variable.scope);
@@ -88,6 +91,10 @@ const markWrite = node => {
     if (variable) {
       variable.node._writes = (variable.node._writes ?? 0) + 1;
       if (variable.node.type === 'FunctionDeclaration') variable.node._reassigned = true;
+      // write positions, and whether another function writes it (class fields run in their own)
+      const func = scopes[scopes.lastFuncs.at(-1)];
+      if (variable.func !== func || classFieldInitializerFunc === func || classStaticFunc === func) variable.node._foreignWrite = true;
+      (variable.node._writeAt ??= []).push(node.start);
     }
     return;
   }
@@ -321,11 +328,11 @@ const isBlockFunction = node => {
 const blockFunctionConflict = node => isBlockFunction(node) && lexicalConflict(node.id.name, scopes.lastFuncs.at(-1), scopes.length - 1);
 
 export const unknownValue = Symbol('Porffor.unknownValue');
-export const knownValue = (scope, node) => {
+export const knownValue = node => {
   if (!node) return undefined;
 
   if (node.type === 'Literal' && node.value !== undefined) return node.value;
-  if (node._resolvedVariable?.kind === 'const' && !node._tdz && node._resolvedVariable.node._declarator?.init) return knownValue(scope, node._resolvedVariable.node._declarator.init);
+  if (node._resolvedVariable?.kind === 'const' && !node._tdz && node._resolvedVariable.node._declarator?.init) return knownValue(node._resolvedVariable.node._declarator.init);
 
   if (node.type === 'TemplateLiteral') {
     let out = '';
@@ -334,7 +341,7 @@ export const knownValue = (scope, node) => {
       out += node.quasis[i].value.cooked;
 
       if (i < node.expressions.length) {
-        const value = knownValue(scope, node.expressions[i]);
+        const value = knownValue(node.expressions[i]);
         if (value === unknownValue) return unknownValue;
 
         out += String(value);
@@ -345,10 +352,10 @@ export const knownValue = (scope, node) => {
   }
 
   if (node.type === 'BinaryExpression') {
-    const left = knownValue(scope, node.left);
+    const left = knownValue(node.left);
     if (left === unknownValue) return unknownValue;
 
-    const right = knownValue(scope, node.right);
+    const right = knownValue(node.right);
     if (right === unknownValue) return unknownValue;
 
     switch (node.operator) {
@@ -365,7 +372,7 @@ export const knownValue = (scope, node) => {
 };
 
 const knownEvalSource = node => {
-  const value = knownValue(null, node);
+  const value = knownValue(node);
   return value === unknownValue ? null : String(value);
 };
 
@@ -429,8 +436,10 @@ const declVar = (name, kind, node) => {
       const existing = parent._variables[name];
       if (node?._writes && existing.node.type === 'Identifier' && !existing.node._declarator) node._skipVarUpdate = true;
       if (existing.node._param && node?.type === 'FunctionDeclaration') node._writes = existing.node._funcOverwrite = 1;
-      if (existing.node._writes) node._writes = 1;
-      existing.node = node;
+      if (existing.node._writes || (existing.node._declarator?.init && node?.type === 'FunctionDeclaration')) node._writes = 1;
+      // var f; after function f keeps the function
+      if (existing.node.type === 'FunctionDeclaration' && node?._declarator && !node._declarator.init) existing.node._writes = 1;
+        else existing.node = node;
       if (node && typeof node === 'object') node._variable = existing;
 
       if (existing.internalName) renameBindingNode(node, existing.internalName);
@@ -462,7 +471,7 @@ const declVar = (name, kind, node) => {
   const blockScoped = !globalThis.precompile && (kind === 'let' || kind === 'const') && name[0] !== '#' && node?.type !== 'FunctionDeclaration' && parent !== func && parent !== func.body;
   const internalName = evalScope ? `${evalScope._evalName}_${name}${id > 0 ? `#${id}` : ''}` :
     (id > 0 || shadowsOuterFuncBinding || blockScoped ? `${name}#${id}` : null);
-  const variable = { node, id, func, kind, scope: parent, internalName, inParams: paramDecl != null || paramTdz?.func === func, unit };
+  const variable = { node, id, func, kind, scope: parent, internalName, inParams: paramDecl != null || paramTdz?.func === func, unit, inEval };
   parent._variables[name] = variable;
   if (node && typeof node === 'object') node._variable = variable;
 
@@ -481,6 +490,11 @@ const declHome = node => {
 // hidden class bindings: home object, private names (#priv_), instance private methods (#privfn_), decorations (#decorations_)
 const declClass = node => {
   declHome(node);
+  // static arrows' this is the decorated class, the home stays the original for super
+  if (node.decorators?.length) {
+    node._staticThis = { type: 'Identifier', name: `#static_${unitTag()}${node.start}`, _binding: true, _writes: 1 };
+    declVar(node._staticThis.name, 'let', node._staticThis);
+  }
   node._privates = Object.create(null);
   const hidden = name => {
     const x = { type: 'Identifier', name, _binding: true, _writes: 1 };
@@ -602,16 +616,18 @@ const analyze = (node, strict = false) => {
       break;
 
     case 'ClassDeclaration':
+      if (inLoopHere()) node._inLoop = true;
       if (node.id?.name) {
         node.id._binding = true;
         declVar(node.id.name, 'let', node);
         // decorators may replace the class
-        if (node.decorators.length > 0) node._writes = (node._writes ?? 0) + 1;
+        if (node.decorators.length > 0 || node._inLoop) node._writes = (node._writes ?? 0) + 1;
       }
       declClass(node);
       break;
 
     case 'ClassExpression':
+      if (inLoopHere()) node._inLoop = true;
       declClass(node);
       // the scope only holds the class's name
       if (node.id?.name) {
@@ -626,7 +642,7 @@ const analyze = (node, strict = false) => {
       for (const x of node.properties) {
         if (!x.method && x.kind !== 'get' && x.kind !== 'set') continue;
         x.value._homeOwner = node;
-        node._home ?? declHome(node);
+        if (node._home == null) declHome(node);
       }
       break;
 
@@ -795,7 +811,7 @@ const annotate = (node, parent = null, key = null) => {
 
     case 'TaggedTemplateExpression':
       // raw c writes locals as f64s
-      if (node.tag.name === '__Porffor_c') for (const quasi of node.quasi.quasis) for (const name of quasi.value.raw.match(/[A-Za-z_$][\w$]*/g) ?? []) {
+      if (node.tag.name === '__Porffor_c') for (const { name } of node.quasi.expressions) {
         const variable = resolveVariable(name);
         if (variable) variable.node._storageInt = false;
       }
@@ -881,6 +897,8 @@ const annotate = (node, parent = null, key = null) => {
         if (variable.func && variable.scope?.type !== 'ClassExpression') {
           if (classFieldInitializerFunc === currentFunc && variable.func === currentFunc && variable.scope?.type !== 'Program') {
             node._closureFunc = variable.func;
+            // each class in a loop keeps its iteration's binding
+            if (variable.kind !== 'var' && bindingHasLoopScope(variable)) node._perIteration = { func: variable.func, kind: variable.kind, node: variable.node, perIteration: true };
 
             variable.func._capturedVars ??= Object.create(null);
             variable.func._capturedVars[node.name] = {
@@ -948,7 +966,7 @@ const annotate = (node, parent = null, key = null) => {
       // arrows in static initializers see the class
       const func = thisFunc(currentFunc);
       if (classStaticFunc && currentFunc.type === 'ArrowFunctionExpression' && !func) {
-        node._classThis = { type: 'Identifier', name: `#home_${unitTag()}${classStack.at(-1).start}` };
+        node._classThis = { type: 'Identifier', name: (classStack.at(-1)._staticThis ?? classStack.at(-1)._home).name };
         annotate(node._classThis, node, '_classThis');
         break;
       }
@@ -992,6 +1010,8 @@ const annotate = (node, parent = null, key = null) => {
 
     case 'ClassDeclaration':
     case 'ClassExpression': {
+      // a new class per instance, like in a loop
+      if (node.type === 'ClassExpression' && classFieldInitializerFunc && classFieldInitializerFunc === scopes[scopes.lastFuncs.at(-1)]) node._inLoop = true;
       // the class binding is uninitialized while the heritage evaluates
       const previous = heritage;
       heritage = { cls: node, func: scopes[scopes.lastFuncs.at(-1)] };
@@ -1120,6 +1140,8 @@ const annotate = (node, parent = null, key = null) => {
 
   for (const x in node) {
     if (x[0] === '_' || x === 'label') continue;
+    // a method's own name is not a reference
+    if (x === 'key' && node.type === 'MethodDefinition' && !node.computed) continue;
     const value = node[x];
     if (value != null && typeof value === 'object') {
       if (Array.isArray(value)) {

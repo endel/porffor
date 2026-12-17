@@ -1,5 +1,4 @@
 // @porf --closures
-import type {} from './porffor.d.ts';
 
 // regexp engine v2: pattern -> ast -> analyze -> bytecode -> backtracking interpreter
 //
@@ -103,6 +102,10 @@ let __Porffor_regex_ucdFoldDec: any = 0; // decoded runs of 4 i32: start, count,
 let __Porffor_regex_ucdFoldN: i32 = 0;
 let __Porffor_regex_ucdCanonDec: any = 0;
 let __Porffor_regex_ucdCanonN: i32 = 0;
+let __Porffor_regex_ucdUpperDec: any = 0;
+let __Porffor_regex_ucdUpperN: i32 = 0;
+let __Porffor_regex_ucdLowerDec: any = 0;
+let __Porffor_regex_ucdLowerN: i32 = 0;
 
 let __Porffor_regex_vPos: i32 = 0;
 
@@ -152,14 +155,8 @@ export const __Porffor_regex_ucdInitGc = (): void => {
   __Porffor_regex_ucdGcN = n;
 };
 
-export const __Porffor_regex_ucdInitMap = (which: i32): void => {
-  // which: 0 = iu fold, 1 = non-u canon
-  if (which == 0 ? __Porffor_regex_ucdFoldDec != 0 : __Porffor_regex_ucdCanonDec != 0) return;
-  const data: i32 = (which == 0 ? Porffor.IR.ptr(__Porffor_regex_ucdFold()) : Porffor.IR.ptr(__Porffor_regex_ucdCanon())) + 4;
-  __Porffor_regex_vPos = 0;
-  const n: i32 = __Porffor_regex_varint(data);
-  const dec: any = __Porffor_regex_alloc(n * 16);
-  const base: i32 = Porffor.IR.ptr(dec);
+// n varint runs (gap from last start, count*2 + stride-1, zigzag delta) from vPos into runs of 4 i32: start, count, stride, delta
+export const __Porffor_regex_ucdDecodeRuns = (data: i32, base: i32, n: i32): void => {
   let start: i32 = 0;
   for (let i: i32 = 0; i < n; i++) {
     start += __Porffor_regex_varint(data);
@@ -171,21 +168,40 @@ export const __Porffor_regex_ucdInitMap = (which: i32): void => {
     Porffor.IR.storeI32(base + i * 16, 8, (cs & 1) + 1); // stride
     Porffor.IR.storeI32(base + i * 16, 12, delta);
   }
+};
+
+export const __Porffor_regex_ucdInitMap = (which: i32): void => {
+  // which: 0 = iu fold, 1 = non-u canon, 2 = toUpperCase, 3 = toLowerCase
+  if ((which == 0 ? __Porffor_regex_ucdFoldDec : which == 1 ? __Porffor_regex_ucdCanonDec : which == 2 ? __Porffor_regex_ucdUpperDec : __Porffor_regex_ucdLowerDec) != 0) return;
+  const data: i32 = Porffor.IR.ptr(which == 0 ? __Porffor_regex_ucdFold() : which == 1 ? __Porffor_regex_ucdCanon() : which == 2 ? __Porffor_regex_ucdUpper() : __Porffor_regex_ucdLower()) + 4;
+  __Porffor_regex_vPos = 0;
+  const n: i32 = __Porffor_regex_varint(data);
+  const dec: any = __Porffor_regex_alloc(n * 16);
+  __Porffor_regex_ucdDecodeRuns(data, Porffor.IR.ptr(dec), n);
   if (which == 0) {
     __Porffor_regex_ucdFoldDec = dec;
     __Porffor_regex_ucdFoldN = n;
-  } else {
+  } else if (which == 1) {
     __Porffor_regex_ucdCanonDec = dec;
     __Porffor_regex_ucdCanonN = n;
+  } else if (which == 2) {
+    __Porffor_regex_ucdUpperDec = dec;
+    __Porffor_regex_ucdUpperN = n;
+  } else {
+    __Porffor_regex_ucdLowerDec = dec;
+    __Porffor_regex_ucdLowerN = n;
   }
 };
 
 export const __Porffor_regex_mapCp = (which: i32, cp: i32): i32 => {
-  // map cp through fold (0) or non-u canon (1) runs, unmapped cps come back unchanged
+  // map cp through fold (0), non-u canon (1), upper (2) or lower (3) runs, multi-cp case mappings come back above 0x10ffff
   __Porffor_regex_ucdInitMap(which);
-  const dec: any = which == 0 ? __Porffor_regex_ucdFoldDec : __Porffor_regex_ucdCanonDec;
-  const n: i32 = which == 0 ? __Porffor_regex_ucdFoldN : __Porffor_regex_ucdCanonN;
-  const base: i32 = Porffor.IR.ptr(dec);
+  const dec: any = which == 0 ? __Porffor_regex_ucdFoldDec : which == 1 ? __Porffor_regex_ucdCanonDec : which == 2 ? __Porffor_regex_ucdUpperDec : __Porffor_regex_ucdLowerDec;
+  return __Porffor_regex_runsMap(Porffor.IR.ptr(dec), which == 0 ? __Porffor_regex_ucdFoldN : which == 1 ? __Porffor_regex_ucdCanonN : which == 2 ? __Porffor_regex_ucdUpperN : __Porffor_regex_ucdLowerN, cp);
+};
+
+// cp through n decoded runs at base, unmapped cps come back unchanged
+export const __Porffor_regex_runsMap = (base: i32, n: i32, cp: i32): i32 => {
   let lo: i32 = 0;
   let hi: i32 = n - 1;
   while (lo < hi) {
@@ -201,6 +217,38 @@ export const __Porffor_regex_mapCp = (which: i32, cp: i32): i32 => {
   if (off % stride != 0) return cp;
   if (off / stride >= count) return cp;
   return cp + Porffor.IR.loadI32(base + lo * 16, 12);
+};
+
+// write cp's multi-cp case mapping at out, returns its utf-16 length
+export const __Porffor_regex_caseSpecial = (upper: boolean, cp: i32, out: i32): i32 => {
+  // n cps, then their mappings 3 units each, 0 padded
+  const data: i32 = Porffor.IR.ptr(upper ? __Porffor_regex_ucdUpperSpecial() : __Porffor_regex_ucdLowerSpecial());
+  const n: i32 = Porffor.IR.loadI32(data, 0) >> 2;
+  for (let i: i32 = 0; i < n; i++) if (Porffor.IR.loadU16(data + i * 2, 4) == cp) {
+    let k: i32 = 0;
+    for (; k < 3; k++) {
+      const x: i32 = Porffor.IR.loadU16(data + (n + i * 3 + k) * 2, 4);
+      if (x == 0) break;
+      Porffor.IR.storeU16(out + k * 2, 0, x);
+    }
+    return k;
+  }
+  return 0;
+};
+
+// is cp in the varint ranges at data (count, then gap from the last end + 1 and length per range)
+export const __Porffor_regex_inRanges = (data: i32, cp: i32): boolean => {
+  __Porffor_regex_vPos = 0;
+  const n: i32 = __Porffor_regex_varint(data);
+  let last: i32 = 0;
+  for (let i: i32 = 0; i < n; i++) {
+    const lo: i32 = last + __Porffor_regex_varint(data);
+    const hi: i32 = lo + __Porffor_regex_varint(data);
+    if (cp < lo) return false;
+    if (cp <= hi) return true;
+    last = hi + 1;
+  }
+  return false;
 };
 
 // ranges arena: i32 (lo, hi) pairs, stack discipline: callers remember rangesTop and pass (start, count)
@@ -349,7 +397,6 @@ export const __Porffor_regex_rangesFromProp = (propIdx: i32): i32 => {
 
   const p1Start: i32 = __Porffor_regex_rangesTop;
   const p1Count: i32 = __Porffor_regex_rangesIntersect(baseStart, baseCount, xorCompStart, xorCompCount);
-  const p2Start: i32 = __Porffor_regex_rangesTop;
   const p2Count: i32 = __Porffor_regex_rangesIntersect(xorStart, nR, baseCompStart, baseCompCount);
 
   // compact both halves down to xorStart and normalize
@@ -378,7 +425,10 @@ export const __Porffor_regex_rangesFromScript = (idx: i32, ext: boolean): i32 =>
   __Porffor_regex_vPos = 0;
   const nSets: i32 = __Porffor_regex_varint(xdata);
   const setsPos: i32 = __Porffor_regex_vPos;
-  for (let i: i32 = 0; i < nSets; i++) __Porffor_regex_vPos += __Porffor_regex_varint(xdata);
+  for (let i: i32 = 0; i < nSets; i++) {
+    const len: i32 = __Porffor_regex_varint(xdata);
+    __Porffor_regex_vPos += len;
+  }
   const nRuns: i32 = __Porffor_regex_varint(xdata);
   const runsPos: i32 = __Porffor_regex_vPos;
 
@@ -409,7 +459,10 @@ export const __Porffor_regex_rangesFromScript = (idx: i32, ext: boolean): i32 =>
     const runPos: i32 = __Porffor_regex_vPos;
 
     __Porffor_regex_vPos = setsPos;
-    for (let s: i32 = 0; s < set; s++) __Porffor_regex_vPos += __Porffor_regex_varint(xdata);
+    for (let s: i32 = 0; s < set; s++) {
+      const len: i32 = __Porffor_regex_varint(xdata);
+      __Porffor_regex_vPos += len;
+    }
     const len: i32 = __Porffor_regex_varint(xdata);
     for (let k: i32 = 0; k < len; k++) {
       if (Porffor.IR.loadU8(xdata + __Porffor_regex_vPos + k, 0) == idx) {
@@ -3459,8 +3512,6 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
       if (exhausted) return -1;
     }
   }
-
-  return -1;
 };
 
 export const __Porffor_regex_inputSubstring = (input: bytestring|string, inputType: i32, start: i32, end: i32): bytestring|string => {
@@ -3990,26 +4041,25 @@ export const __Porffor_regex_origFlags = (R: any): bytestring => {
 };
 
 export const __RegExp_prototype_flags$get = function (this: any) {
-  const R: any = this;
-  if (!Porffor.object.isObject(R)) throw new TypeError('RegExp.prototype.flags getter called on non-object');
+  if (!Porffor.object.isObject(this)) throw new TypeError('RegExp.prototype.flags getter called on non-object');
 
-  if (Porffor.type(R) == Porffor.TYPES.regexp) {
-    const own: any = __Porffor_object_underlyingIfAny(R);
-    if (Porffor.IR.ptr(own) == 0) return __Porffor_regex_origFlags(R);
-    if (Porffor.IR.loadU16(own, 0) == 0) return __Porffor_regex_origFlags(R);
+  if (Porffor.type(this) == Porffor.TYPES.regexp) {
+    const own: any = __Porffor_object_underlyingIfAny(this);
+    if (Porffor.IR.ptr(own) == 0) return __Porffor_regex_origFlags(this);
+    if (Porffor.IR.loadU16(own, 0) == 0) return __Porffor_regex_origFlags(this);
   }
 
   const result: bytestring = Porffor.malloc(16);
   Porffor.IR.storeI32(result, 0, 0);
 
-  if (!!__Porffor_regex_getData(R, 'hasIndices')) Porffor.bytestring.appendChar(result, 0x64);
-  if (!!__Porffor_regex_getData(R, 'global')) Porffor.bytestring.appendChar(result, 0x67);
-  if (!!__Porffor_regex_getData(R, 'ignoreCase')) Porffor.bytestring.appendChar(result, 0x69);
-  if (!!__Porffor_regex_getData(R, 'multiline')) Porffor.bytestring.appendChar(result, 0x6d);
-  if (!!__Porffor_regex_getData(R, 'dotAll')) Porffor.bytestring.appendChar(result, 0x73);
-  if (!!__Porffor_regex_getData(R, 'unicode')) Porffor.bytestring.appendChar(result, 0x75);
-  if (!!__Porffor_regex_getData(R, 'unicodeSets')) Porffor.bytestring.appendChar(result, 0x76);
-  if (!!__Porffor_regex_getData(R, 'sticky')) Porffor.bytestring.appendChar(result, 0x79);
+  if (__Porffor_regex_getData(this, 'hasIndices')) Porffor.bytestring.appendChar(result, 0x64);
+  if (__Porffor_regex_getData(this, 'global')) Porffor.bytestring.appendChar(result, 0x67);
+  if (__Porffor_regex_getData(this, 'ignoreCase')) Porffor.bytestring.appendChar(result, 0x69);
+  if (__Porffor_regex_getData(this, 'multiline')) Porffor.bytestring.appendChar(result, 0x6d);
+  if (__Porffor_regex_getData(this, 'dotAll')) Porffor.bytestring.appendChar(result, 0x73);
+  if (__Porffor_regex_getData(this, 'unicode')) Porffor.bytestring.appendChar(result, 0x75);
+  if (__Porffor_regex_getData(this, 'unicodeSets')) Porffor.bytestring.appendChar(result, 0x76);
+  if (__Porffor_regex_getData(this, 'sticky')) Porffor.bytestring.appendChar(result, 0x79);
   return result;
 };
 
@@ -4325,35 +4375,33 @@ export const __Porffor_regex_match = (regexp: any, input: any) => {
 };
 
 export const __RegExp_prototype_Symbol_match = function (this: any, string: any) {
-  const rx: any = this;
-  __Porffor_regex_requireObject(rx);
+  __Porffor_regex_requireObject(this);
   const s: any = ecma262.ToString(string);
-  if (__Porffor_regex_pristine(rx)) return __Porffor_regex_match(rx, s);
+  if (__Porffor_regex_pristine(this)) return __Porffor_regex_match(this, s);
 
-  const flags: any = ecma262.ToString(__Porffor_regex_getData(rx, 'flags'));
-  if (!__Porffor_regex_flagIn(flags, 103)) return __Porffor_regex_specExec(rx, s); // g
+  const flags: any = ecma262.ToString(__Porffor_regex_getData(this, 'flags'));
+  if (!__Porffor_regex_flagIn(flags, 103)) return __Porffor_regex_specExec(this, s); // g
   const fullUnicode: boolean = __Porffor_regex_flagIn(flags, 117) || __Porffor_regex_flagIn(flags, 118);
-  __Porffor_regex_liSet(rx, 0);
+  __Porffor_regex_liSet(this, 0);
   const out: any[] = Porffor.array.new(4);
   while (true) {
-    const result: any = __Porffor_regex_specExec(rx, s);
+    const result: any = __Porffor_regex_specExec(this, s);
     if (result === null) break;
     const matchStr: any = ecma262.ToString(__Porffor_regex_getIdx(result, 0));
     Porffor.array.fastPush(out, matchStr);
-    if (matchStr.length == 0) __Porffor_regex_liSet(rx, __Porffor_regex_advance(s, ecma262.ToLength(__Porffor_regex_liGet(rx)), fullUnicode));
+    if (matchStr.length == 0) __Porffor_regex_liSet(this, __Porffor_regex_advance(s, ecma262.ToLength(__Porffor_regex_liGet(this)), fullUnicode));
   }
   if (out.length == 0) return null;
   return out;
 };
 
 export const __RegExp_prototype_Symbol_matchAll = function (this: any, string: any): __Porffor_RegExpStringIterator {
-  const r: any = this;
-  __Porffor_regex_requireObject(r);
+  __Porffor_regex_requireObject(this);
   const s: any = ecma262.ToString(string);
-  const c: any = __Porffor_regex_species(r);
-  const flags: any = ecma262.ToString(__Porffor_regex_getData(r, 'flags'));
-  const matcher: any = __Porffor_regex_speciesNew(c, r, flags);
-  __Porffor_regex_liSet(matcher, ecma262.ToLength(__Porffor_regex_liGet(r)));
+  const c: any = __Porffor_regex_species(this);
+  const flags: any = ecma262.ToString(__Porffor_regex_getData(this, 'flags'));
+  const matcher: any = __Porffor_regex_speciesNew(c, this, flags);
+  __Porffor_regex_liSet(matcher, ecma262.ToLength(__Porffor_regex_liGet(this)));
 
   // %RegExpStringIterator%: [matcher, string, global, fullUnicode, done]
   const rec: any[] = Porffor.array.new(5);
@@ -4398,15 +4446,14 @@ export const __Porffor_regex_search = (regexp: any, input: any) => {
 };
 
 export const __RegExp_prototype_Symbol_search = function (this: any, string: any) {
-  const rx: any = this;
-  __Porffor_regex_requireObject(rx);
+  __Porffor_regex_requireObject(this);
   const s: any = ecma262.ToString(string);
-  if (__Porffor_regex_pristine(rx)) return __Porffor_regex_search(rx, s);
+  if (__Porffor_regex_pristine(this)) return __Porffor_regex_search(this, s);
 
-  const previousLastIndex: any = __Porffor_regex_liGet(rx);
-  if (!__Object_is(previousLastIndex, 0)) __Porffor_regex_liSet(rx, 0);
-  const result: any = __Porffor_regex_specExec(rx, s);
-  if (!__Object_is(__Porffor_regex_liGet(rx), previousLastIndex)) __Porffor_regex_liSet(rx, previousLastIndex);
+  const previousLastIndex: any = __Porffor_regex_liGet(this);
+  if (!__Object_is(previousLastIndex, 0)) __Porffor_regex_liSet(this, 0);
+  const result: any = __Porffor_regex_specExec(this, s);
+  if (!__Object_is(__Porffor_regex_liGet(this), previousLastIndex)) __Porffor_regex_liSet(this, previousLastIndex);
   if (result === null) return -1;
   return Porffor.object.get(result, 'index');
 };
@@ -4537,8 +4584,8 @@ export const __Porffor_regex_replacePlain = (searchValue: any, str: any, repl: a
       Porffor.IR.copy(buf + 4 + bufLen, Porffor.IR.ptr(repl) + 4, replLen);
       bufLen += replLen;
     } else {
-      out = __Porffor_strcat(out, __Porffor_regex_inputSubstring(str, strType, appendIndex, matchIndex));
-      out = __Porffor_strcat(out, repl);
+      out = __Porffor_strappend(out, __Porffor_regex_inputSubstring(str, strType, appendIndex, matchIndex));
+      out = __Porffor_strappend(out, repl);
     }
 
     appendIndex = matchEnd;
@@ -4555,7 +4602,7 @@ export const __Porffor_regex_replacePlain = (searchValue: any, str: any, repl: a
 
   if (global) Porffor.IR.storeI32(searchValue, 8, 0);
   if (!matched) return str;
-  if (!bytes) return __Porffor_strcat(out, __Porffor_regex_inputSubstring(str, strType, appendIndex, thisLen));
+  if (!bytes) return __Porffor_strseal(__Porffor_strappend(out, __Porffor_regex_inputSubstring(str, strType, appendIndex, thisLen)));
 
   const tailLen: i32 = thisLen - appendIndex;
   if (bufLen + tailLen > cap) {
@@ -4571,38 +4618,37 @@ export const __Porffor_regex_replacePlain = (searchValue: any, str: any, repl: a
 };
 
 export const __RegExp_prototype_Symbol_replace = function (this: any, string: any, replaceValue: any) {
-  const rx: any = this;
-  __Porffor_regex_requireObject(rx);
+  __Porffor_regex_requireObject(this);
   const s: any = ecma262.ToString(string);
   const sType: i32 = Porffor.type(s);
   const lengthS: i32 = s.length;
   const functional: boolean = Porffor.type(replaceValue) == Porffor.TYPES.function;
   if (!functional) replaceValue = ecma262.ToString(replaceValue);
 
-  const pristine: boolean = __Porffor_regex_pristine(rx);
-  if (pristine && !functional && __Porffor_regex_flagIn(replaceValue, 36) == false) return __Porffor_regex_replacePlain(rx, s, replaceValue);
+  const pristine: boolean = __Porffor_regex_pristine(this);
+  if (pristine && !functional && __Porffor_regex_flagIn(replaceValue, 36) == false) return __Porffor_regex_replacePlain(this, s, replaceValue);
 
   let global: boolean = false;
   let fullUnicode: boolean = false;
   if (pristine) {
-    const iflags: i32 = Porffor.IR.loadU16(rx, 4);
+    const iflags: i32 = Porffor.IR.loadU16(this, 4);
     global = (iflags & 0b00000001) != 0;
     fullUnicode = (iflags & 0b10010000) != 0;
   } else {
-    const flags: any = ecma262.ToString(__Porffor_regex_getData(rx, 'flags'));
+    const flags: any = ecma262.ToString(__Porffor_regex_getData(this, 'flags'));
     global = __Porffor_regex_flagIn(flags, 103);
     if (global) fullUnicode = __Porffor_regex_flagIn(flags, 117) || __Porffor_regex_flagIn(flags, 118);
   }
-  if (global) __Porffor_regex_liSet(rx, 0);
+  if (global) __Porffor_regex_liSet(this, 0);
 
   const results: any[] = Porffor.array.new(4);
   while (true) {
-    const result: any = pristine ? __Porffor_regex_interpret(rx, s, 0) : __Porffor_regex_specExec(rx, s);
+    const result: any = pristine ? __Porffor_regex_interpret(this, s, 0) : __Porffor_regex_specExec(this, s);
     if (result === null) break;
     Porffor.array.fastPush(results, result);
     if (!global) break;
     const matchStr: any = ecma262.ToString(__Porffor_regex_getIdx(result, 0));
-    if (matchStr.length == 0) __Porffor_regex_liSet(rx, __Porffor_regex_advance(s, ecma262.ToLength(__Porffor_regex_liGet(rx)), fullUnicode));
+    if (matchStr.length == 0) __Porffor_regex_liSet(this, __Porffor_regex_advance(s, ecma262.ToLength(__Porffor_regex_liGet(this)), fullUnicode));
   }
 
   let acc: any = '';
@@ -4641,37 +4687,36 @@ export const __RegExp_prototype_Symbol_replace = function (this: any, string: an
     }
 
     if (position >= nextPos) {
-      acc = __Porffor_strcat(__Porffor_strcat(acc, __Porffor_regex_inputSubstring(s, sType, nextPos, position)), replacement);
+      acc = __Porffor_strappend(__Porffor_strappend(acc, __Porffor_regex_inputSubstring(s, sType, nextPos, position)), replacement);
       nextPos = position + matched.length;
     }
   }
 
   if (nResults == 0) return s;
-  if (nextPos >= lengthS) return acc;
-  return __Porffor_strcat(acc, __Porffor_regex_inputSubstring(s, sType, nextPos, lengthS));
+  if (nextPos < lengthS) acc = __Porffor_strappend(acc, __Porffor_regex_inputSubstring(s, sType, nextPos, lengthS));
+  return __Porffor_strseal(acc);
 };
 
 export const __RegExp_prototype_Symbol_split = function (this: any, string: any, limit: any) {
-  const rx: any = this;
-  __Porffor_regex_requireObject(rx);
+  __Porffor_regex_requireObject(this);
   const s: any = ecma262.ToString(string);
-  const c: any = __Porffor_regex_species(rx);
+  const c: any = __Porffor_regex_species(this);
 
   // pristine non-sticky regexp: scan forward with the engine instead of a sticky splitter copy
-  if (c === RegExp && __Porffor_regex_pristine(rx) && (Porffor.IR.loadU16(rx, 4) & 0b00100000) == 0) {
+  if (c === RegExp && __Porffor_regex_pristine(this) && (Porffor.IR.loadU16(this, 4) & 0b00100000) == 0) {
     const lim: number = __Porffor_regex_splitLimit(limit);
     const out: any[] = Porffor.array.new(4);
     if (lim == 0) return out;
-    const lastIndex: i32 = Porffor.IR.loadI32(rx, 8);
-    __Porffor_string_splitRegex(s, rx, lim, out);
-    Porffor.IR.storeI32(rx, 8, lastIndex);
+    const lastIndex: i32 = Porffor.IR.loadI32(this, 8);
+    __Porffor_string_splitRegex(s, this, lim, out);
+    Porffor.IR.storeI32(this, 8, lastIndex);
     return out;
   }
 
-  const flags: any = ecma262.ToString(__Porffor_regex_getData(rx, 'flags'));
+  const flags: any = ecma262.ToString(__Porffor_regex_getData(this, 'flags'));
   const unicodeMatching: boolean = __Porffor_regex_flagIn(flags, 117) || __Porffor_regex_flagIn(flags, 118);
   const newFlags: any = __Porffor_regex_flagIn(flags, 121) ? flags : __Porffor_strcat(flags, 'y');
-  const splitter: any = __Porffor_regex_speciesNew(c, rx, newFlags);
+  const splitter: any = __Porffor_regex_speciesNew(c, this, newFlags);
 
   const out: any[] = Porffor.array.new(4);
   const lim: number = __Porffor_regex_splitLimit(limit);

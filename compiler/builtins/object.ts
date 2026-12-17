@@ -1,5 +1,3 @@
-import type {} from './porffor.d.ts';
-
 export const Object = function (value: any): any {
   if (value == null) {
     // if nullish, return new empty object
@@ -59,7 +57,6 @@ export const __Porffor_object_ownKeys = (_obj: any, kind: i32): any[] => {
   const denseLen: i32 = indicesLen;
 
   const obj: any = __Porffor_object_underlying(_obj);
-  let stringsStart: i32 = 0;
   if (Porffor.type(obj) == Porffor.TYPES.object) {
     const size: i32 = Porffor.IR.loadU16(obj, 0);
 
@@ -619,9 +616,9 @@ export const __Object_defineProperty = (target: any, prop: any, desc: any): any 
 
   let flags: i32 = 0b0000;
   if (accessor) flags |= 0b0001;
-  if (!!configurable) flags |= 0b0010;
-  if (!!enumerable) flags |= 0b0100;
-  if (!!writable) flags |= 0b1000;
+  if (configurable) flags |= 0b0010;
+  if (enumerable) flags |= 0b0100;
+  if (writable) flags |= 0b1000;
 
   if (arrayIndex != -1) if (Porffor.fastAnd(!accessor, flags == 0b1110)) {
     // a default data property is kept as a dense element
@@ -816,7 +813,7 @@ export const __Object_prototype_toString = function (this: any) {
   const t: i32 = Porffor.type(this);
   let builtinTag: any = 'Object';
   if (__Array_isArray(this)) builtinTag = 'Array';
-    else if (t == Porffor.TYPES.function) builtinTag = 'Function';
+    else if (t == Porffor.TYPES.function) builtinTag = __Porffor_funcLut_coroKind(this) == 1 ? 'AsyncFunction' : 'Function';
     else if (Porffor.fastAnd(t >= Porffor.TYPES.error, t <= Porffor.TYPES.suppressederror)) builtinTag = 'Error';
     else if (Porffor.fastOr(t == Porffor.TYPES.boolean, t == Porffor.TYPES.booleanobject)) builtinTag = 'Boolean';
     else if (Porffor.fastOr(t == Porffor.TYPES.number, t == Porffor.TYPES.numberobject)) builtinTag = 'Number';

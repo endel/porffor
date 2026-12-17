@@ -2,15 +2,15 @@ import './c-helpers.js';
 import process from './process.js';
 import { dirname, basename, resolve as resolvePath, join, normalize, isAbsolute } from './path.js';
 import { URL, fileURLToPath, pathToFileURL } from './url.js';
-import { codedError } from './internal/errors.js';
+import { codedError, errMissingArgs } from './internal/errors.js';
 
 // 0 file, 1 directory, -2 missing, like node's internalModuleStat
 const nativeStat = path => {
   let out = 0;
   Porffor.c`{
-  char *p = porf_node_bytes(path, NULL);
+  char *p = porf_node_bytes(${path}, NULL);
   struct stat st;
-  out = stat(p, &st) != 0 ? -2 : S_ISDIR(st.st_mode) ? 1 : 0;
+  ${out} = stat(p, &st) != 0 ? -2 : S_ISDIR(st.st_mode) ? 1 : 0;
   free(p);
 }`;
   return out;
@@ -19,14 +19,14 @@ const nativeStat = path => {
 const nativeRead = path => {
   let out;
   Porffor.c`{
-  char *p = porf_node_bytes(path, NULL);
+  char *p = porf_node_bytes(${path}, NULL);
   FILE *f = fopen(p, "rb");
   free(p);
   if (f) {
     size_t n;
     char *buf = porf_node_slurp(f, &n);
     fclose(f);
-    out = porf_node_str(buf, n);
+    ${out} = porf_node_str(buf, n);
     free(buf);
   }
 }`;
@@ -36,9 +36,9 @@ const nativeRead = path => {
 const nativeRealpath = path => {
   let out = path;
   Porffor.c`{
-  char *p = porf_node_bytes(path, NULL), *r = realpath(p, NULL);
+  char *p = porf_node_bytes(${path}, NULL), *r = realpath(p, NULL);
   if (r) {
-    out = porf_node_cstr(r);
+    ${out} = porf_node_cstr(r);
     free(r);
   }
   free(p);
@@ -466,6 +466,22 @@ export const importResolve = (parentFile, specifier) => {
   if (nativeStat(file) !== 0) throw codedError(Error, 'ERR_MODULE_NOT_FOUND', `Cannot find module '${file}' imported from ${parentFile}`);
   return nativeRealpath(file);
 };
+
+export const findPackageJSON = (...args) => {
+  if (args.length === 0) throw errMissingArgs('specifier');
+  const specifier = `${args[0]}`, base = args[1] ?? 'data:';
+  const parentURL = typeof base === 'string' && isAbsolute(base) ? pathToFileURL(base).href : `${base}`;
+  if (specifier !== '' && specifier[0] !== '.' && specifier[0] !== '/' && !URL.canParse(specifier)) {
+    const name = /^((?:@[^/\\%]+\/)?[^./\\%][^/\\%]*)/.exec(specifier)?.[1];
+    for (const nm of Module._nodeModulePaths(fileURLToPath(new URL('.', parentURL)))) {
+      if (nativeStat(`${nm}/${name}/package.json`) === 0) return `${nm}/${name}/package.json`;
+    }
+    throw codedError(Error, 'ERR_MODULE_NOT_FOUND', `Cannot find package '${name}' imported from ${fileURLToPath(parentURL)}`);
+  }
+  const target = fileURLToPath(new URL(specifier, parentURL));
+  return nearestPackage(target.slice(0, target.lastIndexOf('/')))?.path;
+};
+Module.findPackageJSON = findPackageJSON;
 
 export const createRequire = Module.createRequire;
 export default Module;

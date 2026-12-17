@@ -1,5 +1,4 @@
 // @porf --closures
-import type {} from './porffor.d.ts';
 
 // generators are stackless coroutines (runtime in render.js): yield/await suspend, the
 // generator value is the coroutine handle. C owns only the mechanism (Porffor.coroutine.*),
@@ -454,7 +453,7 @@ export const __Porffor_AsyncIterator_prototype_Symbol_asyncDispose = function (t
       const wrapper: Promise = __Porffor_promise_create();
       __Porffor_promise_resolve(ret.call(this, undefined), wrapper);
       Porffor.callThis(__Promise_prototype_then, wrapper,
-        (v: any): void => __Porffor_promise_resolve(undefined, promise),
+        (): void => __Porffor_promise_resolve(undefined, promise),
         (e: any): void => __Porffor_promise_reject(e, promise));
     }
   } catch (e) {

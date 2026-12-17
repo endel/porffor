@@ -176,6 +176,21 @@ const nearestPackage = dir => {
 // runtime builtins live under a sentinel dir; their sources come from the runtimeImports dict
 const RUNTIME_ROOT = '/@porffor-runtime';
 
+// package.json "sideEffects": false, or a list of paths and globs the file is not in
+const sideEffectFree = file => {
+  if (file.startsWith('data:') || file.startsWith(RUNTIME_ROOT)) return false;
+  const pkgDir = nearestPackage(dirname(file));
+  const sideEffects = pkgDir && readJson(pkgDir + '/package.json').sideEffects;
+  if (sideEffects === false) return true;
+  if (!Array.isArray(sideEffects)) return false;
+  const rel = file.slice(pkgDir.length + 1);
+  return !sideEffects.some(x => globRegex(x.replace(/^\.\//, '')).test(rel));
+};
+
+// like bundlers, a glob without a slash matches a file name in any directory
+const globRegex = glob => new RegExp('^' + (glob.includes('/') ? '' : '(?:.*/)?') +
+  glob.replace(/\*\*\/|\*|\?|[.+^${}()|[\]\\]/g, c => c === '**/' ? '(?:.*/)?' : c === '*' ? '[^/]*' : c === '?' ? '[^/]' : '\\' + c) + '$');
+
 // internals are runtime-only, node:test-style builtins need the prefix like in node
 const PREFIX_ONLY = new Set([ 'test', 'test/reporters', 'sqlite', 'sea', 'ffi' ]);
 const builtinKey = (name, from, prefixed) => {
@@ -1086,23 +1101,97 @@ export default (entrySource, entryFile, opts = {}) => {
   };
   const throwExpr = (message, error = 'Error', props) => ({ type: 'CallExpression', optional: false, arguments: [], callee: { type: 'ArrowFunctionExpression', params: [], async: false, generator: false, expression: false, body: { type: 'BlockStatement', body: [ throwNew(error, message, props) ] } } });
 
+  // a side effect free module's named reexports, by name: its source and the name there (* for a namespace)
+  const reexportsSeen = new Map();
+  const reexportsOf = file => {
+    if (reexportsSeen.has(file)) return reexportsSeen.get(file);
+    let out = null;
+    const source = sideEffectFree(file) && fs.readFileSync(file, 'utf8');
+    if (source && isEsmSource(file, source)) {
+      out = new Map();
+      for (const node of parse(source, { module: true, ts: /\.[cm]?tsx?$/.test(file) }).body) {
+        if (node.type === 'ExportAllDeclaration' && node.exported) out.set(exportName(node.exported), { source: node.source.value, name: '*' });
+        if (node.type === 'ExportNamedDeclaration' && node.source && node.exportKind !== 'type') {
+          for (const spec of node.specifiers) if (spec.exportKind !== 'type') out.set(exportName(spec.exported), { source: node.source.value, name: exportName(spec.local) });
+        }
+      }
+    }
+    reexportsSeen.set(file, out);
+    return out;
+  };
+  // named imports of reexports import from their sources instead, so a barrel's unused modules never load
+  const splitting = new Set();
+  const splitReexports = (mod, node) => {
+    if (node.phase === 'defer' || node.attributes?.length) return null;
+    const specs = node.specifiers.filter(x => x.importKind !== 'type');
+    if (specs.length === 0 || specs.some(x => x.type !== 'ImportSpecifier')) return null;
+    try {
+      const file = resolve(node.source.value, mod.file, !mod.esm, runtime);
+      if (modules.has(file) || splitting.has(file)) return null;
+      const reexports = reexportsOf(file);
+      if (!reexports) return null;
+      const bySource = new Map();
+      for (const x of specs) {
+        const r = reexports.get(exportName(x.imported));
+        if (!r) return null;
+        if (!bySource.has(r.source)) bySource.set(r.source, []);
+        bySource.get(r.source).push(r.name === '*' ? { type: 'ImportNamespaceSpecifier', local: x.local } : { type: 'ImportSpecifier', imported: ident(r.name), local: x.local });
+      }
+
+      // dependencies run in the barrel's order
+      const out = [];
+      for (const { source } of reexports.values()) {
+        const specifiers = bySource.get(source);
+        if (!specifiers) continue;
+        bySource.delete(source);
+        out.push({ type: 'ImportDeclaration', source: literal(resolve(source, file, false, runtime)), attributes: [], specifiers });
+      }
+      return { file, imports: out };
+    } catch {
+      return null;
+    }
+  };
+
+  const collectImport = (mod, node) => {
+    const split = splitReexports(mod, node);
+    if (split) {
+      const start = mod.deps.length;
+      splitting.add(split.file);
+      for (const child of split.imports) collectImport(mod, child);
+      splitting.delete(split.file);
+      // a back edge loaded the barrel, so visit it before its children
+      if (modules.has(split.file)) mod.deps.splice(start, 0, modules.get(split.file));
+      return;
+    }
+    const deferred = node.phase === 'defer';
+    const d = dep(mod, node, false, deferred ? 'deferred' : null);
+    if (node.specifiers.length === 0) (mod.sideDeps ??= []).push(d);
+    for (const spec of node.specifiers) {
+      if (spec.importKind === 'type') continue;
+      const name = spec.type === 'ImportDefaultSpecifier' ? 'default' : spec.type === 'ImportNamespaceSpecifier' ? '*' : exportName(spec.imported);
+      mod.imports.push({ local: spec.local.name, dep: d, name, spec: node.source.value, deferred });
+    }
+  };
+
   // import/export syntax becomes binding records, the rest of the body stays
   const collectModule = mod => {
-    const body = [];
+    const body = [], nodes = [], imports = new Map();
     for (const node of mod.body) {
-      switch (node.type) {
-        case 'ImportDeclaration': {
-          if (node.importKind === 'type') break;
-          const deferred = node.phase === 'defer';
-          const d = dep(mod, node, false, deferred ? 'deferred' : null);
-          if (node.specifiers.length === 0) (mod.sideDeps ??= []).push(d);
-          for (const spec of node.specifiers) {
-            if (spec.importKind === 'type') continue;
-            const name = spec.type === 'ImportDefaultSpecifier' ? 'default' : spec.type === 'ImportNamespaceSpecifier' ? '*' : exportName(spec.imported);
-            mod.imports.push({ local: spec.local.name, dep: d, name, spec: node.source.value, deferred });
-          }
-          break;
+      if (node.type === 'ImportDeclaration' && node.importKind !== 'type' && node.phase !== 'defer' && !node.attributes?.length && node.specifiers.length) {
+        const prev = imports.get(node.source.value);
+        if (prev) {
+          prev.specifiers.push(...node.specifiers);
+          continue;
         }
+        imports.set(node.source.value, node);
+      }
+      nodes.push(node);
+    }
+    for (const node of nodes) {
+      switch (node.type) {
+        case 'ImportDeclaration':
+          if (node.importKind !== 'type') collectImport(mod, node);
+          break;
 
         case 'ExportAllDeclaration': {
           const d = dep(mod, node);
@@ -1681,7 +1770,7 @@ export default (entrySource, entryFile, opts = {}) => {
     const serveMod = load(RUNTIME_ROOT + '/node/internal/serve.js');
     entryMod.deps.push(serveMod);
     renamePending();
-    entryMod.body.push({ type: 'ExpressionStatement', expression: {
+    entryMod.body.push({ type: 'ExpressionStatement', _linkerAppended: true, expression: {
       type: 'CallExpression', optional: false, callee: exportExpr(resolveExport(serveMod, 'serveDefault')), arguments: [ exportExpr(resolveExport(entryMod, 'default')) ]
     } });
   }
@@ -1711,7 +1800,7 @@ export default (entrySource, entryFile, opts = {}) => {
 
   // timers and process exit events run once the entry finishes
   if (modules.has(RUNTIME_ROOT + '/node/internal/loop.js')) entryMod.body.push({
-    type: 'ExpressionStatement',
+    type: 'ExpressionStatement', _linkerAppended: true,
     expression: { type: 'ChainExpression', expression: { type: 'CallExpression', optional: true, arguments: [], callee: member(ident('globalThis'), '__porffor_node_loop') } }
   });
 
@@ -1893,7 +1982,7 @@ export default (entrySource, entryFile, opts = {}) => {
   // file scope C and its links go first in dependency order, lazy modules' C can need eager ones'
   const native = (x, name) => x.type === 'ExpressionStatement' && x.expression.type === 'TaggedTemplateExpression' &&
     x.expression.tag.type === 'MemberExpression' && x.expression.tag.object.name === 'Porffor' && x.expression.tag.property.name === name;
-  const isFileC = x => native(x, 'c') || native(x, 'link');
+  const isFileC = x => (native(x, 'c') && !x.expression.quasi.expressions.length) || native(x, 'link');
   for (const mod of order) {
     for (const x of mod.body) if (isFileC(x)) {
       x._nativeUnit = mod.id;
@@ -2021,6 +2110,8 @@ export default (entrySource, entryFile, opts = {}) => {
 
   const runtimeUnits = new Set(order.filter(mod => mod.file.startsWith(RUNTIME_ROOT)).map(mod => mod.id));
   const GLOBAL_OBJECTS = new Set([ 'globalThis', 'self', 'global', 'window' ]);
+  const cryptoMod = modules.get(RUNTIME_ROOT + '/node/crypto.js');
+  const randomBytes = cryptoMod && globalName(cryptoMod, 'randomBytes');
   const globalsUnit = order.find(mod => mod.file === RUNTIME_ROOT + '/node/internal/globals.js')?.id;
   for (let dropped = true; dropped;) {
     dropped = shakeExports();
@@ -2035,8 +2126,8 @@ export default (entrySource, entryFile, opts = {}) => {
     }
   }
 
-  // runtime code kept by reachability: decls wait for a reference, modules for a read of their names, members for their key
-  const droppable = new Set(order.filter(mod => runtimeUnits.has(mod.id) && mod.exports.size > 0 && !mod.lazy && !mod.dynamic).map(mod => mod.id));
+  // runtime and side effect free package code kept by reachability: decls wait for a reference, modules for a read of their names, members for their key
+  const droppable = new Set(order.filter(mod => (runtimeUnits.has(mod.id) || (!mod.entry && sideEffectFree(mod.file))) && mod.exports.size > 0 && !mod.lazy && !mod.dynamic).map(mod => mod.id));
   const sideDeps = new Map(order.map(mod => [ mod.id, (mod.sideDeps ?? []).map(d => d.id) ]));
   const unitOf = x => x._unit ?? x._hoistedUnit;
   const liveNames = new Set(IMPLICIT_NAMES), liveIds = new Set(), liveUnits = new Set();
@@ -2147,6 +2238,8 @@ export default (entrySource, entryFile, opts = {}) => {
         if (node.computed) scan(node.key, unit);
         return scan(node.value, unit);
       case 'CallExpression':
+        // randomBytes(size) doesn't need the threadpool
+        if (randomBytes && node.callee.name === randomBytes && node.arguments.length === 1 && node.arguments[0].type !== 'SpreadElement') node.callee.name = globalName(cryptoMod, 'randomBytesSync');
         if (!setup(node) || !protoOf(node.arguments[0])) break;
         liveName('prototype');
         classUse(node.arguments[0].object, unit);

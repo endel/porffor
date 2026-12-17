@@ -1,6 +1,6 @@
 import * as PrecompiledBuiltins from './builtins_precompiled.js';
 import { TYPES, TYPE_NAMES, ERROR_NAMES } from './types.js';
-import { Bin, Un, T, K, Const, JvConst, Box, JvType, JvNum, JvPtr, Convert, Reinterpret, CONVERT_SIGNED, CONVERT_RANGE_KNOWN, N_KIND, N_TYPE, N_A, N_B, Local, Assign, Call, CallDynamic, If, TypeSwitch, Return, RawC, BlockStmt, Store } from './ir.js';
+import { Bin, Un, T, K, Const, JvConst, Box, JvType, JvNum, JvPtr, Convert, CONVERT_SIGNED, CONVERT_RANGE_KNOWN, N_KIND, N_TYPE, N_A, N_B, Local, Assign, Call, CallDynamic, If, TypeSwitch, Return, RawC, BlockStmt, Store, JvIsNum, Select } from './ir.js';
 import './prefs.js';
 
 const f64FromBytes = bytes => {
@@ -63,9 +63,8 @@ export const BuiltinVars = ({ builtinFuncs }) => {
         const getPtr = global(`getptr_${name}`, T.ptr);
         const obj = Local('obj', T.jsval);
 
-        // globalThis: user top-level decls are own props, re-synced from bindings on access (globalThisUserSync)
-        const sync = [];
-        if (name === 'globalThis') globalThisUserSync(Box(getPtr, Const(T.i32, TYPES.object)), sync);
+        const initial = [], sync = [];
+        if (name === 'globalThis') globalThisUserSync(Box(getPtr, Const(T.i32, TYPES.object)), initial, sync);
 
         const funcValue = name => Box(funcRefPtr(name), Const(T.i32, TYPES.function));
         const out = existingFunc ? [
@@ -166,7 +165,7 @@ export const BuiltinVars = ({ builtinFuncs }) => {
           for (const x in props) emitProp(out, x, props[x]);
         }
 
-        out.push(BlockStmt(sync));
+        out.push(BlockStmt(initial));
         out.push(Return(existingFunc ? funcRefPtr(name) : getPtr));
         return out;
       }
@@ -284,6 +283,7 @@ export const BuiltinVars = ({ builtinFuncs }) => {
     Int16Array: 2,
     Uint32Array: 4,
     Int32Array: 4,
+    Float16Array: 2,
     Float32Array: 4,
     Float64Array: 8,
     BigInt64Array: 8,
@@ -477,7 +477,7 @@ export const BuiltinVars = ({ builtinFuncs }) => {
     }, autoFuncKeys(x)));
   }
 
-  for (const x of [ 'Array', 'ArrayBuffer', 'Atomics', 'Date', 'Error', 'JSON', 'Object', 'Promise', 'Reflect', 'String', 'Symbol', 'TypedArray', 'Uint8Array', 'Int8Array', 'Uint8ClampedArray', 'Uint16Array', 'Int16Array', 'Uint32Array', 'Int32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'SharedArrayBuffer', 'BigInt', 'Boolean', 'DataView', 'AggregateError', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'EvalError', 'URIError', 'SuppressedError', 'DisposableStack', 'AsyncDisposableStack', 'FinalizationRegistry', 'Proxy', 'Function', 'Iterator', 'Map', 'RegExp', 'Set', 'WeakMap', 'WeakRef', 'WeakSet' ]) {
+  for (const x of [ 'Array', 'ArrayBuffer', 'Atomics', 'Date', 'Error', 'JSON', 'Object', 'Promise', 'Reflect', 'String', 'Symbol', 'TypedArray', 'Uint8Array', 'Int8Array', 'Uint8ClampedArray', 'Uint16Array', 'Int16Array', 'Uint32Array', 'Int32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'SharedArrayBuffer', 'BigInt', 'Boolean', 'DataView', 'AggregateError', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'EvalError', 'URIError', 'SuppressedError', 'DisposableStack', 'AsyncDisposableStack', 'FinalizationRegistry', 'Proxy', 'Function', 'Iterator', 'Map', 'RegExp', 'Set', 'WeakMap', 'WeakRef', 'WeakSet' ]) {
     const ctorProps = {
       ...(typedArrayBytesPerElement[x] == null ? {} : props({
         writable: false,
@@ -598,7 +598,10 @@ InlineCalls.__Math_imul = (scope, decl, helpers) => {
 export const BuiltinFuncs = () => {
   const _ = Object.create(null);
   // libm-backed Math: jsval params so public methods do ToNumber, boxed returns for builtin callers
-  const nativeMathArg = name => JvNum(Call('__ecma262_ToNumber', [ Local(name, T.jsval) ]));
+  const nativeMathArg = name => Select(JvIsNum(Local(name, T.jsval)), JvNum(Local(name, T.jsval)), JvNum(Call('__ecma262_ToNumber', [ Local(name, T.jsval) ])));
+  const n = Local('n', T.f64);
+  const xNum = Local('xNum', T.f64), yNum = Local('yNum', T.f64);
+  const baseNum = Local('baseNum', T.f64), exponentNum = Local('exponentNum', T.f64);
   const nativeMathUnary = name => {
     _[`__Math_${name}`] = {
       params: [ { name: 'x', type: T.jsval } ],
@@ -607,8 +610,8 @@ export const BuiltinFuncs = () => {
       retType: T.jsval,
       returnType: TYPES.number,
       body: [
-        Assign(Local('n', T.f64), nativeMathArg('x')),
-        RawC(`return porf_box_num(${name}(n));`, false)
+        Assign(n, nativeMathArg('x')),
+        RawC`return porf_box_num(${name}(${n}));`
       ]
     };
   };
@@ -626,9 +629,9 @@ export const BuiltinFuncs = () => {
     retType: T.jsval,
     returnType: TYPES.number,
     body: [
-      Assign(Local('yNum', T.f64), nativeMathArg('y')),
-      Assign(Local('xNum', T.f64), nativeMathArg('x')),
-      RawC('return porf_box_num(atan2(yNum, xNum));', false)
+      Assign(yNum, nativeMathArg('y')),
+      Assign(xNum, nativeMathArg('x')),
+      RawC`return porf_box_num(atan2(${yNum}, ${xNum}));`
     ]
   };
 
@@ -640,11 +643,11 @@ export const BuiltinFuncs = () => {
     retType: T.jsval,
     returnType: TYPES.number,
     body: [
-      Assign(Local('baseNum', T.f64), nativeMathArg('base')),
-      Assign(Local('exponentNum', T.f64), nativeMathArg('exponent')),
-      RawC(`if (exponentNum != exponentNum) return porf_box_num(NAN);
-if ((baseNum == 1.0 || baseNum == -1.0) && isinf(exponentNum)) return porf_box_num(NAN);
-return porf_box_num(pow(baseNum, exponentNum));`, false)
+      Assign(baseNum, nativeMathArg('base')),
+      Assign(exponentNum, nativeMathArg('exponent')),
+      RawC`if (${exponentNum} != ${exponentNum}) return porf_box_num(NAN);
+if ((${baseNum} == 1.0 || ${baseNum} == -1.0) && isinf(${exponentNum})) return porf_box_num(NAN);
+return porf_box_num(pow(${baseNum}, ${exponentNum}));`
     ]
   };
 
@@ -662,8 +665,8 @@ return porf_box_num(pow(baseNum, exponentNum));`, false)
       retType: T.jsval,
       returnType: TYPES.number,
       body: [
-        Assign(Local('n', T.f64), nativeMathArg('x')),
-        Return(Box(Un(op, T.f64, Local('n', T.f64)), Const(T.i32, TYPES.number)))
+        Assign(n, nativeMathArg('x')),
+        Return(Box(Un(op, T.f64, n), Const(T.i32, TYPES.number)))
       ]
     };
   }
@@ -675,8 +678,9 @@ return porf_box_num(pow(baseNum, exponentNum));`, false)
     retType: T.jsval,
     returnType: TYPES.number,
     body: [
-      Assign(Local('n', T.f64), nativeMathArg('x')),
-      RawC('if (n != n || n == 0.0) return porf_box_num(n);\nreturn porf_box_num(copysign(1.0, n));', false)
+      Assign(n, nativeMathArg('x')),
+      RawC`if (${n} != ${n} || ${n} == 0.0) return porf_box_num(${n});
+return porf_box_num(copysign(1.0, ${n}));`
     ]
   };
 
@@ -687,10 +691,11 @@ return porf_box_num(pow(baseNum, exponentNum));`, false)
     retType: T.jsval,
     returnType: TYPES.number,
     body: [
-      Assign(Local('n', T.f64), nativeMathArg('x')),
-      RawC('if (n != n || n == INFINITY || n == -INFINITY) return porf_box_num(32.0);\n' +
-        'f64 m = fmod(trunc(n), 4294967296.0);\nif (m < 0.0) m += 4294967296.0;\n' +
-        'return porf_box_num((f64)porf_clz32((u32)m));', false)
+      Assign(n, nativeMathArg('x')),
+      RawC`if (${n} != ${n} || ${n} == INFINITY || ${n} == -INFINITY) return porf_box_num(32.0);
+f64 m = fmod(trunc(${n}), 4294967296.0);
+if (m < 0.0) m += 4294967296.0;
+return porf_box_num((f64)porf_clz32((u32)m));`
     ]
   };
 
@@ -701,8 +706,8 @@ return porf_box_num(pow(baseNum, exponentNum));`, false)
     retType: T.jsval,
     returnType: TYPES.number,
     body: [
-      Assign(Local('n', T.f64), nativeMathArg('x')),
-      RawC('return porf_box_num((f64)(f32)n);', false)
+      Assign(n, nativeMathArg('x')),
+      RawC`return porf_box_num((f64)(f32)${n});`
     ]
   };
 
@@ -713,16 +718,16 @@ return porf_box_num(pow(baseNum, exponentNum));`, false)
     retType: T.jsval,
     returnType: TYPES.number,
     body: [
-      Assign(Local('n', T.f64), nativeMathArg('x')),
+      Assign(n, nativeMathArg('x')),
       // round to binary16 precision, ties to even
-      RawC(`f64 a = fabs(n);
-if (a != a || a == 0.0 || a == INFINITY) return porf_box_num(n);
-if (a >= 65520.0) return porf_box_num(copysign(INFINITY, n));
+      RawC`f64 a = fabs(${n});
+if (a != a || a == 0.0 || a == INFINITY) return porf_box_num(${n});
+if (a >= 65520.0) return porf_box_num(copysign(INFINITY, ${n}));
 int e;
 frexp(a, &e);
 if (e < -13) e = -13;
 f64 ulp = ldexp(1.0, e - 11);
-return porf_box_num(copysign(nearbyint(a / ulp) * ulp, n));`, false)
+return porf_box_num(copysign(nearbyint(a / ulp) * ulp, ${n}));`
     ]
   };
 
@@ -733,10 +738,9 @@ return porf_box_num(copysign(nearbyint(a / ulp) * ulp, n));`, false)
     retType: T.jsval,
     returnType: TYPES.number,
     body: [
-      Assign(Local('xNum', T.f64), nativeMathArg('x')),
-      Assign(Local('yNum', T.f64), nativeMathArg('y')),
-      // ToUint32 of each: NaN and the infinities are 0, where casting them to u32 is undefined behaviour
-      RawC('return porf_box_num((f64)(i32)(porf_to_uint32(xNum) * porf_to_uint32(yNum)));', false)
+      Assign(xNum, nativeMathArg('x')),
+      Assign(yNum, nativeMathArg('y')),
+      RawC`return porf_box_num((f64)(i32)(porf_to_uint32(${xNum}) * porf_to_uint32(${yNum})));`
     ]
   };
 
@@ -756,10 +760,10 @@ return porf_box_num(copysign(nearbyint(a / ulp) * ulp, n));`, false)
         // PORF_RANDOM_SEED=<n>: mulberry32 from n instead, the same numbers a page gets from that generator written in JS
         // (a benchmark's two runs, or a browser's and a build's, play the same game); its 32 bits land where
         // __Math_random's 53 come from, so it returns exactly x / 2^32 as the JS one does
-        RawC('{ static int seeded = -1; static u32 st; if (seeded < 0) { const char* s = getenv("PORF_RANDOM_SEED"); seeded = s && *s; if (seeded) st = (u32)strtoul(s, NULL, 10); } if (seeded) { u32 t = (st += 0x6D2B79F5u); t = (t ^ (t >> 15)) * (t | 1u); t ^= t + (t ^ (t >> 7)) * (t | 61u); return (u64)(t ^ (t >> 14)) << 32; } }'),
+        RawC(['{ static int seeded = -1; static u32 st; if (seeded < 0) { const char* s = getenv("PORF_RANDOM_SEED"); seeded = s && *s; if (seeded) st = (u32)strtoul(s, NULL, 10); } if (seeded) { u32 t = (st += 0x6D2B79F5u); t = (t ^ (t >> 15)) * (t | 1u); t ^= t + (t ^ (t >> 7)) * (t | 61u); return (u64)(t ^ (t >> 14)) << 32; } }']),
         // seeded from the os on first use
         If(Bin('==', T.u64, Bin('|', T.u64, state0, state1), Const(T.u64, 0)), [
-          RawC('if (getentropy(&state0, sizeof state0) || getentropy(&state1, sizeof state1)) abort(); state1 |= 1')
+          RawC`if (getentropy(&${state0}, sizeof ${state0}) || getentropy(&${state1}, sizeof ${state1})) abort(); ${state1} |= 1;`
         ]),
         Assign(s1, state1),
         Assign(s0, state0),
@@ -810,39 +814,36 @@ return porf_box_num(copysign(nearbyint(a / ulp) * ulp, n));`, false)
     params: [ { name: 'src', type: T.ptr } ],
     retType: T.jsval,
     returnType: TYPES.string,
-    body: [ RawC(`u32 len = *(u32*)(MEM + src);
+    body: [ RawC`u32 len = *(u32*)(MEM + ${Local('src', T.ptr)});
 u32 dst = porf_alloc(6u + len * 2u, ${TYPES.string});
 *(u32*)(MEM + dst) = len;
-for (u32 i = 0; i < len; i++) *(u16*)(MEM + dst + 4u + i * 2u) = *(u8*)(MEM + src + 4u + i);
-return porf_box((f64)dst, ${TYPES.string});`, false) ]
+for (u32 i = 0; i < len; i++) *(u16*)(MEM + dst + 4u + i * 2u) = *(u8*)(MEM + ${Local('src', T.ptr)} + 4u + i);
+return porf_box((f64)dst, ${TYPES.string});` ]
   };
 
   // Function.prototype.length/flags/name from render-emitted tables (porf_fnlen/fnflags/fnname),
   // indexed by fn index: `*(u32*)(MEM + (u32)fn.val)`, same decode as porf_call_dynamic
-  const lutFn = (returnType, body) => ({ params: [ { name: 'fn', type: T.jsval } ], retType: T.jsval, returnType, body: [ RawC(body, false) ] });
-  const lutRead = table => `${table}[*(u32*)(MEM + (u32)fn.val)]`;
+  const lutFn = (returnType, body) => ({
+    params: [ { name: 'fn', type: T.jsval } ],
+    retType: T.jsval,
+    returnType,
+    body: [ RawC`u32 idx = *(u32*)(MEM + (u32)${Local('fn', T.jsval)}.val);
+${body}` ]
+  });
 
-  _.__Porffor_funcLut_length = lutFn(TYPES.number, `return porf_box_num((f64)${lutRead('porf_fnlen')});`);
-
-  _.__Porffor_funcLut_flags = lutFn(TYPES.number, `return porf_box_num((f64)(${lutRead('porf_fnflags')} >> 3));`);
+  _.__Porffor_funcLut_length = lutFn(TYPES.number, 'return porf_box_num((f64)porf_fnlen[idx]);');
+  _.__Porffor_funcLut_flags = lutFn(TYPES.number, 'return porf_box_num((f64)(porf_fnflags[idx] >> 3));');
 
   // FN_ASYNC 1, FN_GENERATOR 2, FN_ASYNC_GENERATOR 4
-  _.__Porffor_funcLut_coroKind = lutFn(TYPES.number, `return porf_box_num((f64)(${lutRead('porf_fnflags')} & 7u));`);
+  _.__Porffor_funcLut_coroKind = lutFn(TYPES.number, 'return porf_box_num((f64)(porf_fnflags[idx] & 7u));');
+  _.__Porffor_funcLut_name = lutFn(TYPES.bytestring, `return porf_box((f64)porf_fnname[idx], ${TYPES.bytestring});`);
 
-  _.__Porffor_funcLut_name = lutFn(TYPES.bytestring, `return porf_box((f64)${lutRead('porf_fnname')}, ${TYPES.bytestring});`);
-
-  _.__Porffor_number_getExponent = {
-    params: [ { name: 'x', type: T.f64 } ],
-    retType: T.i32,
-    returnType: TYPES.number,
-    body: [ Return(Bin('-', T.i32, Convert(T.i32, Bin('&', T.u64, Bin('>>', T.u64, Reinterpret(T.u64, Local('x', T.f64)), Const(T.u64, 52)), Const(T.u64, 0x7ff))), Const(T.i32, 1023))) ]
-  };
-
+  const x64 = Local('x', T.i64);
   _.__Porffor_bigint_fromU64 = {
     params: [ { name: 'x', type: T.i64 } ],
     retType: T.jsval,
     returnType: TYPES.bigint,
-    body: [ RawC(`u64 ux = (u64)x;
+    body: [ RawC`u64 ux = (u64)${x64};
 u32 hi = (u32)(ux >> 32);
 u32 lo = (u32)ux;
 if (hi < 0x80000u) return porf_box((f64)ux, ${TYPES.bigint});
@@ -851,31 +852,31 @@ u32 ptr = porf_alloc(16, ${TYPES.bigint});
 *(u16*)(MEM + ptr + 2) = 2;
 *(u32*)(MEM + ptr + 4) = hi;
 *(u32*)(MEM + ptr + 8) = lo;
-return porf_box((f64)ptr + 2251799813685248.0, ${TYPES.bigint});`, false) ]
+return porf_box((f64)ptr + 2251799813685248.0, ${TYPES.bigint});` ]
   };
 
   _.__Porffor_bigint_fromS64 = {
     params: [ { name: 'x', type: T.i64 } ],
     retType: T.jsval,
     returnType: TYPES.bigint,
-    body: [ RawC(`i64 signBits = x >> 63;
-u64 ax = (u64)((x ^ signBits) - signBits);
+    body: [ RawC`i64 signBits = ${x64} >> 63;
+u64 ax = (u64)((${x64} ^ signBits) - signBits);
 u32 hi = (u32)(ax >> 32);
 u32 lo = (u32)ax;
-if (hi < 0x80000u) return porf_box((f64)x, ${TYPES.bigint});
+if (hi < 0x80000u) return porf_box((f64)${x64}, ${TYPES.bigint});
 u32 ptr = porf_alloc(16, ${TYPES.bigint});
-*(u8*)(MEM + ptr) = x != (i64)ax;
+*(u8*)(MEM + ptr) = ${x64} != (i64)ax;
 *(u16*)(MEM + ptr + 2) = 2;
 *(u32*)(MEM + ptr + 4) = hi;
 *(u32*)(MEM + ptr + 8) = lo;
-return porf_box((f64)ptr + 2251799813685248.0, ${TYPES.bigint});`, false) ]
+return porf_box((f64)ptr + 2251799813685248.0, ${TYPES.bigint});` ]
   };
 
   _.__Porffor_bigint_toI64 = {
     params: [ { name: 'x', type: T.jsval } ],
     retType: T.i64,
     returnType: TYPES.bigint,
-    body: [ RawC(`f64 d = x.val;
+    body: [ RawC`f64 d = ${Local('x', T.jsval)}.val;
 if (fabs(d) < 2251799813685248.0) return (i64)d;
 u32 ptr = (u32)(d - 2251799813685248.0);
 i64 sign = *(u8*)(MEM + ptr) ? -1 : 1;
@@ -883,21 +884,14 @@ u32 digits = *(u16*)(MEM + ptr + 2);
 if (digits == 0) return 0;
 if (digits == 1) return sign * (i64)(u64)*(u32*)(MEM + ptr + 4);
 if (digits > 2) ptr += (digits - 2) * 4;
-return sign * (i64)((((u64)*(u32*)(MEM + ptr + 4)) << 32) + (u64)*(u32*)(MEM + ptr + 8));`, false) ]
-  };
-
-  _.__Porffor_memorySize = {
-    params: [],
-    retType: T.i32,
-    returnType: TYPES.number,
-    body: [ RawC('return (i32)porf_heap_committed;', false) ]
+return sign * (i64)((((u64)*(u32*)(MEM + ptr + 4)) << 32) + (u64)*(u32*)(MEM + ptr + 8));` ]
   };
 
   _.__Porffor_gc = {
     params: [],
     retType: T.none,
     returnType: TYPES.undefined,
-    body: [ RawC('porf_gc_collect(0);', false) ]
+    body: [ RawC`porf_gc_collect(0);` ]
   };
 
   // allow non-comptime redefinition later in precompiled

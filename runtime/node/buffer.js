@@ -1,7 +1,7 @@
 import { encodeUtf8, encodeLatin1, utf8Length, utf8DecodedLength, decodeUtf8, decodeLatin1, decodeAscii, decodeUtf16le, normalizeEncoding, isUtf8Bytes, findBytes } from './internal/bytes.js';
-import { errBufferOutOfBounds, errInvalidArgType, errInvalidArgValue, errOutOfRange, errStringTooLong, errUnknownEncoding } from './internal/errors.js';
-import { validateInteger, validateNumber } from './internal/validators.js';
-import { Blob } from './internal/blob.js';
+import { errBufferOutOfBounds, errInvalidArgType, errInvalidBufferSize, errInvalidArgValue, errOutOfRange, errStringTooLong, errUnknownEncoding } from './internal/errors.js';
+import { validateInteger, validateNumber, validateString } from './internal/validators.js';
+import { Blob, File } from './internal/blob.js';
 import { DOMException } from './internal/domexception.js';
 
 export const kMaxLength = 2 ** 53 - 1;
@@ -437,6 +437,30 @@ proto.toJSON = function toJSON() {
   return { type: 'Buffer', data };
 };
 
+const swap = (buf, size) => {
+  if (buf.length % size !== 0) throw errInvalidBufferSize(size * 8);
+  for (let i = 0; i < buf.length; i += size) {
+    for (let a = i, b = i + size - 1; a < b; a++, b--) {
+      const byte = buf[a];
+      buf[a] = buf[b];
+      buf[b] = byte;
+    }
+  }
+  return buf;
+};
+
+proto.swap16 = function swap16() {
+  return swap(this, 2);
+};
+
+proto.swap32 = function swap32() {
+  return swap(this, 4);
+};
+
+proto.swap64 = function swap64() {
+  return swap(this, 8);
+};
+
 const adjustOffset = (offset, length) => {
   offset = Math.trunc(offset);
   if (offset === 0) return 0;
@@ -626,9 +650,22 @@ export const isUtf8 = input => {
   return isUtf8Bytes(bytes, bytes.length);
 };
 
-export { Blob };
+export const isAscii = input => {
+  const bytes = isAnyArrayBuffer(input) ? new Uint8Array(input) : bytesOf(input);
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] > 0x7f) return false;
+  }
+  return true;
+};
 
-const buffer = { Buffer, SlowBuffer, isUtf8, kMaxLength, kStringMaxLength, btoa, atob, constants, Blob };
+export const isLatin1 = input => {
+  validateString(input, 'input');
+  return !/[^\x00-\xff]/.test(input);
+};
+
+export { Blob, File };
+
+const buffer = { Buffer, SlowBuffer, isUtf8, isAscii, isLatin1, kMaxLength, kStringMaxLength, btoa, atob, constants, Blob, File };
 Object.defineProperty(buffer, 'INSPECT_MAX_BYTES', {
   enumerable: true,
   get: () => INSPECT_MAX_BYTES,

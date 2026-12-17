@@ -103,6 +103,14 @@ export class Headers {
     if (!found) list.push(key, value);
   }
 
+  getSetCookie() {
+    const list = this._entries(), out = [];
+    for (let i = 0; i < list.length; i += 2) {
+      if (list[i] === 'set-cookie') out.push(list[i + 1]);
+    }
+    return out;
+  }
+
   // sorted by name, values combined (set-cookie kept apart)
   _combined() {
     const list = this._entries(), out = [];
@@ -202,7 +210,7 @@ const escapeFormName = s => s.replace(/\r\n|\r|\n/g, '\r\n').replace(/\n/g, '%0A
 // multipart/form-data, as undici writes it, with an unguessable boundary
 const serializeFormData = form => {
   let hi = 0, lo = 0, failed = 0;
-  Porffor.c`{ u32 r[2]; failed = getentropy(r, sizeof r); hi = r[0]; lo = r[1]; }`;
+  Porffor.c`{ u32 r[2]; ${failed} = getentropy(r, sizeof r); ${hi} = r[0]; ${lo} = r[1]; }`;
   if (failed) throw new Error('getentropy failed');
   const boundary = `----formdata-porffor-${hi.toString(16).padStart(8, '0')}${lo.toString(16).padStart(8, '0')}`;
   const parts = [];
@@ -429,6 +437,26 @@ export class Response {
   static json(data, init = {}) {
     const response = new Response(JSON.stringify(data), init);
     if (!new Headers(init.headers).has('content-type')) response.headers.set('content-type', 'application/json');
+    return response;
+  }
+
+  static redirect(url, status = 302) {
+    let location;
+    try {
+      location = new URL(url).href;
+    } catch (cause) {
+      throw new TypeError(`Failed to parse URL from ${url}`, { cause });
+    }
+    status = Math.trunc(Number(status)) % 65536 || 0; // webidl unsigned short
+    if (status !== 301 && status !== 302 && status !== 303 && status !== 307 && status !== 308) throw new RangeError(`Invalid status code ${status}`);
+    return new Response(null, { status, headers: { location } });
+  }
+
+  // a network error: status 0, which the constructor refuses
+  static error() {
+    const response = new Response();
+    response.status = 0;
+    response.type = 'error';
     return response;
   }
 }

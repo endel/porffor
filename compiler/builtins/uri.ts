@@ -1,5 +1,3 @@
-import type {} from './porffor.d.ts';
-
 export const __Porffor_uriHexDigit = (c: i32): i32 => {
   if (c >= 48 && c <= 57) return c - 48;  // 0-9
   if (c >= 65 && c <= 70) return c - 55;  // A-F
@@ -36,11 +34,11 @@ export const __Porffor_uriEncode = (input: any, m1: i32, m2: i32, m3: i32, legac
     }
   } else {
     Porffor.c`
-    const u8* s = MEM + ptr + 4;
-    const u32 masks[4] = { 0, (u32)m1, (u32)m2, (u32)m3 };
+    const u8* s = MEM + ${ptr} + 4;
+    const u32 masks[4] = { 0, (u32)${m1}, (u32)${m2}, (u32)${m3} };
     i32 k = 0;
-    while (k < len && s[k] < 128 && ((masks[s[k] >> 5] >> (s[k] & 31)) & 1)) k++;
-    start = k;
+    while (k < ${len} && s[k] < 128 && ((masks[s[k] >> 5] >> (s[k] & 31)) & 1)) k++;
+    ${start} = k;
     `;
   }
   if (start == len && !wide) return input;
@@ -160,8 +158,8 @@ export const __Porffor_uriDecode = (input: any, component: boolean): bytestring|
     while (start < len && Porffor.IR.loadU16(ptr + start * 2, 4) != 37) start++;
   } else {
     Porffor.c`
-    const void* found = memchr(MEM + ptr + 4, '%', (u32)len);
-    start = found ? (i32)((const u8*)found - (MEM + ptr + 4)) : len;
+    const void* found = memchr(MEM + ${ptr} + 4, '%', (u32)${len});
+    ${start} = found ? (i32)((const u8*)found - (MEM + ${ptr} + 4)) : ${len};
     `;
   }
   if (start == len) return input;
@@ -277,8 +275,8 @@ export const unescape = (input: any): bytestring|string => {
     while (start < len && Porffor.IR.loadU16(ptr + start * 2, 4) != 37) start++;
   } else {
     Porffor.c`
-    const void* found = memchr(MEM + ptr + 4, '%', (u32)len);
-    start = found ? (i32)((const u8*)found - (MEM + ptr + 4)) : len;
+    const void* found = memchr(MEM + ${ptr} + 4, '%', (u32)${len});
+    ${start} = found ? (i32)((const u8*)found - (MEM + ${ptr} + 4)) : ${len};
     `;
   }
   if (start == len) return input;

@@ -8,7 +8,7 @@ Porffor.link`static libuv`;
 Porffor.c`
 #include <uv.h>
 
-enum { PORF_UV_READ = 1, PORF_UV_CONNECTION, PORF_UV_CONNECT, PORF_UV_WRITE, PORF_UV_SHUTDOWN, PORF_UV_CLOSE, PORF_UV_DNS, PORF_UV_EXIT, PORF_UV_WORK };
+enum { PORF_UV_READ = 1, PORF_UV_CONNECTION, PORF_UV_CONNECT, PORF_UV_WRITE, PORF_UV_SHUTDOWN, PORF_UV_CLOSE, PORF_UV_DNS, PORF_UV_EXIT, PORF_UV_WORK, PORF_UV_RECV, PORF_UV_SEND };
 
 typedef struct { i32 kind, id; i64 status; char *data; size_t len; } porf_uv_event;
 static porf_uv_event *porf_uv_events;
@@ -23,13 +23,15 @@ static void porf_uv_push(i32 kind, i32 id, i64 status, char *data, size_t len) {
 }
 
 typedef struct {
-  union { uv_handle_t handle; uv_stream_t stream; uv_tcp_t tcp; uv_pipe_t pipe; uv_process_t process; } h;
+  union { uv_handle_t handle; uv_stream_t stream; uv_tcp_t tcp; uv_pipe_t pipe; uv_process_t process; uv_udp_t udp; } h;
   i32 id;
 } porf_uv_handle;
 
 typedef struct { uv_write_t req; char data[]; } porf_uv_write;
 typedef struct { uv_getaddrinfo_t req; i32 id; } porf_uv_dns;
 typedef struct { uv_work_t req; i32 id; void (*run)(void*); void *arg; } porf_uv_work;
+typedef struct { uv_udp_send_t req; i32 id; char data[]; } porf_uv_send;
+typedef struct { struct sockaddr_storage addr; char data[]; } porf_uv_datagram;
 
 static uv_loop_t *porf_uv_loop;
 static uv_timer_t porf_uv_wake;
@@ -104,6 +106,23 @@ static i32 porf_uv_name(const struct sockaddr *addr, char *s, i32 *family) {
   return ntohs(((const struct sockaddr_in*)addr)->sin_port);
 }
 
+static void porf_uv_recv_cb(uv_udp_t *h, ssize_t n, const uv_buf_t *buf, const struct sockaddr *addr, unsigned flags) {
+  if (n == 0 && addr == NULL) return;
+  porf_uv_datagram *d = NULL;
+  if (n >= 0) {
+    d = malloc(sizeof(porf_uv_datagram) + n);
+    memcpy(&d->addr, addr, addr->sa_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in));
+    memcpy(d->data, buf->base, n);
+  }
+  porf_uv_push(PORF_UV_RECV, PORF_UV_ID(h), n, (char*)d, n > 0 ? n : 0);
+}
+
+static void porf_uv_send_cb(uv_udp_send_t *req, i32 status) {
+  porf_uv_send *s = (porf_uv_send*)req;
+  porf_uv_push(PORF_UV_SEND, s->id, status, NULL, 0);
+  free(s);
+}
+
 static void porf_uv_exit_cb(uv_process_t *p, i64 status, i32 signal) {
   porf_uv_push(PORF_UV_EXIT, PORF_UV_ID(p), status, NULL, signal);
 }
@@ -141,7 +160,9 @@ static i32 porf_uv_queue(i32 id, void (*run)(void*), void *arg) {
   w->id = id;
   w->run = run;
   w->arg = arg;
-  return uv_queue_work(porf_uv_loop, &w->req, porf_uv_work_run, porf_uv_work_cb);
+  i32 err = uv_queue_work(porf_uv_loop, &w->req, porf_uv_work_run, porf_uv_work_cb);
+  if (err) free(w);
+  return err;
 }
 
 // stdio modes: -1 a new pipe (pipes[i]), -2 ignored, -3 a new ipc pipe, -4 pipes[i]'s own fd, else that fd inherited, uid/gid -1 keep ours
@@ -197,13 +218,15 @@ uv_unref((uv_handle_t*)&porf_uv_wake);`;
 };
 init();
 
-export const READ = 1, CONNECTION = 2, CONNECT = 3, WRITE = 4, SHUTDOWN = 5, CLOSE = 6, DNS = 7, EXIT = 8, WORK = 9;
+export const READ = 1, CONNECTION = 2, CONNECT = 3, WRITE = 4, SHUTDOWN = 5, CLOSE = 6, DNS = 7, EXIT = 8, WORK = 9, RECV = 10, SEND = 11;
 export const EOF = -4095;
-export const [ ETIMEDOUT, EADDRINUSE ] = (() => {
-  let timedOut = 0, inUse = 0;
-  Porffor.c`timedOut = UV_ETIMEDOUT;
-inUse = UV_EADDRINUSE;`;
-  return [ timedOut, inUse ];
+export const [ ETIMEDOUT, EADDRINUSE, EBADF, EINVAL ] = (() => {
+  let timedOut = 0, inUse = 0, badFd = 0, invalid = 0;
+  Porffor.c`${timedOut} = UV_ETIMEDOUT;
+${inUse} = UV_EADDRINUSE;
+${badFd} = UV_EBADF;
+${invalid} = UV_EINVAL;`;
+  return [ timedOut, inUse, badFd, invalid ];
 })();
 
 // event targets by id: a handle's or request's callback(kind, status, data, extra) and its async context
@@ -222,13 +245,34 @@ export const release = id => {
   freeIds.push(id);
 };
 
+// copies a datagram into bytes and frees it, returns node's rinfo
+const adoptDatagram = (p, bytes) => {
+  const size = bytes.length;
+  let ip, family = 0, port = 0;
+  Porffor.c`{
+  porf_uv_datagram *d = (porf_uv_datagram*)(u64)porf_jv_val(${p});
+  char s[64];
+  i32 f;
+  ${port} = porf_uv_name((struct sockaddr*)&d->addr, s, &f);
+  ${family} = f;
+  ${ip} = porf_bstr_of(s, strlen(s));
+  memcpy(porf_node_u8(${bytes}), d->data, (size_t)porf_jv_val(${size}));
+  free(d);
+}`;
+  return { address: ip, family: family === 4 ? 'IPv4' : 'IPv6', port, size };
+};
+
 const dispatch = (kind, id, status, p, n) => {
   const callback = callbacks[id], context = contexts[id];
-  let data = null;
+  let data = null, extra = n;
   if (kind === READ && status > 0) data = adoptBytes(p, n);
     else if (kind === DNS) data = adoptString(p, n);
-  if (kind === CLOSE || kind === DNS || kind === WORK) release(id);
-  invoke(callback, undefined, [ kind, status, data, n ], context);
+    else if (kind === RECV && status >= 0) {
+      data = new Uint8Array(n);
+      extra = adoptDatagram(p, data);
+    }
+  if (kind === CLOSE || kind === DNS || kind === WORK || kind === SEND) release(id);
+  invoke(callback, undefined, [ kind, status, data, extra ], context);
   drain();
 };
 
@@ -237,14 +281,14 @@ const pollEvents = () => {
   for (;;) {
     Porffor.c`if (porf_uv_next < porf_uv_count) {
   porf_uv_event *e = &porf_uv_events[porf_uv_next++];
-  kind = e->kind;
-  id = e->id;
-  status = (f64)e->status;
-  p = (f64)(u64)e->data;
-  n = (f64)e->len;
+  ${kind} = e->kind;
+  ${id} = e->id;
+  ${status} = (f64)e->status;
+  ${p} = (f64)(u64)e->data;
+  ${n} = (f64)e->len;
 } else {
   porf_uv_next = porf_uv_count = 0;
-  kind = 0;
+  ${kind} = 0;
 }`;
     if (kind === 0) return;
     dispatch(kind, id, status, p, n);
@@ -254,8 +298,8 @@ const pollEvents = () => {
 // wait for i/o, at most timeout ms (-1 forever)
 const poll = timeout => {
   Porffor.c`if (!uv_loop_alive(porf_uv_loop)) {
-  if (porf_jv_val(timeout) > 0) porf_idle_sleep(porf_jv_val(timeout));
-} else if (porf_jv_val(timeout) == 0) {
+  if (porf_jv_val(${timeout}) > 0) porf_idle_sleep(porf_jv_val(${timeout}));
+} else if (porf_jv_val(${timeout}) == 0) {
   porf_scrub_stack();
   uv_run(porf_uv_loop, UV_RUN_NOWAIT);
 }
@@ -266,10 +310,10 @@ else {
     porf_gc_idle();
     idle_in = -1;
   }
-  const int idle = idle_in > 0 && (porf_jv_val(timeout) < 0 || porf_jv_val(timeout) > idle_in);
-  if (porf_jv_val(timeout) > 0 || idle) {
+  const int idle = idle_in > 0 && (porf_jv_val(${timeout}) < 0 || porf_jv_val(${timeout}) > idle_in);
+  if (porf_jv_val(${timeout}) > 0 || idle) {
     uv_update_time(porf_uv_loop);
-    uv_timer_start(&porf_uv_wake, idle ? porf_uv_idle : porf_uv_noop, idle ? (u64)idle_in : (u64)ceil(porf_jv_val(timeout)), 0);
+    uv_timer_start(&porf_uv_wake, idle ? porf_uv_idle : porf_uv_noop, idle ? (u64)idle_in : (u64)ceil(porf_jv_val(${timeout})), 0);
   }
   porf_uv_idled = 0;
   porf_scrub_stack();
@@ -282,14 +326,14 @@ else {
 
 const alive = () => {
   let out = 0;
-  Porffor.c`out = uv_loop_alive(porf_uv_loop) || porf_uv_next < porf_uv_count;`;
+  Porffor.c`${out} = uv_loop_alive(porf_uv_loop) || porf_uv_next < porf_uv_count;`;
   return out !== 0;
 };
 
-const queueWork = (run, arg, callback) => {
+export const queueWork = (run, arg, callback) => {
   const id = register((kind, status) => callback(status));
   let err = 0;
-  Porffor.c`err = porf_uv_queue((i32)porf_jv_val(id), (void (*)(void*))(u64)porf_jv_val(run), (void*)(u64)porf_jv_val(arg));`;
+  Porffor.c`${err} = porf_uv_queue((i32)porf_jv_val(${id}), (void (*)(void*))(u64)porf_jv_val(${run}), (void*)(u64)porf_jv_val(${arg}));`;
   if (err) {
     release(id);
     return false;
@@ -301,13 +345,13 @@ setBackend({ poll, alive, queueWork });
 
 export const errName = err => {
   let out;
-  Porffor.c`out = porf_bstr_of(uv_err_name((i32)porf_jv_val(err)), strlen(uv_err_name((i32)porf_jv_val(err))));`;
+  Porffor.c`${out} = porf_bstr_of(uv_err_name((i32)porf_jv_val(${err})), strlen(uv_err_name((i32)porf_jv_val(${err}))));`;
   return out;
 };
 
 export const errMessage = err => {
   let out;
-  Porffor.c`out = porf_bstr_of(uv_strerror((i32)porf_jv_val(err)), strlen(uv_strerror((i32)porf_jv_val(err))));`;
+  Porffor.c`${out} = porf_bstr_of(uv_strerror((i32)porf_jv_val(${err})), strlen(uv_strerror((i32)porf_jv_val(${err}))));`;
   return out;
 };
 
@@ -327,9 +371,9 @@ export const uvException = (err, syscall, address, port) => {
 export const tcpNew = id => {
   let p = 0;
   Porffor.c`{
-  porf_uv_handle *h = porf_uv_new(porf_jv_val(id));
+  porf_uv_handle *h = porf_uv_new(porf_jv_val(${id}));
   uv_tcp_init(porf_uv_loop, &h->h.tcp);
-  p = (f64)(u64)h;
+  ${p} = (f64)(u64)h;
 }`;
   return p;
 };
@@ -337,9 +381,9 @@ export const tcpNew = id => {
 export const pipeNew = (id, ipc) => {
   let p = 0;
   Porffor.c`{
-  porf_uv_handle *h = porf_uv_new(porf_jv_val(id));
-  uv_pipe_init(porf_uv_loop, &h->h.pipe, (i32)porf_jv_val(ipc));
-  p = (f64)(u64)h;
+  porf_uv_handle *h = porf_uv_new(porf_jv_val(${id}));
+  uv_pipe_init(porf_uv_loop, &h->h.pipe, (i32)porf_jv_val(${ipc}));
+  ${p} = (f64)(u64)h;
 }`;
   return p;
 };
@@ -347,31 +391,31 @@ export const pipeNew = (id, ipc) => {
 // a process handle, initialized by spawn
 export const processNew = id => {
   let p = 0;
-  Porffor.c`p = (f64)(u64)porf_uv_new(porf_jv_val(id));`;
+  Porffor.c`${p} = (f64)(u64)porf_uv_new(porf_jv_val(${id}));`;
   return p;
 };
 
 const setStdio = (modes, handles, i, mode, handle) => {
-  Porffor.c`((i32*)(u64)porf_jv_val(modes))[(size_t)porf_jv_val(i)] = (i32)porf_jv_val(mode);
-((porf_uv_handle**)(u64)porf_jv_val(handles))[(size_t)porf_jv_val(i)] = PORF_UV_H(handle);`;
+  Porffor.c`((i32*)(u64)porf_jv_val(${modes}))[(size_t)porf_jv_val(${i})] = (i32)porf_jv_val(${mode});
+((porf_uv_handle**)(u64)porf_jv_val(${handles}))[(size_t)porf_jv_val(${i})] = PORF_UV_H(${handle});`;
 };
 
 // argv/envp: malloc'd nul-terminated char* arrays, modes/pipes: one per stdio fd. { err, pid }
 export const spawn = (handle, file, argv, envp, cwd, modes, pipes, detached, uid, gid) => {
   let err = 0, pid = 0, cModes = 0, cPipes = 0;
   const count = modes.length;
-  Porffor.c`cModes = (f64)(u64)malloc((size_t)porf_jv_val(count) * sizeof(i32));
-cPipes = (f64)(u64)malloc((size_t)porf_jv_val(count) * sizeof(porf_uv_handle*));`;
+  Porffor.c`${cModes} = (f64)(u64)malloc((size_t)porf_jv_val(${count}) * sizeof(i32));
+${cPipes} = (f64)(u64)malloc((size_t)porf_jv_val(${count}) * sizeof(porf_uv_handle*));`;
   for (let i = 0; i < count; i++) setStdio(cModes, cPipes, i, modes[i], pipes[i]);
   Porffor.c`{
-  char *path = porf_node_bytes(file, NULL), *dir = porf_node_bytes(cwd, NULL);
+  char *path = porf_node_bytes(${file}, NULL), *dir = porf_node_bytes(${cwd}, NULL);
   i32 child = 0;
-  err = porf_uv_spawn(PORF_UV_H(handle), path, (char**)(u64)porf_jv_val(argv), (char**)(u64)porf_jv_val(envp), dir, (i32)porf_jv_val(count), (i32*)(u64)cModes, (porf_uv_handle**)(u64)cPipes, (i32)porf_jv_val(detached), (i32)porf_jv_val(uid), (i32)porf_jv_val(gid), &child);
-  pid = child;
+  ${err} = porf_uv_spawn(PORF_UV_H(${handle}), path, (char**)(u64)porf_jv_val(${argv}), (char**)(u64)porf_jv_val(${envp}), dir, (i32)porf_jv_val(${count}), (i32*)(u64)${cModes}, (porf_uv_handle**)(u64)${cPipes}, (i32)porf_jv_val(${detached}), (i32)porf_jv_val(${uid}), (i32)porf_jv_val(${gid}), &child);
+  ${pid} = child;
   free(path);
   free(dir);
-  free((void*)(u64)cModes);
-  free((void*)(u64)cPipes);
+  free((void*)(u64)${cModes});
+  free((void*)(u64)${cPipes});
 }`;
   return { err, pid };
 };
@@ -380,25 +424,25 @@ cPipes = (f64)(u64)malloc((size_t)porf_jv_val(count) * sizeof(porf_uv_handle*));
 export const pipeOpen = (handle, fd) => {
   let err = 0;
   Porffor.c`{
-  i32 f = (i32)porf_jv_val(fd);
+  i32 f = (i32)porf_jv_val(${fd});
   char path[256];
   if (isatty(f) && ttyname_r(f, path, sizeof(path)) == 0) {
     const i32 own = open(path, O_RDWR | O_CLOEXEC | O_NOCTTY);
     if (own >= 0) f = own;
   }
-  err = uv_pipe_open(&PORF_UV_H(handle)->h.pipe, f);
+  ${err} = uv_pipe_open(&PORF_UV_H(${handle})->h.pipe, f);
 }`;
   return err;
 };
 
 // a handle gets its event target once js wraps it
 export const setId = (handle, id) => {
-  Porffor.c`PORF_UV_H(handle)->id = (i32)porf_jv_val(id);`;
+  Porffor.c`PORF_UV_H(${handle})->id = (i32)porf_jv_val(${id});`;
 };
 
 export const processKill = (handle, signum) => {
   let err = 0;
-  Porffor.c`err = uv_process_kill(&PORF_UV_H(handle)->h.process, (i32)porf_jv_val(signum));`;
+  Porffor.c`${err} = uv_process_kill(&PORF_UV_H(${handle})->h.process, (i32)porf_jv_val(${signum}));`;
   return err;
 };
 
@@ -407,9 +451,9 @@ export const tcpBind = (handle, host, port, flags) => {
   let err = 0;
   Porffor.c`{
   struct sockaddr_storage addr;
-  const i32 f = (i32)porf_jv_val(flags);
-  err = porf_uv_sockaddr(host, porf_jv_val(port), &addr);
-  if (err == 0) err = uv_tcp_bind(&PORF_UV_H(handle)->h.tcp, (struct sockaddr*)&addr, (f & 1 ? UV_TCP_IPV6ONLY : 0) | (f & 2 ? UV_TCP_REUSEPORT : 0));
+  const i32 f = (i32)porf_jv_val(${flags});
+  ${err} = porf_uv_sockaddr(${host}, porf_jv_val(${port}), &addr);
+  if (${err} == 0) ${err} = uv_tcp_bind(&PORF_UV_H(${handle})->h.tcp, (struct sockaddr*)&addr, (f & 1 ? UV_TCP_IPV6ONLY : 0) | (f & 2 ? UV_TCP_REUSEPORT : 0));
 }`;
   return err;
 };
@@ -418,8 +462,8 @@ export const pipeBind = (handle, path) => {
   let err = 0;
   Porffor.c`{
   size_t len;
-  char *s = porf_node_bytes(path, &len);
-  err = uv_pipe_bind2(&PORF_UV_H(handle)->h.pipe, s, len, UV_PIPE_NO_TRUNCATE);
+  char *s = porf_node_bytes(${path}, &len);
+  ${err} = uv_pipe_bind2(&PORF_UV_H(${handle})->h.pipe, s, len, UV_PIPE_NO_TRUNCATE);
   free(s);
 }`;
   return err;
@@ -427,13 +471,13 @@ export const pipeBind = (handle, path) => {
 
 export const listen = (handle, backlog) => {
   let err = 0;
-  Porffor.c`err = uv_listen(&PORF_UV_H(handle)->h.stream, (i32)porf_jv_val(backlog), porf_uv_connection_cb);`;
+  Porffor.c`${err} = uv_listen(&PORF_UV_H(${handle})->h.stream, (i32)porf_jv_val(${backlog}), porf_uv_connection_cb);`;
   return err;
 };
 
 export const accept = (server, client) => {
   let err = 0;
-  Porffor.c`err = uv_accept(&PORF_UV_H(server)->h.stream, &PORF_UV_H(client)->h.stream);`;
+  Porffor.c`${err} = uv_accept(&PORF_UV_H(${server})->h.stream, &PORF_UV_H(${client})->h.stream);`;
   return err;
 };
 
@@ -441,11 +485,11 @@ export const tcpConnect = (handle, host, port) => {
   let err = 0;
   Porffor.c`{
   struct sockaddr_storage addr;
-  err = porf_uv_sockaddr(host, porf_jv_val(port), &addr);
-  if (err == 0) {
+  ${err} = porf_uv_sockaddr(${host}, porf_jv_val(${port}), &addr);
+  if (${err} == 0) {
     uv_connect_t *req = malloc(sizeof(uv_connect_t));
-    err = uv_tcp_connect(req, &PORF_UV_H(handle)->h.tcp, (struct sockaddr*)&addr, porf_uv_connect_cb);
-    if (err) free(req);
+    ${err} = uv_tcp_connect(req, &PORF_UV_H(${handle})->h.tcp, (struct sockaddr*)&addr, porf_uv_connect_cb);
+    if (${err}) free(req);
   }
 }`;
   return err;
@@ -455,8 +499,8 @@ export const tcpConnect = (handle, host, port) => {
 export const pipeConnect = (handle, path) => {
   Porffor.c`{
   size_t len;
-  char *s = porf_node_bytes(path, &len);
-  uv_pipe_t *p = &PORF_UV_H(handle)->h.pipe;
+  char *s = porf_node_bytes(${path}, &len);
+  uv_pipe_t *p = &PORF_UV_H(${handle})->h.pipe;
   uv_connect_t *req = malloc(sizeof(uv_connect_t));
   const i32 err = uv_pipe_connect2(req, p, s, len, UV_PIPE_NO_TRUNCATE, porf_uv_connect_cb);
   if (err) {
@@ -469,25 +513,25 @@ export const pipeConnect = (handle, path) => {
 
 export const readStart = handle => {
   let err = 0;
-  Porffor.c`err = uv_read_start(&PORF_UV_H(handle)->h.stream, porf_uv_alloc, porf_uv_read_cb);`;
+  Porffor.c`${err} = uv_read_start(&PORF_UV_H(${handle})->h.stream, porf_uv_alloc, porf_uv_read_cb);`;
   return err;
 };
 
 export const readStop = handle => {
-  Porffor.c`uv_read_stop(&PORF_UV_H(handle)->h.stream);`;
+  Porffor.c`uv_read_stop(&PORF_UV_H(${handle})->h.stream);`;
 };
 
 // 0 written now, 1 queued (a WRITE event follows), else an error
 export const write = (handle, bytes, start, end) => {
   let status = 0;
   Porffor.c`{
-  uv_stream_t *s = &PORF_UV_H(handle)->h.stream;
-  char *data = porf_node_u8(bytes) + (size_t)porf_jv_val(start);
-  size_t n = (size_t)(porf_jv_val(end) - porf_jv_val(start));
+  uv_stream_t *s = &PORF_UV_H(${handle})->h.stream;
+  char *data = porf_node_u8(${bytes}) + (size_t)porf_jv_val(${start});
+  size_t n = (size_t)(porf_jv_val(${end}) - porf_jv_val(${start}));
   uv_buf_t buf = uv_buf_init(data, n);
   i32 done = uv_try_write(s, &buf, 1);
-  if (done == (i32)n) status = 0;
-  else if (done < 0 && done != UV_EAGAIN) status = done;
+  if (done == (i32)n) ${status} = 0;
+  else if (done < 0 && done != UV_EAGAIN) ${status} = done;
   else {
     if (done < 0) done = 0;
     porf_uv_write *w = malloc(sizeof(porf_uv_write) + n - done);
@@ -495,7 +539,7 @@ export const write = (handle, bytes, start, end) => {
     buf = uv_buf_init(w->data, n - done);
     i32 err = uv_write(&w->req, s, &buf, 1, porf_uv_write_cb);
     if (err) free(w);
-    status = err ? err : 1;
+    ${status} = err ? err : 1;
   }
 }`;
   return status;
@@ -505,30 +549,30 @@ export const shutdown = handle => {
   let err = 0;
   Porffor.c`{
   uv_shutdown_t *req = malloc(sizeof(uv_shutdown_t));
-  err = uv_shutdown(req, &PORF_UV_H(handle)->h.stream, porf_uv_shutdown_cb);
-  if (err) free(req);
+  ${err} = uv_shutdown(req, &PORF_UV_H(${handle})->h.stream, porf_uv_shutdown_cb);
+  if (${err}) free(req);
 }`;
   return err;
 };
 
 export const close = handle => {
-  Porffor.c`uv_close(&PORF_UV_H(handle)->h.handle, porf_uv_close_cb);`;
+  Porffor.c`uv_close(&PORF_UV_H(${handle})->h.handle, porf_uv_close_cb);`;
 };
 
 export const ref = handle => {
-  Porffor.c`uv_ref(&PORF_UV_H(handle)->h.handle);`;
+  Porffor.c`uv_ref(&PORF_UV_H(${handle})->h.handle);`;
 };
 
 export const unref = handle => {
-  Porffor.c`uv_unref(&PORF_UV_H(handle)->h.handle);`;
+  Porffor.c`uv_unref(&PORF_UV_H(${handle})->h.handle);`;
 };
 
 export const setNoDelay = (handle, enable) => {
-  Porffor.c`uv_tcp_nodelay(&PORF_UV_H(handle)->h.tcp, porf_jv_val(enable) != 0);`;
+  Porffor.c`uv_tcp_nodelay(&PORF_UV_H(${handle})->h.tcp, porf_jv_val(${enable}) != 0);`;
 };
 
 export const setKeepAlive = (handle, enable, delay) => {
-  Porffor.c`uv_tcp_keepalive(&PORF_UV_H(handle)->h.tcp, porf_jv_val(enable) != 0, porf_jv_ptr(delay));`;
+  Porffor.c`uv_tcp_keepalive(&PORF_UV_H(${handle})->h.tcp, porf_jv_val(${enable}) != 0, porf_jv_ptr(${delay}));`;
 };
 
 // IP_TOS, or IPV6_TCLASS on an ipv6 socket
@@ -538,32 +582,33 @@ export const setTypeOfService = (handle, tos) => {
   uv_os_fd_t fd;
   struct sockaddr_storage addr;
   socklen_t len = sizeof(addr);
-  const i32 v = (i32)porf_jv_val(tos);
-  err = uv_fileno(&PORF_UV_H(handle)->h.handle, &fd);
-  if (err == 0 && getsockname(fd, (struct sockaddr*)&addr, &len) == 0) {
-    if (addr.ss_family == AF_INET6) err = setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &v, sizeof(v));
-      else err = setsockopt(fd, IPPROTO_IP, IP_TOS, &v, sizeof(v));
-    if (err) err = -errno;
+  const i32 v = (i32)porf_jv_val(${tos});
+  ${err} = uv_fileno(&PORF_UV_H(${handle})->h.handle, &fd);
+  if (${err} == 0 && getsockname(fd, (struct sockaddr*)&addr, &len) == 0) {
+    if (addr.ss_family == AF_INET6) ${err} = setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &v, sizeof(v));
+      else ${err} = setsockopt(fd, IPPROTO_IP, IP_TOS, &v, sizeof(v));
+    if (${err}) ${err} = -errno;
   }
 }`;
   return err;
 };
 
-// { address, family, port } of either end of a tcp handle, undefined if not connected/bound
+// { address, family, port } of either end of a tcp or udp handle, undefined if not connected/bound
 export const address = (handle, peer) => {
   let ip, family = 0, port = 0, err = 0;
   Porffor.c`{
   struct sockaddr_storage addr;
   struct sockaddr *a = (struct sockaddr*)&addr;
   i32 len = sizeof(addr);
-  porf_uv_handle *h = PORF_UV_H(handle);
-  err = porf_jv_val(peer) ? uv_tcp_getpeername(&h->h.tcp, a, &len) : uv_tcp_getsockname(&h->h.tcp, a, &len);
-  if (err == 0) {
+  porf_uv_handle *h = PORF_UV_H(${handle});
+  if (h->h.handle.type == UV_UDP) ${err} = porf_jv_val(${peer}) ? uv_udp_getpeername(&h->h.udp, a, &len) : uv_udp_getsockname(&h->h.udp, a, &len);
+    else ${err} = porf_jv_val(${peer}) ? uv_tcp_getpeername(&h->h.tcp, a, &len) : uv_tcp_getsockname(&h->h.tcp, a, &len);
+  if (${err} == 0) {
     char s[64];
     i32 f;
-    port = porf_uv_name(a, s, &f);
-    family = f;
-    ip = porf_bstr_of(s, strlen(s));
+    ${port} = porf_uv_name(a, s, &f);
+    ${family} = f;
+    ${ip} = porf_bstr_of(s, strlen(s));
   }
 }`;
   if (err) return undefined;
@@ -575,22 +620,22 @@ export const getaddrinfo = (id, host, family, flags) => {
   let err = 0;
   Porffor.c`{
   porf_uv_dns *d = malloc(sizeof(porf_uv_dns));
-  d->id = (i32)porf_jv_val(id);
+  d->id = (i32)porf_jv_val(${id});
   struct addrinfo hints = { 0 };
-  hints.ai_family = porf_jv_val(family) == 4 ? AF_INET : porf_jv_val(family) == 6 ? AF_INET6 : AF_UNSPEC;
+  hints.ai_family = porf_jv_val(${family}) == 4 ? AF_INET : porf_jv_val(${family}) == 6 ? AF_INET6 : AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
-  hints.ai_flags = porf_jv_val(flags) == 1024 ? AI_ADDRCONFIG : 0;
-  char *s = porf_node_bytes(host, NULL);
-  err = uv_getaddrinfo(porf_uv_loop, &d->req, porf_uv_dns_cb, s, NULL, &hints);
+  hints.ai_flags = porf_jv_val(${flags}) == 1024 ? AI_ADDRCONFIG : 0;
+  char *s = porf_node_bytes(${host}, NULL);
+  ${err} = uv_getaddrinfo(porf_uv_loop, &d->req, porf_uv_dns_cb, s, NULL, &hints);
   free(s);
-  if (err) free(d);
+  if (${err}) free(d);
 }`;
   return err;
 };
 
 export const tcpOpen = (handle, fd) => {
   let err = 0;
-  Porffor.c`err = uv_tcp_open(&PORF_UV_H(handle)->h.tcp, (uv_os_sock_t)porf_jv_val(fd));`;
+  Porffor.c`${err} = uv_tcp_open(&PORF_UV_H(${handle})->h.tcp, (uv_os_sock_t)porf_jv_val(${fd}));`;
   return err;
 };
 
@@ -598,9 +643,9 @@ export const tcpOpen = (handle, fd) => {
 export const guessHandle = fd => {
   let out;
   Porffor.c`{
-  const uv_handle_type t = uv_guess_handle((uv_file)porf_jv_val(fd));
+  const uv_handle_type t = uv_guess_handle((uv_file)porf_jv_val(${fd}));
   const char *name = t == UV_TCP ? "TCP" : t == UV_TTY ? "TTY" : t == UV_UDP ? "UDP" : t == UV_NAMED_PIPE ? "PIPE" : t == UV_FILE ? "FILE" : "UNKNOWN";
-  out = porf_bstr_of(name, strlen(name));
+  ${out} = porf_bstr_of(name, strlen(name));
 }`;
   return out;
 };
@@ -618,4 +663,141 @@ export const uvExceptionWithHostPort = (err, syscall, address, port) => {
   error.address = address;
   if (port) error.port = port;
   return error;
+};
+
+export const udpNew = id => {
+  let p = 0;
+  Porffor.c`{
+  porf_uv_handle *h = porf_uv_new(porf_jv_val(${id}));
+  uv_udp_init(porf_uv_loop, &h->h.udp);
+  ${p} = (f64)(u64)h;
+}`;
+  return p;
+};
+
+export const udpOpen = (handle, fd) => {
+  let err = 0;
+  Porffor.c`${err} = uv_udp_open(&PORF_UV_H(${handle})->h.udp, (uv_os_sock_t)porf_jv_val(${fd}));`;
+  return err;
+};
+
+// flags: 1 ipv6Only, 2 reuseAddr, 4 reusePort
+export const udpBind = (handle, host, port, flags) => {
+  let err = 0;
+  Porffor.c`{
+  struct sockaddr_storage addr;
+  const i32 f = (i32)porf_jv_val(${flags});
+  ${err} = porf_uv_sockaddr(${host}, porf_jv_val(${port}), &addr);
+  if (${err} == 0) ${err} = uv_udp_bind(&PORF_UV_H(${handle})->h.udp, (struct sockaddr*)&addr, (f & 1 ? UV_UDP_IPV6ONLY : 0) | (f & 2 ? UV_UDP_REUSEADDR : 0) | (f & 4 ? UV_UDP_REUSEPORT : 0));
+}`;
+  return err;
+};
+
+// no port disconnects
+export const udpConnect = (handle, host, port) => {
+  let err = 0;
+  Porffor.c`{
+  struct sockaddr_storage addr;
+  const struct sockaddr *to = NULL;
+  if (porf_jv_val(${port})) {
+    ${err} = porf_uv_sockaddr(${host}, porf_jv_val(${port}), &addr);
+    to = (struct sockaddr*)&addr;
+  }
+  if (${err} == 0) ${err} = uv_udp_connect(&PORF_UV_H(${handle})->h.udp, to);
+}`;
+  return err;
+};
+
+export const udpRecvStart = handle => {
+  Porffor.c`uv_udp_recv_start(&PORF_UV_H(${handle})->h.udp, porf_uv_alloc, porf_uv_recv_cb);`;
+};
+
+// size + 1 sent now, 0 queued (a SEND event to id follows), else an error. no port sends to the connected peer
+export const udpSend = (handle, id, bytes, host, port) => {
+  const n = bytes.length;
+  let status = 0;
+  Porffor.c`{
+  uv_udp_t *u = &PORF_UV_H(${handle})->h.udp;
+  char *data = porf_node_u8(${bytes});
+  const size_t len = (size_t)porf_jv_val(${n});
+  struct sockaddr_storage addr;
+  const struct sockaddr *to = NULL;
+  if (porf_jv_val(${port})) {
+    ${status} = porf_uv_sockaddr(${host}, porf_jv_val(${port}), &addr);
+    to = (struct sockaddr*)&addr;
+  }
+  if (${status} == 0) {
+    uv_buf_t buf = uv_buf_init(data, len);
+    const i32 sent = uv_udp_try_send(u, &buf, 1, to);
+    if (sent >= 0) ${status} = sent + 1;
+    else if (sent != UV_EAGAIN && sent != UV_ENOSYS) ${status} = sent;
+    else {
+      porf_uv_send *s = malloc(sizeof(porf_uv_send) + len);
+      s->id = (i32)porf_jv_val(${id});
+      memcpy(s->data, data, len);
+      buf = uv_buf_init(s->data, len);
+      ${status} = uv_udp_send(&s->req, u, &buf, 1, to, porf_uv_send_cb);
+      if (${status}) free(s);
+    }
+  }
+}`;
+  return status;
+};
+
+// empty source: from any source, empty iface: the default interface
+export const udpMembership = (handle, group, iface, source, join) => {
+  let err = 0;
+  Porffor.c`{
+  char *g = porf_node_bytes(${group}, NULL), *i = porf_node_bytes(${iface}, NULL), *s = porf_node_bytes(${source}, NULL);
+  uv_udp_t *u = &PORF_UV_H(${handle})->h.udp;
+  const uv_membership m = porf_jv_val(${join}) ? UV_JOIN_GROUP : UV_LEAVE_GROUP;
+  ${err} = *s ? uv_udp_set_source_membership(u, g, *i ? i : NULL, s, m) : uv_udp_set_membership(u, g, *i ? i : NULL, m);
+  free(g);
+  free(i);
+  free(s);
+}`;
+  return err;
+};
+
+// option: 0 broadcast, 1 ttl, 2 multicast ttl, 3 multicast loopback
+export const udpSet = (handle, option, value) => {
+  let err = 0;
+  Porffor.c`{
+  uv_udp_t *u = &PORF_UV_H(${handle})->h.udp;
+  const i32 v = (i32)porf_jv_val(${value}), o = (i32)porf_jv_val(${option});
+  ${err} = o == 0 ? uv_udp_set_broadcast(u, v) : o == 1 ? uv_udp_set_ttl(u, v) : o == 2 ? uv_udp_set_multicast_ttl(u, v) : uv_udp_set_multicast_loop(u, v);
+}`;
+  return err;
+};
+
+export const udpSetMulticastInterface = (handle, iface) => {
+  let err = 0;
+  Porffor.c`{
+  char *s = porf_node_bytes(${iface}, NULL);
+  ${err} = uv_udp_set_multicast_interface(&PORF_UV_H(${handle})->h.udp, s);
+  free(s);
+}`;
+  return err;
+};
+
+// size 0 reads, else sets. the size or an error
+export const bufferSize = (handle, size, recv) => {
+  let out = 0;
+  Porffor.c`{
+  i32 v = (i32)(u32)porf_jv_val(${size});
+  uv_handle_t *h = &PORF_UV_H(${handle})->h.handle;
+  const i32 err = porf_jv_val(${recv}) ? uv_recv_buffer_size(h, &v) : uv_send_buffer_size(h, &v);
+  ${out} = err ? err : v;
+}`;
+  return out;
+};
+
+// queued bytes, or queued sends if count
+export const udpSendQueue = (handle, count) => {
+  let out = 0;
+  Porffor.c`{
+  uv_udp_t *u = &PORF_UV_H(${handle})->h.udp;
+  ${out} = porf_jv_val(${count}) ? uv_udp_get_send_queue_count(u) : uv_udp_get_send_queue_size(u);
+}`;
+  return out;
 };

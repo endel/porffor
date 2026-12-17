@@ -1,5 +1,3 @@
-import type {} from './porffor.d.ts';
-
 // 20.4.1.1 Symbol ([ description ])
 // https://tc39.es/ecma262/#sec-symbol-description
 export const Symbol = function (description: any): Symbol {
@@ -63,7 +61,7 @@ export const __Symbol_prototype_valueOf = function (this: Symbol) {
   return this;
 };
 
-export const __Symbol_prototype_Symbol_toPrimitive = function (this: Symbol, hint: any) {
+export const __Symbol_prototype_Symbol_toPrimitive = function (this: Symbol) {
   return this;
 };
 

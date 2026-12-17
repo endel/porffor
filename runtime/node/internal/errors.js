@@ -37,10 +37,29 @@ const describeType = value => {
   return `type string (${value.includes("'") ? JSON.stringify(value) : `'${value}'`})`;
 };
 
-// a phrase ("of type string", "an instance of Buffer") or a list of type and class names
+const kTypes = [ 'string', 'function', 'number', 'object', 'Function', 'Object', 'boolean', 'bigint', 'symbol' ];
+
+// a phrase ("of type string", "an instance of Buffer") or a list of names
 const describeExpected = expected => {
   if (typeof expected === 'string' && /^(of type|an? |one of)/.test(expected)) return expected;
-  return [ expected ].flat().map(x => /^[A-Z]/.test(x) && x !== 'Function' && x !== 'Object' ? `an instance of ${x}` : `of type ${x.toLowerCase()}`).join(' or ');
+  const types = [], instances = [], other = [];
+  for (const x of [ expected ].flat()) {
+    if (kTypes.includes(x)) types.push(x.toLowerCase());
+      else if (/^([A-Z][a-z0-9]*)+$/.test(x)) instances.push(x);
+      else other.push(x);
+  }
+  if (instances.length > 0 && types.includes('object')) {
+    types.splice(types.indexOf('object'), 1);
+    instances.push('Object');
+  }
+
+  const list = items => items.length > 2 ? `${items.slice(0, -1).join(', ')}, or ${items[items.length - 1]}` : items.join(' or ');
+  const parts = [];
+  if (types.length > 0) parts.push(`${types.length > 1 ? 'one of type' : 'of type'} ${list(types)}`);
+  if (instances.length > 0) parts.push(`an instance of ${list(instances)}`);
+  if (other.length > 1) parts.push(`one of ${list(other)}`);
+    else if (other.length === 1) parts.push(`${other[0].toLowerCase() !== other[0] ? 'an ' : ''}${other[0]}`);
+  return parts.join(' or ');
 };
 
 const argLabel = name => name.endsWith(' argument') ? name : `"${name}" ${name.includes('.') ? 'property' : 'argument'}`;
@@ -52,7 +71,19 @@ export const errInvalidArgValue = (name, value, reason = 'is invalid', Base = Ty
   return make(Base, 'ERR_INVALID_ARG_VALUE', `The ${name.includes('.') ? 'property' : 'argument'} '${name}' ${reason}. Received ${inspected}`);
 };
 
-export const errOutOfRange = (name, range, value) => make(RangeError, 'ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be ${range}. Received ${typeof value === 'bigint' ? `${value}n` : value}`);
+// 4_294_967_296
+const separated = value => {
+  const s = String(value), start = s[0] === '-' ? 1 : 0;
+  let i = s.length, out = '';
+  for (; i >= start + 4; i -= 3) out = `_${s.slice(i - 3, i)}${out}`;
+  return s.slice(0, i) + out;
+};
+export const errOutOfRange = (name, range, value) => {
+  let received = value;
+  if (typeof value === 'bigint') received = `${value > 2 ** 32 || value < -(2 ** 32) ? separated(value) : value}n`;
+    else if (Number.isInteger(value) && Math.abs(value) > 2 ** 32) received = separated(value);
+  return make(RangeError, 'ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be ${range}. Received ${received}`);
+};
 export const errInvalidUri = () => make(URIError, 'ERR_INVALID_URI', 'URI malformed');
 export const errEventRecursion = type => make(Error, 'ERR_EVENT_RECURSION', `The event "${type}" is already being dispatched`);
 export const errUnknownEncoding = encoding => make(TypeError, 'ERR_UNKNOWN_ENCODING', `Unknown encoding: ${encoding}`);
@@ -82,6 +113,7 @@ export const validatePort = (port, name = 'Port', allowZero = true) => {
   return port | 0;
 };
 export const errInvalidIpAddress = ip => make(TypeError, 'ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${ip}`);
+export const errInvalidBufferSize = bits => make(RangeError, 'ERR_INVALID_BUFFER_SIZE', `Buffer size must be a multiple of ${bits}-bits`);
 export const errBufferOutOfBounds = name => make(RangeError, 'ERR_BUFFER_OUT_OF_BOUNDS', name ? `"${name}" is outside of buffer bounds` : 'Attempt to access memory outside buffer bounds');
 // info is { errno, code, message, syscall } of the failed call
 export const systemError = (code, prefix, info) => {
@@ -94,6 +126,14 @@ export const systemError = (code, prefix, info) => {
   if (info.dest !== undefined) err.dest = info.dest;
   return err;
 };
+export const errSocketAlreadyBound = () => make(Error, 'ERR_SOCKET_ALREADY_BOUND', 'Socket is already bound');
+export const errSocketBadType = () => make(TypeError, 'ERR_SOCKET_BAD_TYPE', 'Bad socket type specified. Valid types are: udp4, udp6');
+export const errSocketBadBufferSize = () => make(TypeError, 'ERR_SOCKET_BAD_BUFFER_SIZE', 'Buffer size must be a positive integer');
+export const errSocketBufferSize = info => systemError('ERR_SOCKET_BUFFER_SIZE', 'Could not get or set buffer size', info);
+export const errSocketDgramIsConnected = () => make(Error, 'ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
+export const errSocketDgramNotConnected = () => make(Error, 'ERR_SOCKET_DGRAM_NOT_CONNECTED', 'Not connected');
+export const errSocketDgramNotRunning = () => make(Error, 'ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+export const errInvalidFdType = type => make(TypeError, 'ERR_INVALID_FD_TYPE', `Unsupported fd type: ${type}`);
 export const errServerNotRunning = () => make(Error, 'ERR_SERVER_NOT_RUNNING', 'Server is not running.');
 export const errServerAlreadyListen = () => make(Error, 'ERR_SERVER_ALREADY_LISTEN', 'Listen method has been called more than once without closing.');
 export const errHttpHeadersSent = action => make(Error, 'ERR_HTTP_HEADERS_SENT', `Cannot ${action} headers after they are sent to the client`);
@@ -126,6 +166,10 @@ export const errInvalidFileUrlPath = (reason, input) => Object.assign(make(TypeE
 export const errInvalidTuple = (name, tuple) => make(TypeError, 'ERR_INVALID_TUPLE', `${name} must be an iterable ${tuple} tuple`);
 export const errEncodingNotSupported = encoding => make(RangeError, 'ERR_ENCODING_NOT_SUPPORTED', `The "${encoding}" encoding is not supported`);
 export const errEncodingInvalidEncodedData = encoding => codedError(TypeError, 'ERR_ENCODING_INVALID_ENCODED_DATA', `The encoded data was not valid for encoding ${encoding}`);
+export const errFalsyValueRejection = reason => Object.assign(make(Error, 'ERR_FALSY_VALUE_REJECTION', 'Promise was rejected with falsy value'), { reason });
+export const errThrottled = () => make(Error, 'ERR_THROTTLED', 'The call was dropped by the throttled function');
+export const errUncaughtExceptionCaptureAlreadySet = () => make(Error, 'ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET',
+  '`process.setupUncaughtExceptionCapture()` was called while a capture callback was already active');
 export const errZlibInitializationFailed = (message = 'Initialization failed') => make(Error, 'ERR_ZLIB_INITIALIZATION_FAILED', message);
 
 export const abortError = (cause, message = 'The operation was aborted') => {
