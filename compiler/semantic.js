@@ -117,6 +117,15 @@ const markWrite = node => {
   if (node.type === 'RestElement') markWrite(node.argument);
 };
 
+// a binding found to hold something else than a number: those written from it while it looked like one may too
+const notNumberStorage = node => {
+  if (node._storageType === null) return;
+  node._storageType = null;
+  if (node._storageDependents) for (const x of node._storageDependents) notNumberStorage(x);
+};
+// the bindings whose numbers storageExpressionType relied on
+let storageReads = null;
+
 const recordStorageWrite = (target, value, entry = false) => {
   if (!target || typeof target !== 'object') return;
 
@@ -127,7 +136,13 @@ const recordStorageWrite = (target, value, entry = false) => {
     // what a parameter is assigned in its function: a type inferred from its callers holds only if these keep it
     if (variable.node._param && !entry) (variable.node._paramWrites ??= []).push(value);
     if (variable.node._storageType !== null) {
-      variable.node._storageType = storageExpressionType(value) === TYPES.number ? TYPES.number : null;
+      storageReads = [];
+      const number = storageExpressionType(value) === TYPES.number;
+      if (number) {
+        variable.node._storageType = TYPES.number;
+        for (const x of storageReads) if (x !== variable.node) (x._storageDependents ??= new Set()).add(variable.node);
+      } else notNumberStorage(variable.node);
+      storageReads = null;
       if (variable.node._storageInt !== false) {
         const deps = variable.node._storageIntDeps ??= [];
         variable.node._storageInt = variable.node._storageType != null && storageExpressionInt(value, deps);
@@ -158,7 +173,7 @@ const markMaybeUndefinedStorage = node => {
   if (node?.type !== 'Identifier') return;
 
   const variable = node._resolvedVariable ?? node._variable ?? resolveVariable(node.name);
-  if (variable?.node?._uninitialized) variable.node._storageType = null;
+  if (variable?.node?._uninitialized) notNumberStorage(variable.node);
 };
 
 const undefinedCheckTarget = (left, right) => {
@@ -212,7 +227,10 @@ const storageExpressionType = node => {
   if (node.type === 'Identifier') {
     if (node.name === 'undefined') return TYPES.undefined;
     if (node.name === 'NaN' || node.name === 'Infinity') return TYPES.number;
-    return !node._noStorageInfer && (node._resolvedVariable ?? resolveVariable(node.name))?.node?._storageType === TYPES.number ? TYPES.number : null;
+    const variable = node._noStorageInfer ? null : (node._resolvedVariable ?? resolveVariable(node.name))?.node;
+    if (variable?._storageType !== TYPES.number) return null;
+    storageReads?.push(variable);
+    return TYPES.number;
   }
 
   if (node.type === 'UnaryExpression') {
