@@ -541,13 +541,16 @@ export const BuiltinVars = ({ builtinFuncs }) => {
 export const fullPrototypes = new Set();
 
 // Math calls computed at the call: no boxed call into the builtin, and for min and max no array made of the
-// arguments. Each takes (scope, call, { generate, numValue, valNumber, reuse, toUint32 }) and returns null for a call it leaves alone.
-const mathArgs = (scope, decl, most, { generate, numValue, reuse }) => {
+// arguments. Each takes (scope, call, { generate, numValue, valNumber, snapshot, toUint32 }) and returns null for a call it leaves alone.
+const mathArgs = (scope, decl, most, { generate, numValue, snapshot }) => {
   const args = decl.arguments;
   if (args.length === 0 || args.length > most || args.some(x => x.type === 'SpreadElement')) return null;
   // + is ToNumber, and nothing at all for a known number. Held in temps: C leaves the order of a call's arguments open
-  const nums = args.map(x => numValue(generate(scope, { type: 'UnaryExpression', operator: '+', prefix: true, argument: x })));
-  return nums.length === 1 ? nums : nums.map(x => reuse(scope, x));
+  // before the next is made, which may assign what this one reads
+  return args.map(x => {
+    const n = numValue(generate(scope, { type: 'UnaryExpression', operator: '+', prefix: true, argument: x }));
+    return args.length === 1 ? n : snapshot(scope, n);
+  });
 };
 export const InlineCalls = {};
 for (const op of [ 'floor', 'ceil', 'trunc', 'round', 'abs', 'sqrt' ]) {

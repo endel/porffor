@@ -1223,6 +1223,7 @@ const rawIntOp = (op, left, right) => {
 // reuse, but copy variables too: a later operand may reassign them (x < (x = 1))
 const snapshot = (scope, expr) => {
   const k = expr[N_KIND];
+  if (k === K.Convert && expr[N_TYPE] === T.f64 && expr[N_B][N_KIND] === K.Local && !globalThis.precompile) return Convert(T.f64, tmp(scope, expr[N_B][N_TYPE], expr[N_B]), expr[N_C]);
   return k === K.Local || k === K.Global ? tmp(scope, expr[N_TYPE], expr) : reuse(scope, expr);
 };
 const reuseBefore = (scope, expr, nodes) => nodes.length > 0 ? snapshot(scope, expr) : reuse(scope, expr);
@@ -2617,7 +2618,7 @@ const generateCall = (scope, decl, valueUnused = false) => {
 
   // a builtin with a form for the call site, unless the program put its own function there
   if (name && Object.hasOwn(InlineCalls, name) && name in builtinFuncs && !decl._new && !decl.optional && !decl._funcIdx && !decl.callee._resolvedVariable && !objectHackAssigned.has(name)) {
-    const inlined = InlineCalls[name](scope, decl, { generate, numValue, valNumber, reuse, toUint32 });
+    const inlined = InlineCalls[name](scope, decl, { generate, numValue, valNumber, snapshot, toUint32 });
     if (inlined) return inlined;
   }
 
