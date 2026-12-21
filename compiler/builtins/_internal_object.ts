@@ -155,6 +155,7 @@ export const __Porffor_object_newProtoCached = (fn: any, site: i32): any => {
       // not an accessor (0b0001), configurable (0b0010) or writable (0b1000)
       if (slot != 0) if ((__Porffor_object_slotFlags(u, slot - 1) & 0b1011) == 0) {
         if (Porffor.IR.ptr(newProtos) == 0) newProtos = Porffor.array.new(64);
+        Porffor.c`porf_new_site_clear(${site});`;
         (newProtos as any[])[at] = fn;
         (newProtos as any[])[at + 1] = proto;
       }
@@ -224,6 +225,26 @@ export const __Porffor_object_newFromProtoAt = (capacity: i32, proto: any, site:
   const at: i32 = newRecent + ((Porffor.IR.ptr(obj) >> 4) & 127) * 8;
   Porffor.IR.storeI32(at, 0, Porffor.IR.ptr(obj));
   Porffor.IR.storeI32(at, 4, site);
+  return obj;
+};
+
+// new F() at a site, out of line: its object as newFromProtoAt makes it, and the site's entry of porf_new_cache filled
+// when F's prototype is cached (newProtos holds F, keeping it alive) and the object got the prototype's root shape,
+// so porf_new_site makes the next one inline
+export const __Porffor_object_newSiteMiss = (capacity: i32, fn: any, site: i32, hint: i32): object => {
+  const proto: any = __Porffor_object_newProtoCached(fn, site);
+  const obj: object = __Porffor_object_newFromProtoAt(capacity, proto, hint);
+  let ok: i32 = 0;
+  if (Porffor.type(fn) == Porffor.TYPES.function) if (Porffor.type(proto) == Porffor.TYPES.object) if (Porffor.IR.ptr(newProtos) != 0) {
+    const cached: any = (newProtos as any[])[site * 2];
+    if (Porffor.type(cached) == Porffor.TYPES.function) if (Porffor.IR.ptr(cached) == Porffor.IR.ptr(fn))
+      if (Porffor.IR.ptr(proto) == newProtoLast) if (newProtoShape != 0) if (Porffor.IR.loadU16(obj, 6) == newProtoShape) ok = 1;
+  }
+  const fp: i32 = Porffor.IR.ptr(fn);
+  const pp: i32 = Porffor.IR.ptr(proto);
+  const shape: i32 = newProtoShape;
+  const recent: i32 = newRecent;
+  Porffor.c`porf_new_site_fill(${site}, ${ok}, ${fp}, ${pp}, ${shape}, ${recent});`;
   return obj;
 };
 
@@ -1822,6 +1843,24 @@ export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => 
           }
           return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(values, i), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(values, i), 0));
         }
+        // a prototype's method, getter or data (node classes' getUpdateType over a dozen classes): the shared entry
+        // tested as the site's own are, without icSlow (which would also evict this site's entries each read)
+        if (Porffor.fastAnd(Porffor.IR.loadI32(m, 0) == shape, Porffor.IR.loadI32(m, 16) == key)) {
+          const mepoch: i32 = Porffor.IR.loadI32(m, 12);
+          const holder: i32 = Porffor.IR.loadI32(m, 4);
+          const at: i32 = Porffor.IR.loadI32(m, 8);
+          const proto: i32 = Porffor.IR.loadI32(_obj, 8);
+          if (Porffor.fastAnd(holder != 0, at > 0xffff, Porffor.IR.loadU16(holder, 6) == ((at >> 16) & 0xffff))) {
+            const hvalues: i32 = Porffor.IR.loadI32(holder, 12);
+            const hi: i32 = at & 0xffff;
+            if (Porffor.fastAnd(mepoch == -1, Porffor.fastOr(holder == proto, proto == 0)))
+              return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(hvalues, hi), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(hvalues, hi), 0));
+            if (Porffor.fastAnd(mepoch == -3, Porffor.fastOr(holder == proto, proto == 0)))
+              return __Porffor_object_icGetter(Porffor.IR.loadI32(__Porffor_object_valueAt(hvalues, hi), 0), _obj);
+            if (Porffor.fastAnd(mepoch == icEpoch, Porffor.fastOr(proto == 0, (Porffor.IR.loadU8(proto, 4) & 0b10000) != 0)))
+              return Porffor.as(Porffor.IR.loadF64(__Porffor_object_valueAt(hvalues, hi), 0), Porffor.IR.loadU8(__Porffor_object_typeAt(hvalues, hi), 0));
+          }
+        }
       }
     }
   }
@@ -1866,6 +1905,9 @@ export const __Porffor_object_get_keyed = (_obj: any, key: any, slot: i32): any 
         }
         return __Porffor_object_get_keyedString(_obj, key, kp, shape, e);
       }
+      // a dictionary (a record keyed by names, `dict[name]`): its own data entry found by hash, read in place
+      const entryPtr: i32 = __Porffor_object_lookupEntry(_obj, key, __Porffor_object_hash(key));
+      if (entryPtr != 0) if ((Porffor.IR.loadU8(entryPtr, 16) & 0b0001) == 0) return Porffor.as(Porffor.IR.loadUnF64(entryPtr, 8), Porffor.IR.loadU8(entryPtr, 17));
     }
   }
   return __Porffor_object_get(_obj, key);
@@ -2277,6 +2319,8 @@ export const __Porffor_object_set = (_obj: any, key: any, value: any): any => {
   if (slot == 0) {
     // builtin-typed values inherit setters and getter-only accessors from their hidden prototype
     let proto: any = trueType == Porffor.TYPES.object ? __Porffor_object_getPrototype(obj) : __Porffor_object_getPrototypeWithHidden(obj, trueType);
+    // undefined: the implicit Object.prototype, whose setters apply too
+    if (Porffor.fastAnd(trueType == Porffor.TYPES.object, Porffor.type(proto) == Porffor.TYPES.undefined)) proto = __Object_prototype;
     if (hash == 212292208) if (Porffor.fastAnd(Porffor.strcmp(key, '__proto__'), proto !== null)) {
       // set prototype
       if (Porffor.object.isObjectOrNull(value)) __Object_setPrototypeOf(_obj, value);
@@ -2297,6 +2341,7 @@ export const __Porffor_object_set = (_obj: any, key: any, value: any): any => {
         if ((slot = __Porffor_object_find(proto, key, hash)) != 0) break;
 
         proto = __Porffor_object_getPrototype(proto);
+        if (Porffor.type(proto) == Porffor.TYPES.undefined) proto = __Object_prototype;
         if (Porffor.comptime.flag`hasFunc.Proxy`) {
           if (Porffor.type(proto) == Porffor.TYPES.proxy) {
             __Porffor_proxy_set(proto, key, value, _obj);
@@ -2380,6 +2425,8 @@ export const __Porffor_object_set_withHash = (_obj: any, key: any, value: any, h
     // check prototype chain for setter
     // builtin-typed values inherit setters and getter-only accessors from their hidden prototype
     let proto: any = trueType == Porffor.TYPES.object ? __Porffor_object_getPrototype(obj) : __Porffor_object_getPrototypeWithHidden(obj, trueType);
+    // undefined: the implicit Object.prototype, whose setters apply too
+    if (Porffor.fastAnd(trueType == Porffor.TYPES.object, Porffor.type(proto) == Porffor.TYPES.undefined)) proto = __Object_prototype;
     if (Porffor.fastAnd(proto != null, __Porffor_object_mayHaveSetter(hash))) {
       if (Porffor.comptime.flag`hasFunc.Proxy`) {
         if (Porffor.type(proto) == Porffor.TYPES.proxy) {
@@ -2393,6 +2440,7 @@ export const __Porffor_object_set_withHash = (_obj: any, key: any, value: any, h
         if ((slot = __Porffor_object_find(proto, key, hash)) != 0) break;
 
         proto = __Porffor_object_getPrototype(proto);
+        if (Porffor.type(proto) == Porffor.TYPES.undefined) proto = __Object_prototype;
         if (Porffor.comptime.flag`hasFunc.Proxy`) {
           if (Porffor.type(proto) == Porffor.TYPES.proxy) {
             __Porffor_proxy_set(proto, key, value, _obj);
@@ -2543,6 +2591,8 @@ export const __Porffor_object_setStrict = (_obj: any, key: any, value: any): any
   if (slot == 0) {
     // builtin-typed values inherit setters and getter-only accessors from their hidden prototype
     let proto: any = trueType == Porffor.TYPES.object ? __Porffor_object_getPrototype(obj) : __Porffor_object_getPrototypeWithHidden(obj, trueType);
+    // undefined: the implicit Object.prototype, whose setters apply too
+    if (Porffor.fastAnd(trueType == Porffor.TYPES.object, Porffor.type(proto) == Porffor.TYPES.undefined)) proto = __Object_prototype;
     if (hash == 212292208) if (Porffor.fastAnd(Porffor.strcmp(key, '__proto__'), proto !== null)) {
       // set prototype
       if (Porffor.object.isObjectOrNull(value)) __Object_setPrototypeOf(_obj, value);
@@ -2564,6 +2614,7 @@ export const __Porffor_object_setStrict = (_obj: any, key: any, value: any): any
         if ((slot = __Porffor_object_find(proto, key, hash)) != 0) break;
 
         proto = __Porffor_object_getPrototype(proto);
+        if (Porffor.type(proto) == Porffor.TYPES.undefined) proto = __Object_prototype;
         if (Porffor.comptime.flag`hasFunc.Proxy`) {
           if (Porffor.type(proto) == Porffor.TYPES.proxy) {
             __Porffor_proxy_set(proto, key, value, _obj);
@@ -2647,6 +2698,8 @@ export const __Porffor_object_setStrict_withHash = (_obj: any, key: any, value: 
     // check prototype chain for setter
     // builtin-typed values inherit setters and getter-only accessors from their hidden prototype
     let proto: any = trueType == Porffor.TYPES.object ? __Porffor_object_getPrototype(obj) : __Porffor_object_getPrototypeWithHidden(obj, trueType);
+    // undefined: the implicit Object.prototype, whose setters apply too
+    if (Porffor.fastAnd(trueType == Porffor.TYPES.object, Porffor.type(proto) == Porffor.TYPES.undefined)) proto = __Object_prototype;
     if (Porffor.fastAnd(proto != null, __Porffor_object_mayHaveSetter(hash))) {
       if (Porffor.comptime.flag`hasFunc.Proxy`) {
         if (Porffor.type(proto) == Porffor.TYPES.proxy) {
@@ -2661,6 +2714,7 @@ export const __Porffor_object_setStrict_withHash = (_obj: any, key: any, value: 
         if ((slot = __Porffor_object_find(proto, key, hash)) != 0) break;
 
         proto = __Porffor_object_getPrototype(proto);
+        if (Porffor.type(proto) == Porffor.TYPES.undefined) proto = __Object_prototype;
         if (Porffor.comptime.flag`hasFunc.Proxy`) {
           if (Porffor.type(proto) == Porffor.TYPES.proxy) {
             __Porffor_proxy_set(proto, key, value, _obj);

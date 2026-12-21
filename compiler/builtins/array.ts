@@ -1162,6 +1162,67 @@ export const __Array_prototype_splice = function (this: any, _argc: i32, start: 
   return A;
 };
 
+// arr.splice(start, deleteCount) as a statement: splice with no items and its result unused, so neither the
+// arguments nor the items need an array. Same steps otherwise, the species lookup included
+export const __Porffor_array_spliceDrop = function (this: any, start: any, deleteCount: any) {
+  const O: any = ecma262.ToObject(this);
+  const len: number = __Porffor_array_lengthOf(O);
+  const actualStart: number = __Porffor_array_clampIndex(start, len);
+  const actualDeleteCount: number = __Porffor_array_spliceCount(2, deleteCount, len, actualStart);
+  const newLen: number = len - actualDeleteCount;
+
+  // ArraySpeciesCreate's steps: a plain array nobody sees is not created
+  let plain: boolean = true;
+  let C: any;
+  if (Porffor.type(O) == Porffor.TYPES.array) {
+    if (__Porffor_object_underlyingPtr(O) == 0) {
+      const proto: any = __Porffor_object_getHiddenPrototype(Porffor.TYPES.array);
+      if (proto != __Object_prototype) { C = __Porffor_object_get(proto, 'constructor'); plain = false; }
+    } else {
+      C = __Porffor_object_get(O, 'constructor'); plain = false;
+    }
+    if (!plain) {
+      if (C === Array) plain = true;
+      else {
+        if (Porffor.object.isObject(C)) {
+          C = C[Symbol.species];
+          if (C === null) C = undefined;
+        }
+        if (C === undefined || C === Array) plain = true;
+      }
+    }
+  }
+
+  if (plain) {
+    if (Porffor.type(O) == Porffor.TYPES.array) if (__Porffor_array_fastMove(O as any[], actualStart, len)) {
+      const arr: any[] = O;
+      const s: i32 = actualStart;
+      const dc: i32 = actualDeleteCount;
+      const entries: i32 = __Porffor_array_ensure(arr, newLen);
+      if (dc > 0) Porffor.IR.copy(entries + s * 8, entries + (s + dc) * 8, (len - s - dc) * 8);
+      Porffor.IR.gcBarrier(arr, Porffor.TYPES.array);
+      __Porffor_array_setLength(arr, newLen);
+      return;
+    }
+  } else {
+    if (!ecma262.IsConstructor(C)) throw new TypeError('Species is not a constructor');
+    const A: any = Porffor.call(C, [ actualDeleteCount ], null, C);
+    for (let k: number = 0; k < actualDeleteCount; k++) {
+      if (__Porffor_array_hasProperty(O, actualStart + k)) __Porffor_array_createDataProperty(A, k, __Porffor_array_get(O, actualStart + k));
+    }
+    __Porffor_array_setLengthOf(A, actualDeleteCount);
+  }
+
+  if (actualDeleteCount > 0) {
+    for (let k: number = actualStart; k < len - actualDeleteCount; k++) {
+      if (__Porffor_array_hasProperty(O, k + actualDeleteCount)) __Porffor_array_set(O, k, __Porffor_array_get(O, k + actualDeleteCount));
+        else __Porffor_array_deleteProperty(O, k);
+    }
+    for (let k: number = len; k > newLen; k--) __Porffor_array_deleteProperty(O, k - 1);
+  }
+  __Porffor_array_setLengthOf(O, newLen);
+};
+
 // 23.1.3.7 Array.prototype.fill (value [, start [, end]])
 // https://tc39.es/ecma262/#sec-array.prototype.fill
 export const __Array_prototype_fill = function (this: any, value: any, start: any = undefined, end: any = undefined) {
@@ -1649,8 +1710,8 @@ export const __Array_prototype_forEach = function (this: any, callbackFn: any, t
   if (Porffor.type(O) == Porffor.TYPES.array) {
     const arr: any[] = O;
     for (let i: i32 = 0; i < len; i++) {
-      if (__Porffor_array_has(arr, i)) callbackFn.call(thisArg, arr[i], i, O);
-        else if (__Porffor_array_hasProperty(arr, i)) callbackFn.call(thisArg, __Porffor_object_get(arr, i), i, O);
+      if (__Porffor_array_has(arr, i)) Porffor.callThis(callbackFn, thisArg, arr[i], i, O);
+        else if (__Porffor_array_hasProperty(arr, i)) Porffor.callThis(callbackFn, thisArg, __Porffor_object_get(arr, i), i, O);
     }
 
     return undefined;
@@ -1663,7 +1724,7 @@ export const __Array_prototype_forEach = function (this: any, callbackFn: any, t
     //   i. Let kValue be ? Get(O, Pk).
     //   ii. Perform ? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »).
     // d. Set k to k + 1.
-    if (__Porffor_array_hasProperty(O, k)) callbackFn.call(thisArg, O[k], k, O);
+    if (__Porffor_array_hasProperty(O, k)) Porffor.callThis(callbackFn, thisArg, O[k], k, O);
   }
 
   // 6. Return undefined.
@@ -1698,7 +1759,7 @@ export const __Array_prototype_filter = function (this: any, callbackFn: any, th
         else if (__Porffor_array_hasProperty(arr, i)) kValue = __Porffor_object_get(arr, i);
         else continue;
 
-      if (callbackFn.call(thisArg, kValue, i, O)) out[to++] = kValue;
+      if (!!Porffor.callThis(callbackFn, thisArg, kValue, i, O)) out[to++] = kValue;
     }
 
     return out;
@@ -1714,7 +1775,7 @@ export const __Array_prototype_filter = function (this: any, callbackFn: any, th
 
       // ii. Let selected be ToBoolean(? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »)).
       // iii. If selected is true, then
-      if (callbackFn.call(thisArg, kValue, k, O)) {
+      if (!!Porffor.callThis(callbackFn, thisArg, kValue, k, O)) {
         // 1. Perform ? CreateDataPropertyOrThrow(A, ! ToString(𝔽(to)), kValue).
         // 2. Set to to to + 1.
         __Porffor_array_createDataProperty(A, to++, kValue);
@@ -1748,8 +1809,8 @@ export const __Array_prototype_map = function (this: any, callbackFn: any, thisA
     const arr: any[] = O;
     const out: any[] = A;
     for (let i: i32 = 0; i < len; i++) {
-      if (__Porffor_array_has(arr, i)) out[i] = callbackFn.call(thisArg, arr[i], i, O);
-        else if (__Porffor_array_hasProperty(arr, i)) out[i] = callbackFn.call(thisArg, __Porffor_object_get(arr, i), i, O);
+      if (__Porffor_array_has(arr, i)) out[i] = Porffor.callThis(callbackFn, thisArg, arr[i], i, O);
+        else if (__Porffor_array_hasProperty(arr, i)) out[i] = Porffor.callThis(callbackFn, thisArg, __Porffor_object_get(arr, i), i, O);
     }
 
     return out;
@@ -1763,7 +1824,7 @@ export const __Array_prototype_map = function (this: any, callbackFn: any, thisA
       // i. Let kValue be ? Get(O, Pk).
       // ii. Let mappedValue be ? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »).
       // iii. Perform ? CreateDataPropertyOrThrow(A, Pk, mappedValue).
-      __Porffor_array_createDataProperty(A, k, callbackFn.call(thisArg, __Porffor_array_get(O, k), k, O));
+      __Porffor_array_createDataProperty(A, k, Porffor.callThis(callbackFn, thisArg, __Porffor_array_get(O, k), k, O));
     }
     // d. Set k to k + 1.
   }
@@ -1794,7 +1855,7 @@ export const __Array_prototype_every = function (this: any, callbackFn: any, thi
         else if (__Porffor_array_hasProperty(arr, i)) kValue = __Porffor_object_get(arr, i);
         else continue;
 
-      if (!callbackFn.call(thisArg, kValue, i, O)) return false;
+      if (!Porffor.callThis(callbackFn, thisArg, kValue, i, O)) return false;
     }
 
     return true;
@@ -1808,7 +1869,7 @@ export const __Array_prototype_every = function (this: any, callbackFn: any, thi
       // i. Let kValue be ? Get(O, Pk).
       // ii. Let testResult be ToBoolean(? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »)).
       // iii. If testResult is false, return false.
-      if (!callbackFn.call(thisArg, O[k], k, O)) return false;
+      if (!Porffor.callThis(callbackFn, thisArg, O[k], k, O)) return false;
     }
     // d. Set k to k + 1.
   }
@@ -1839,7 +1900,7 @@ export const __Array_prototype_some = function (this: any, callbackFn: any, this
         else if (__Porffor_array_hasProperty(arr, i)) kValue = __Porffor_object_get(arr, i);
         else continue;
 
-      if (callbackFn.call(thisArg, kValue, i, O)) return true;
+      if (!!Porffor.callThis(callbackFn, thisArg, kValue, i, O)) return true;
     }
 
     return false;
@@ -1853,7 +1914,7 @@ export const __Array_prototype_some = function (this: any, callbackFn: any, this
       // i. Let kValue be ? Get(O, Pk).
       // ii. Let testResult be ToBoolean(? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »)).
       // iii. If testResult is true, return true.
-      if (callbackFn.call(thisArg, O[k], k, O)) return true;
+      if (!!Porffor.callThis(callbackFn, thisArg, O[k], k, O)) return true;
     }
     // d. Set k to k + 1.
   }
@@ -2069,29 +2130,80 @@ export const __ecma262_CompareArrayElements = (x: any, y: any, comparefn: any): 
   return v;
 };
 
+// natural merge sort (TimSort's shape, no galloping): runs found as they are (a strictly descending one reversed),
+// short ones extended to 32 by binary insertion, then merged pairwise; stable throughout
 export const __Porffor_array_mergeSort = (items: any[], len: i32, comparefn: any): void => {
+  if (len < 2) return;
+  const runs: any[] = Porffor.array.new(64);
+  let nRuns: i32 = 0;
+  let lo: i32 = 0;
+  while (lo < len) {
+    let hi: i32 = lo + 1;
+    if (hi < len) {
+      if (ecma262.CompareArrayElements(items[hi], items[lo], comparefn) < 0) {
+        hi++;
+        while (hi < len && ecma262.CompareArrayElements(items[hi], items[hi - 1], comparefn) < 0) hi++;
+        let ra: i32 = lo;
+        let rb: i32 = hi - 1;
+        while (ra < rb) {
+          const t: any = items[ra];
+          items[ra] = items[rb];
+          items[rb] = t;
+          ra++;
+          rb--;
+        }
+      } else {
+        hi++;
+        while (hi < len && !(ecma262.CompareArrayElements(items[hi], items[hi - 1], comparefn) < 0)) hi++;
+      }
+    }
+    let end: i32 = lo + 32;
+    if (end > len) end = len;
+    while (hi < end) {
+      const x: any = items[hi];
+      let l: i32 = lo;
+      let r: i32 = hi;
+      while (l < r) {
+        const m: i32 = (l + r) >> 1;
+        if (ecma262.CompareArrayElements(x, items[m], comparefn) < 0) r = m;
+          else l = m + 1;
+      }
+      for (let k: i32 = hi; k > l; k--) items[k] = items[k - 1];
+      items[l] = x;
+      hi++;
+    }
+    runs[nRuns++] = lo;
+    lo = hi;
+  }
+  runs[nRuns] = len;
+  if (nRuns < 2) return;
+
   const left: any[] = Porffor.array.new(len);
   left.length = len;
-  for (let width: i32 = 1; width < len; width *= 2) {
-    for (let lo: i32 = 0; lo < len; lo += width * 2) {
-      let mid: i32 = lo + width;
-      if (mid > len) mid = len;
-      let hi: i32 = lo + width * 2;
-      if (hi > len) hi = len;
-      if (mid == hi || !(ecma262.CompareArrayElements(items[mid], items[mid - 1], comparefn) < 0)) continue;
-
-      const leftLen: i32 = mid - lo;
-      for (let k: i32 = 0; k < leftLen; k++) left[k] = items[lo + k];
-
-      let i: i32 = 0;
-      let j: i32 = mid;
-      let k: i32 = lo;
-      while (i < leftLen && j < hi) {
-        if (ecma262.CompareArrayElements(items[j], left[i], comparefn) < 0) items[k++] = items[j++];
-          else items[k++] = left[i++];
+  while (nRuns > 1) {
+    let w: i32 = 0;
+    for (let ri: i32 = 0; ri < nRuns; ri += 2) {
+      const start: i32 = runs[ri];
+      if (ri + 1 < nRuns) {
+        const mid: i32 = runs[ri + 1];
+        const stop: i32 = runs[ri + 2];
+        if (ecma262.CompareArrayElements(items[mid], items[mid - 1], comparefn) < 0) {
+          const leftLen: i32 = mid - start;
+          for (let k: i32 = 0; k < leftLen; k++) left[k] = items[start + k];
+          let i: i32 = 0;
+          let j: i32 = mid;
+          let k: i32 = start;
+          while (i < leftLen && j < stop) {
+            if (ecma262.CompareArrayElements(items[j], left[i], comparefn) < 0) items[k++] = items[j++];
+              else items[k++] = left[i++];
+          }
+          while (i < leftLen) items[k++] = left[i++];
+        }
       }
-      while (i < leftLen) items[k++] = left[i++];
+      runs[w++] = start;
     }
+    runs[w] = len;
+    nRuns = w;
   }
 };
 

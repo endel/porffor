@@ -60,6 +60,13 @@ export const __Function_prototype_Symbol_hasInstance = function (this: any, V: a
   return __Porffor_object_ordinaryHasInstance(this, V);
 };
 
+// a bound constructor's target, for instanceof ([[BoundTargetFunction]]); weak, as binds are common
+let boundTargets: any = 0;
+export const __Porffor_function_boundTarget = (f: any): any => {
+  if (Porffor.IR.ptr(boundTargets) == 0) return undefined;
+  return (boundTargets as WeakMap).get(f);
+};
+
 export const __Function_prototype_bind = function (this: Function, thisArg: any, ...args: any[]) {
   // capture the receiver before bound's own `this` shadows it
   const target: Function = this;
@@ -68,7 +75,17 @@ export const __Function_prototype_bind = function (this: Function, thisArg: any,
     // new.target passes through, bound itself maps to the target
     if (new.target === undefined) return Porffor.call(target, args.concat(callArgs), thisArg, undefined);
     return Porffor.call(target, args.concat(callArgs), null, new.target === bound ? target : new.target);
-  } : (...callArgs: any[]) => Porffor.call(target, args.concat(callArgs), thisArg, undefined);
+  } : args.length == 0 && (__Porffor_funcLut_flags(target) & 0b100000) != 0
+    // a fixed-arity target: a register call, no argument array
+    ? (a0: any, a1: any, a2: any, a3: any, a4: any, a5: any) => Porffor.callThis(target, thisArg, a0, a1, a2, a3, a4, a5)
+    : args.length == 0 ? (...callArgs: any[]) => Porffor.call(target, callArgs, thisArg, undefined)
+    // (nothing bound but `this`, as `callback.bind(this)`: the call's own arguments, not a copy)
+    : (...callArgs: any[]) => Porffor.call(target, args.concat(callArgs), thisArg, undefined);
+
+  if (ecma262.IsConstructor(target)) {
+    if (Porffor.IR.ptr(boundTargets) == 0) boundTargets = new WeakMap();
+    (boundTargets as WeakMap).set(bound, target);
+  }
 
   // property/descriptor paths (not funcLut) so chained binds see the bound name/length
   let name: any = (this as any).name;

@@ -35,16 +35,14 @@ export const __Set_prototype_clear = function (this: Set) {
   __Porffor_array_ensure(keys, 0);
   keys.length = 0;
 
-  Porffor.IR.storeI32(this, 8, 0);
-  Porffor.IR.storeI32(this, 12, 0);
-  Porffor.IR.storeI32(this, 16, 0);
+  __Porffor_hashtableClearBuckets(this);
 };
 
 export const __Set_prototype_forEach = function (this: Set, callbackFn: any, thisArg: any = undefined) {
   if (Porffor.type(callbackFn) != Porffor.TYPES.function) throw new TypeError('callbackFn is not a function');
 
   for (const x of this) {
-    callbackFn.call(thisArg, x, x, this);
+    Porffor.callThis(callbackFn, thisArg, x, x, this);
   }
 };
 

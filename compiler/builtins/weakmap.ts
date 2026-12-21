@@ -3,12 +3,17 @@
 
 export const __WeakMap_prototype_has = function (this: WeakMap, key: any) {
   if (!Porffor.object.isObjectOrSymbol(key)) return false;
-  return Porffor.callThis(__Map_prototype_has, this as Map, key);
+  return __Porffor_hashtableLookupId(this, key) != -1;
 };
 
 export const __WeakMap_prototype_get = function (this: WeakMap, key: any) {
-  if (!Porffor.object.isObjectOrSymbol(key)) return undefined;
-  return Porffor.callThis(__Map_prototype_get, this as Map, key);
+  // a plain object, the usual key, without the call
+  if (Porffor.type(key) != Porffor.TYPES.object) if (!Porffor.object.isObjectOrSymbol(key)) return undefined;
+  const index: i32 = __Porffor_hashtableLookupId(this, key);
+  if (index == -1) return undefined;
+  // the value read as the key was: its entry, not through the array's own get
+  const vals: i32 = Porffor.IR.loadI32(this, 4);
+  return Porffor.IR.loadJv(Porffor.IR.loadI32(vals, 4) + index * 8, 0);
 };
 
 export const __WeakMap_prototype_set = function (this: WeakMap, key: any, value: any) {

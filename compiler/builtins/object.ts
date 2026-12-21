@@ -219,6 +219,19 @@ export const __Porffor_object_in = (obj: any, prop: any): boolean => {
     if (Porffor.type(n) == Porffor.TYPES.number) return __Porffor_typedArray_validIndex(obj, n);
   }
 
+  // plain objects and a string key: hashed once for the whole chain
+  if (Porffor.fastAnd(Porffor.type(obj) == Porffor.TYPES.object, (Porffor.type(prop) | 0b10000000) == Porffor.TYPES.bytestring)) {
+    const h: i32 = __Porffor_object_hash(prop);
+    let o: any = obj;
+    while (Porffor.type(o) == Porffor.TYPES.object) {
+      if (__Porffor_object_find(o, prop, h) != 0) return true;
+      const next: any = Porffor.object.getPrototypeWithHidden(o, Porffor.type(o));
+      if (Porffor.fastOr(next == null, Porffor.IR.ptr(next) == Porffor.IR.ptr(o))) return false;
+      o = next;
+    }
+    return __Porffor_object_in(o, prop);
+  }
+
   if (Porffor.callThis(__Object_prototype_hasOwnProperty, obj, prop)) {
     return true;
   }
@@ -255,13 +268,43 @@ export const __Porffor_object_instanceof = (obj: any, constr: any): boolean => {
   return __Porffor_object_ordinaryHasInstance(constr, obj);
 };
 
+// x instanceof F at a site of its own: F.prototype through the cache new F() uses (a function's properties are in its
+// underlying object, found by hash, every time otherwise)
+export const __Porffor_object_instanceofAt = (obj: any, constr: any, site: i32): boolean => {
+  if (Porffor.comptime.flag`hasFunc.__Porffor_object_hasInstanceUsed`) return __Porffor_object_instanceof(obj, constr);
+  if (Porffor.type(constr) != Porffor.TYPES.function) return __Porffor_object_instanceof(obj, constr);
+  if (!Porffor.object.isObject(obj)) return false;
+
+  const checkProto: any = __Porffor_object_newProtoCached(constr, site);
+  if (!Porffor.object.isObject(checkProto)) {
+    const bt: any = __Porffor_function_boundTarget(constr);
+    if (bt !== undefined) return __Porffor_object_instanceof(obj, bt);
+    throw new TypeError('instanceof prototype is not an object');
+  }
+
+  let lastProto: any = obj;
+  while (true) {
+    obj = Porffor.object.getPrototypeWithHidden(obj, Porffor.type(obj));
+    if (Porffor.fastOr(obj == null, Porffor.IR.ptr(obj) == Porffor.IR.ptr(lastProto))) break;
+
+    if (obj === checkProto) return true;
+    lastProto = obj;
+  }
+
+  return false;
+};
+
 // 7.3.22 OrdinaryHasInstance (C, O)
 // https://tc39.es/ecma262/#sec-ordinaryhasinstance
 export const __Porffor_object_ordinaryHasInstance = (constr: any, obj: any): boolean => {
   if (Porffor.fastOr(Porffor.type(constr) != Porffor.TYPES.function, !Porffor.object.isObject(obj))) return false;
 
   const checkProto: any = constr.prototype;
-  if (!Porffor.object.isObject(checkProto)) throw new TypeError('instanceof prototype is not an object');
+  if (!Porffor.object.isObject(checkProto)) {
+    const bt: any = __Porffor_function_boundTarget(constr);
+    if (bt !== undefined) return __Porffor_object_instanceof(obj, bt);
+    throw new TypeError('instanceof prototype is not an object');
+  }
 
   let lastProto: any = obj;
   while (true) {
@@ -541,6 +584,24 @@ export const __Object_getOwnPropertySymbols = (obj: any): any[] => {
 };
 
 
+// Object.prototype holds none of a descriptor's fields, as of icEpoch descEpoch (it is flagged, so changes move the epoch)
+let descEpoch: i32 = -1;
+let descClean: boolean = false;
+
+// `key in desc`, for a plain descriptor whose prototype is Object.prototype: its own fields alone while that is clean
+export const __Porffor_object_descHas = (desc: any, key: any): boolean => {
+  if (Porffor.fastAnd(Porffor.type(desc) == Porffor.TYPES.object, Porffor.IR.loadU8(desc, 5) == Porffor.TYPES.undefined)) {
+    if (descEpoch != __Porffor_object_icEpoch()) {
+      __Porffor_object_icFlagProto(__Object_prototype);
+      const op: any = __Object_prototype;
+      descClean = !('enumerable' in op || 'configurable' in op || 'value' in op || 'writable' in op || 'get' in op || 'set' in op);
+      descEpoch = __Porffor_object_icEpoch();
+    }
+    if (descClean) return __Porffor_object_find(desc, key, __Porffor_object_hash(key)) != 0;
+  }
+  return key in desc;
+};
+
 export const __Object_defineProperty = (target: any, prop: any, desc: any): any => {
   if (!Porffor.object.isObject(target)) throw new TypeError('Target is a non-object');
   if (!Porffor.object.isObject(desc)) throw new TypeError('Descriptor is a non-object');
@@ -576,18 +637,18 @@ export const __Object_defineProperty = (target: any, prop: any, desc: any): any 
   }
 
   // 6.2.6.5 ToPropertyDescriptor (Obj)
-  const hasEnumerable: boolean = 'enumerable' in desc;
+  const hasEnumerable: boolean = __Porffor_object_descHas(desc, 'enumerable');
   let enumerable: any = hasEnumerable ? !!desc.enumerable : false;
-  const hasConfigurable: boolean = 'configurable' in desc;
+  const hasConfigurable: boolean = __Porffor_object_descHas(desc, 'configurable');
   let configurable: any = hasConfigurable ? !!desc.configurable : false;
-  const hasValue: boolean = 'value' in desc;
+  const hasValue: boolean = __Porffor_object_descHas(desc, 'value');
   let value: any = hasValue ? desc.value : undefined;
-  const hasWritable: boolean = 'writable' in desc;
+  const hasWritable: boolean = __Porffor_object_descHas(desc, 'writable');
   let writable: any = hasWritable ? !!desc.writable : false;
-  const hasGet: boolean = 'get' in desc;
+  const hasGet: boolean = __Porffor_object_descHas(desc, 'get');
   let get: any = hasGet ? desc.get : undefined;
   if (hasGet) if (get !== undefined) if (Porffor.type(get) != Porffor.TYPES.function) throw new TypeError('Getter must be a function');
-  const hasSet: boolean = 'set' in desc;
+  const hasSet: boolean = __Porffor_object_descHas(desc, 'set');
   let set: any = hasSet ? desc.set : undefined;
   if (hasSet) if (set !== undefined) if (Porffor.type(set) != Porffor.TYPES.function) throw new TypeError('Setter must be a function');
   if (Porffor.fastOr(hasGet, hasSet)) if (Porffor.fastOr(hasValue, hasWritable)) throw new TypeError('Descriptor cannot define both accessor and data descriptor attributes');

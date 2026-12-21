@@ -4,11 +4,14 @@ export const __Map_prototype_size$get = function (this: Map) {
 };
 
 export const __Map_prototype_has = function (this: Map, key: any) {
+  if (Porffor.object.isObjectOrSymbol(key)) return __Porffor_hashtableLookupId(this, key) != -1;
   return __Porffor_hashtableLookup(this, key) != -1;
 };
 
 export const __Map_prototype_get = function (this: Map, key: any) {
-  const index: i32 = __Porffor_hashtableLookup(this, key);
+  let index: i32 = -1;
+  if (Porffor.object.isObjectOrSymbol(key)) index = __Porffor_hashtableLookupId(this, key);
+    else index = __Porffor_hashtableLookup(this, key);
   if (index == -1) return undefined;
 
   const vals: any[] = Porffor.IR.loadI32(this, 4);
@@ -37,9 +40,7 @@ export const __Map_prototype_clear = function (this: Map) {
   __Porffor_array_ensure(vals, 0);
   vals.length = 0;
 
-  Porffor.IR.storeI32(this, 8, 0);
-  Porffor.IR.storeI32(this, 12, 0);
-  Porffor.IR.storeI32(this, 16, 0);
+  __Porffor_hashtableClearBuckets(this);
 };
 
 export const __Map_prototype_forEach = function (this: Map, callbackFn: any, thisArg: any = undefined) {
@@ -51,7 +52,7 @@ export const __Map_prototype_forEach = function (this: Map, callbackFn: any, thi
   // callbackFn can add entries, which must be visited and can move the entries buffer
   for (let i: i32 = 0; i < keys.length; i++) {
     if (Porffor.IR.loadU64(Porffor.IR.loadI32(keys, 4) + i * 8, 0) == -1) continue;
-    callbackFn.call(thisArg, vals[i], keys[i], this);
+    Porffor.callThis(callbackFn, thisArg, vals[i], keys[i], this);
   }
 };
 
