@@ -5400,6 +5400,18 @@ static int porf_tz_known(void) {
 static f64 porf_tz_offset_at(f64 t, char* name) {
   const time_t s = (time_t)floor(t / 1000.0);
   struct tm tm;
+#ifdef _WIN32
+  // no localtime_r and no tm_gmtoff or tm_zone: local time read back as utc gives the offset
+  if (!porf_tz_known() || localtime_s(&tm, &s) != 0) {
+    if (name) strcpy(name, "UTC");
+    return 0.0;
+  }
+  if (name) {
+    size_t n = 0;
+    if (_get_tzname(&n, name, 32, tm.tm_isdst > 0) != 0) name[0] = 0;
+  }
+  return (f64)(_mkgmtime(&tm) - s) * 1000.0;
+#else
   if (!porf_tz_known() || localtime_r(&s, &tm) == NULL) {
     if (name) strcpy(name, "UTC");
     return 0.0;
@@ -5412,6 +5424,7 @@ static f64 porf_tz_offset_at(f64 t, char* name) {
     name[n] = 0;
   }
   return (f64)tm.tm_gmtoff * 1000.0;
+#endif
 }
 
 // offsets change at most once an hour
