@@ -220,6 +220,7 @@ export const Convert = (to, value, flags = CONVERT_SIGNED) => {
   // const folding
   if (isConst(value) && typeof value[N_A] === 'number') {
     const x = value[N_A];
+    if (to === T.i64 && !globalThis.precompile && Number.isSafeInteger(x)) return Const(T.i64, x);
     if (to === T.f64) return Const(T.f64, flags & CONVERT_SIGNED ? x : x >>> 0);
     if (to === T.i32) return Const(T.i32, Math.trunc(x) | 0);
     if (to === T.u32 || to === T.ptr) return Const(to, Math.trunc(x) >>> 0);
@@ -230,7 +231,8 @@ export const Convert = (to, value, flags = CONVERT_SIGNED) => {
     if (value[N_KIND] === K.Convert) {
       // collapse Convert(int, Convert(int, x)) where inner from is also int
       const inner = value[N_B];
-      if (intTypes.has(inner[N_TYPE])) return Convert(to, inner, flags);
+      // widened, an inner cast's sign matters
+      if (intTypes.has(inner[N_TYPE]) && ((to !== T.i64 && to !== T.u64) || globalThis.precompile)) return Convert(to, inner, flags);
     }
   }
 

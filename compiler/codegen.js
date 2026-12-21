@@ -10,7 +10,7 @@ import {
 } from './ir.js';
 import { BuiltinFuncs, BuiltinVars, InlineCalls, fullPrototypes } from './builtins.js';
 import { TYPES, TYPE_FLAGS, TYPE_NAMES, TYPED_ARRAY_TYPES, ITERATOR_TYPES } from './types.js';
-import semantic, { knownValue, unknownValue, storageInt, numberMathName } from './semantic.js';
+import semantic, { knownValue, unknownValue, storageInt, storageWide, numberMathName } from './semantic.js';
 import parse from './parse.js';
 import { patternNames } from './modules.js';
 import temporalPolyfillSource from './intl/temporal.js';
@@ -25,12 +25,14 @@ const valUndefined = () => JvConst(TYPES.undefined, 0);
 const valNull = () => JvConst(TYPES.object, 0);
 const valBool = b => JvConst(TYPES.boolean, b ? 1 : 0);
 const valOf = (payloadExpr, typeExpr) => Box(payloadExpr, typeof typeExpr === 'number' ? Const(T.i32, typeExpr) : typeExpr);
-const valNumber = x => x[N_TYPE] === T.jsval ? x : Box(x, Const(T.i32, TYPES.number));
+const valNumber = x => x[N_TYPE] === T.jsval ? x : Box(isWide(x) ? Convert(T.f64, x, CONVERT_SIGNED) : x, Const(T.i32, TYPES.number));
+// a counter's i64 (semantic.js: storageWide); builtins keep their own raw i64s
+const isWide = x => x[N_TYPE] === T.i64 && !globalThis.precompile;
 const numValue = x => x[N_TYPE] === T.f64 ? x
-  : x[N_TYPE] === T.i32 ? Convert(T.f64, x, CONVERT_SIGNED)
+  : x[N_TYPE] === T.i32 || isWide(x) ? Convert(T.f64, x, CONVERT_SIGNED)
   : x[N_TYPE] === T.u32 || x[N_TYPE] === T.ptr ? Convert(T.f64, x)
   : JvNum(x);
-const isRawNum = x => x[N_TYPE] === T.f64 || x[N_TYPE] === T.i32 || x[N_TYPE] === T.u32 || x[N_TYPE] === T.ptr;
+const isRawNum = x => x[N_TYPE] === T.f64 || x[N_TYPE] === T.i32 || x[N_TYPE] === T.u32 || x[N_TYPE] === T.ptr || isWide(x);
 const intLiteralValue = x => {
   if (x[N_KIND] === K.Const && (x[N_TYPE] === T.jsval || x[N_TYPE] === T.f64) && Number.isInteger(x[N_A])) return x[N_A];
   if (x[N_KIND] === K.Box && x[N_B]?.[N_KIND] === K.Const && x[N_B][N_A] === TYPES.number) return intLiteralValue(x[N_A]);
@@ -76,8 +78,33 @@ const coerceValue = (v, type) => type === T.jsval ? (v[N_TYPE] === T.jsval ? v :
   : v[N_TYPE] === type ? v
   : type === T.ptr ? (isRawInt(v) ? Convert(T.ptr, v, 0) : JvPtr(v))
   : type === T.f64 ? numValue(v)
+  : type === T.i64 && !globalThis.precompile ? (exactInt(numValue(v))?.[0] ?? Convert(T.i64, numValue(v), CONVERT_SIGNED | CONVERT_RANGE_KNOWN))
   : (type === T.i32 || type === T.u32) && isRawInt(v) ? Convert(type, v, type === T.i32 ? CONVERT_SIGNED : 0)
   : Convert(type, numValue(v), type === T.i32 ? CONVERT_SIGNED : 0);
+const constBits = x => Math.max(1, Math.ceil(Math.log2(Math.abs(x) + 1)));
+// f64 arithmetic on integers that stays exact (< 2^53), done in i64: [ value, magnitude bits ]. Only where -0 and 0 are
+// the same: comparisons, element indexes. An index may go past 2^53 in a product or in a sum with something under
+// 2^48: rounded or not, that is still out of every array's range at the end
+const exactInt = (d, index = false) => {
+  if (globalThis.precompile) return null;
+  if (d[N_KIND] === K.Const && d[N_TYPE] === T.f64 && Number.isInteger(d[N_A]) && Math.abs(d[N_A]) < 2 ** 52) return [ Const(T.i64, d[N_A] + 0), constBits(d[N_A]) ];
+  if (d[N_KIND] === K.Convert && d[N_TYPE] === T.f64) {
+    const v = d[N_B], t = v[N_TYPE];
+    if (t === T.i64) return [ v, WIDE_BITS ];
+    if (t === T.i32 || t === T.u32 || t === T.ptr) return [ Convert(T.i64, v, t === T.i32 ? CONVERT_SIGNED : 0), 32 ];
+    return null;
+  }
+  if (d[N_KIND] !== K.Bin || d[N_TYPE] !== T.f64) return null;
+  const op = d[N_A];
+  if (op !== '+' && op !== '-' && op !== '*' && op !== '%') return null;
+  if (op === '%') index = false;
+  const l = exactInt(d[N_B], index), r = l && exactInt(d[N_C], index);
+  if (!r) return null;
+  if (op === '%') return d[N_C][N_KIND] === K.Const && d[N_C][N_A] !== 0 ? [ Bin('%', T.i64, l[0], r[0]), r[1] ] : null;
+  const bits = op === '*' ? l[1] + r[1] : Math.max(l[1], r[1]) + 1;
+  return bits <= 53 || (index && bits <= 62 && (op === '*' || Math.min(l[1], r[1]) <= 48)) ? [ Bin(op, T.i64, l[0], r[0]), bits ] : null;
+};
+const WIDE_BITS = 47;
 const coerceReturnValue = (scope, v) => {
   if (scope.retType !== T.jsval) return coerceValue(v, scope.retType);
   if (v[N_TYPE] === T.jsval) {
@@ -171,7 +198,19 @@ const reuse = (scope, expr) => {
   // back with no conversion and no range check, where a double temp hid what it held (a hash's rounds)
   if (k === K.Convert && expr[N_TYPE] === T.f64 && (expr[N_B][N_TYPE] === T.i32 || expr[N_B][N_TYPE] === T.u32) && !globalThis.precompile)
     return Convert(T.f64, reuse(scope, expr[N_B]), expr[N_C]);
+  if (k === K.Box && expr[N_A][N_KIND] === K.Convert && !globalThis.precompile && expr[N_B][N_KIND] === K.Const && expr[N_B][N_A] === TYPES.number) {
+    const from = expr[N_A][N_B][N_TYPE];
+    // copied even when a local: the caller may assign it before using this
+    if (from === T.i32 || from === T.u32 || from === T.i64) return valNumber(Convert(T.f64, tmp(scope, from, expr[N_A][N_B]), expr[N_A][N_C]));
+  }
+  // a known number is kept as its double, not boxed
+  if (k === K.Box && expr[N_A][N_TYPE] === T.f64 && !globalThis.precompile && expr[N_B][N_KIND] === K.Const && expr[N_B][N_A] === TYPES.number) return valNumber(tmp(scope, T.f64, expr[N_A]));
   return tmp(scope, expr[N_TYPE], expr);
+};
+// a property key: an index worked out from integers stays one (as a key -0 is 0)
+const reuseKey = (scope, expr) => {
+  const int = isRawNum(expr) || (expr[N_KIND] === K.Box && expr[N_B][N_KIND] === K.Const && expr[N_B][N_A] === TYPES.number) ? exactInt(numValue(expr), true) : null;
+  return int && expr[N_KIND] !== K.Const ? valNumber(Convert(T.f64, tmp(scope, T.i64, int[0]), CONVERT_SIGNED)) : null;
 };
 
 // reuse but always a named node (Local/Global): callers mint an AST Identifier from N_A
@@ -777,7 +816,7 @@ const lookup = (scope, name, allowImplicitArguments = true, markFunctionReferenc
 
   if (name in scope.locals) {
     const local = Local(name, scope.locals[name].type);
-    return scope.locals[name].type === T.f64 ? valNumber(local) : local;
+    return scope.locals[name].type === T.f64 || isWide(local) ? valNumber(local) : local;
   }
 
   // undefined/NaN/Infinity are values, not bindings
@@ -866,10 +905,20 @@ const tdzCheck = (scope, name) => emitIf(scope, Bin('==', T.i32, tdzFlag(scope, 
   () => internalThrow(scope, 'ReferenceError', `Cannot access '${unhackName(name)}' before initialization`));
 const tdzInit = (scope, name) => assign(scope, tdzFlag(scope, name), Const(T.i32, 1));
 
+// the number a const binding was given as a literal: read as that number
+const constNumber = decl => {
+  const v = decl._resolvedVariable, d = v?.node?._declarator;
+  if (v?.kind !== 'const' || globalThis.precompile || process.env.PORF_NO_CONST_NUMBERS || d?.id !== v.node || !d.init) return null;
+  const neg = d.init.type === 'UnaryExpression' && d.init.operator === '-', lit = neg ? d.init.argument : d.init;
+  return lit.type === 'Literal' && typeof lit.value === 'number' ? (neg ? -lit.value : lit.value) : null;
+};
+
 const generateIdent = (scope, decl) => {
   // TDZ: read before its let/const initializer (static flag from binding resolver)
   if (decl._tdz) return internalThrow(scope, 'ReferenceError', `Cannot access '${unhackName(decl.name)}' before initialization`);
   if (decl._tdzCheck) tdzCheck(scope, decl.name);
+  const number = constNumber(decl);
+  if (number !== null) return valNum(number);
 
   if (decl.name === '#closure_env') {
     if (!scope.closureAware) throw new Error(`missing closure env in ${scope.name}`);
@@ -1174,6 +1223,7 @@ const nullish = (scope, node, type = null) => {
 // exact f64 integer arithmetic (< 2^53) wraps the same in u32: [ u32 value, magnitude bits ]
 const exactUint32 = d => {
   if (d[N_KIND] === K.Convert && (d[N_B][N_TYPE] === T.i32 || d[N_B][N_TYPE] === T.u32)) return [ Convert(T.u32, d[N_B], 0), 32 ];
+  if (d[N_KIND] === K.Convert && isWide(d[N_B])) return [ Convert(T.u32, d[N_B], 0), WIDE_BITS ];
   if (d[N_KIND] === K.Const && d[N_TYPE] === T.f64 && Number.isInteger(d[N_A]) && Math.abs(d[N_A]) < 2 ** 32) return [ Const(T.u32, d[N_A] >>> 0), Math.max(1, Math.ceil(Math.log2(Math.abs(d[N_A]) + 1))) ];
   if (d[N_KIND] !== K.Bin || d[N_TYPE] !== T.f64 || (d[N_A] !== '+' && d[N_A] !== '-' && d[N_A] !== '*')) return null;
   const l = exactUint32(d[N_B]), r = l && exactUint32(d[N_C]);
@@ -1181,7 +1231,20 @@ const exactUint32 = d => {
   const bits = d[N_A] === '*' ? l[1] + r[1] : Math.max(l[1], r[1]) + 1;
   return bits <= 53 ? [ Bin(d[N_A], T.u32, l[0], r[0]), bits ] : null;
 };
-const toUint32 = (scope, d) => exactUint32(d)?.[0] ?? Un('touint32', T.u32, d);
+const toUint32 = (scope, d) => {
+  const exact = exactUint32(d);
+  if (exact) return exact[0];
+  // ints divided by a constant, truncated: the double quotient cannot round up to the next integer in this range
+  if (d[N_KIND] === K.Bin && d[N_A] === '/' && d[N_C][N_KIND] === K.Const && d[N_C][N_A] > 0) {
+    const l = exactInt(d[N_B]), r = l && exactInt(d[N_C]);
+    if (r && l[1] + r[1] <= 52) return Convert(T.u32, Bin('/', T.i64, l[0], r[0]), 0);
+  }
+  if (d[N_KIND] === K.Bin && d[N_A] === '%') {
+    const int = exactInt(d);
+    if (int) return Convert(T.u32, int[0], 0);
+  }
+  return Un('touint32', T.u32, d);
+};
 
 // bitwise on f64s: ToUint32 both, run it as i32, mask shifts, back to f64
 const bitwiseOp = (scope, op, l, r) => {
@@ -1205,6 +1268,7 @@ const numericOp = (scope, op, l, r) => {
 };
 
 const rawIntOp = (op, left, right) => {
+  if (isWide(left) || isWide(right)) return null;
   const type = rawIntType(left, right);
   if (type == null) return null;
   const l = rawIntValue(T.u32, left);
@@ -1232,11 +1296,16 @@ const bigintOps = { '+': 0, '-': 1, '*': 2, '/': 3, '%': 4, '**': 5, '&': 6, '|'
 
 // any binary op on two values, types are inferred TYPES or null, gives a jsval
 const performOp = (scope, op, left, right, leftType, rightType, noBigint = false) => {
-  const knownLeft = leftType, knownRight = rightType;
+  const boxedNumber = x => !globalThis.precompile && ((x[N_KIND] === K.Const && x[N_TYPE] === T.jsval) || (x[N_KIND] === K.Box && x[N_B][N_KIND] === K.Const && x[N_B][N_A] === TYPES.number));
+  const knownLeft = boxedNumber(left) ? TYPES.number : leftType, knownRight = boxedNumber(right) ? TYPES.number : rightType;
   const strict = op === '===' || op === '!==';
   const neg = op === '!=' || op === '!==';
   const eqEq = op === '==' || op === '===' || op === '!=' || op === '!==';
   const relOp = op === '<' || op === '<=' || op === '>' || op === '>=';
+  const intCompare = o => {
+    const l = exactInt(numValue(left)), r = l && exactInt(numValue(right));
+    return r ? Bin(o, T.i64, l[0], r[0]) : Bin(o, T.f64, numValue(left), numValue(right));
+  };
   const bothNum = knownLeft === TYPES.number && knownRight === TYPES.number;
   const isStr = ty => ty === TYPES.string || ty === TYPES.bytestring || ty === TYPES.stringobject;
   const boolBox = e => Box(e, Const(T.i32, TYPES.boolean));
@@ -1251,7 +1320,7 @@ const performOp = (scope, op, left, right, leftType, rightType, noBigint = false
     let r;
     const rawInt = rawIntType(left, right);
     if (rawInt != null) r = Bin(neg ? '!=' : '==', rawInt, rawIntValue(rawInt, left), rawIntValue(rawInt, right));
-    else if ((knownLeft === TYPES.number || isRawNum(left)) && (knownRight === TYPES.number || isRawNum(right))) r = Bin(neg ? '!=' : '==', T.f64, numValue(left), numValue(right));
+    else if ((knownLeft === TYPES.number || isRawNum(left)) && (knownRight === TYPES.number || isRawNum(right))) r = intCompare(neg ? '!=' : '==');
     else if (globalThis.precompile && !strict) {
       // builtins keep raw == (x == 0 pointer checks), see porf_loose_eq_raw
       r = Eq(2, left, right);
@@ -1275,7 +1344,7 @@ const performOp = (scope, op, left, right, leftType, rightType, noBigint = false
   if (relOp) {
     const rawInt = rawIntType(left, right);
     if (rawInt != null) return boolBox(Bin(op, rawInt, rawIntValue(rawInt, left), rawIntValue(rawInt, right)));
-    if ((knownLeft === TYPES.number || isRawNum(left)) && (knownRight === TYPES.number || isRawNum(right))) return boolBox(Bin(op, T.f64, numValue(left), numValue(right)));
+    if ((knownLeft === TYPES.number || isRawNum(left)) && (knownRight === TYPES.number || isRawNum(right))) return boolBox(intCompare(op));
     const numish = ty => ty === TYPES.number || ty === TYPES.boolean || ty === TYPES.undefined;
     const strish = ty => ty === TYPES.string || ty === TYPES.bytestring;
     const direct = (numish(knownLeft) && numish(knownRight)) || (strish(knownLeft) && strish(knownRight)) ||
@@ -1417,6 +1486,26 @@ const concatChain = (scope, decl) => {
   return StrJoin(parts);
 };
 
+// a read of a typed array of numbers known as one: a number, or undefined past its end
+const numberElement = (scope, node) => node.type === 'MemberExpression' && node.computed && !node.optional && node._closureSlot == null && node.object.type !== 'Super' &&
+  numberTypedArrays.includes(knownType(scope, getNodeType(scope, node.object))) && knownType(scope, getNodeType(scope, node.property)) === TYPES.number;
+const BITWISE = new Set([ '|', '&', '^', '<<', '>>', '>>>' ]);
+const numberSum = (scope, node) => numberElement(scope, node) || (node.type === 'BinaryExpression' && node.operator === '+' ?
+  numberSum(scope, node.left) && numberSum(scope, node.right) : getNodeType(scope, node) === TYPES.number);
+// how an operator takes such a read, so it need not be boxed: undefined is 0 to a bitwise one, NaN to the others
+const elementAs = (scope, op, left, right) => {
+  if (globalThis.precompile || process.env.PORF_NO_ELEMENT_AS) return null;
+  if (BITWISE.has(op)) return T.i32;
+  return op === '-' || op === '*' || op === '/' || op === '%' || (op === '+' && numberSum(scope, left) && numberSum(scope, right)) ? T.f64 : null;
+};
+const generateOperand = (scope, node, as) => {
+  if (as == null || !numberElement(scope, node)) return generate(scope, node);
+  node._elementAs = as;
+  const v = generate(scope, node);
+  node._elementAs = null;
+  return v;
+};
+
 const generateBinaryExp = (scope, decl) => {
   if (decl.operator === '+') {
     const joined = concatChain(scope, decl);
@@ -1508,7 +1597,8 @@ const generateBinaryExp = (scope, decl) => {
   }
 
   // the right operand may reassign a variable read by the left (x * (x = 1)): evaluate left first
-  let left = generate(scope, decl.left);
+  const as = elementAs(scope, decl.operator, decl.left, decl.right);
+  let left = generateOperand(scope, decl.left, as);
   const leftType = getNodeType(scope, decl.left);
   const r = decl.right.type;
   if (r !== 'Literal' && !(r === 'Identifier' && !ifIdentifierErrors(scope, decl.right)) && r !== 'ThisExpression') {
@@ -1516,7 +1606,7 @@ const generateBinaryExp = (scope, decl) => {
     const exact = [ '|', '&', '^', '<<', '>>', '>>>' ].includes(decl.operator) && left[N_KIND] === K.Box && exactUint32(JvNum(left));
     left = exact ? valNumber(Convert(T.f64, snapshot(scope, exact[0]), 0)) : snapshot(scope, left);
   }
-  const right = generate(scope, decl.right);
+  const right = generateOperand(scope, decl.right, as);
   return performOp(scope, decl.operator, left, right, leftType, getNodeType(scope, decl.right));
 };
 
@@ -1776,7 +1866,7 @@ const getType = (scope, name) => {
     bound = true;
     metadata = scope.locals[name].metadata;
     // raw int locals hold numbers unless annotated otherwise
-    if (scope.locals[name].type === T.f64 || (scope.locals[name].type === T.i32 && metadata?.type == null)) return TYPES.number;
+    if (scope.locals[name].type === T.f64 || (scope.locals[name].type === T.i64 && !globalThis.precompile) || (scope.locals[name].type === T.i32 && metadata?.type == null)) return TYPES.number;
   } else if (name in globals) {
     bound = true;
     if (globals[name].type === T.f64) return TYPES.number;
@@ -3224,7 +3314,7 @@ const setLocalWithType = (scope, name, isGlobal, decl, tee = false, overrideType
   if (!isGlobal && known === TYPES.number && scope.locals[name]?.type === T.jsval &&
       (metadata?.type === TYPES.number || metadata?.storageType === TYPES.number) &&
       !scope.closureOwnLocals?.[name] && !scope.closureCaptures?.[name] && !metadata?.read && !metadata?.param) {
-    scope.locals[name].type = metadata.storageInt ? T.i32 : T.f64;
+    scope.locals[name].type = metadata.storageInt ? (metadata.storageWide ? T.i64 : T.i32) : T.f64;
   }
   // a jsval write fixes the representation, later writes must not promote it
   if (metadata && scope.locals[name]?.type === T.jsval) metadata.read = true;
@@ -3241,7 +3331,7 @@ const setLocalWithType = (scope, name, isGlobal, decl, tee = false, overrideType
     : ref[N_TYPE] === T.f64 ? numValue(value)
     : ref[N_TYPE] === T.ptr ? JvPtr(value)
     : coerceValue(value, ref[N_TYPE]));
-  return tee ? (ref[N_TYPE] === T.f64 ? valNumber(ref) : ref) : undefined;
+  return tee ? (ref[N_TYPE] === T.f64 || isWide(ref) ? valNumber(ref) : ref) : undefined;
 };
 
 const setDefaultFuncName = (decl, name) => {
@@ -3437,7 +3527,10 @@ const generateVarDstr = (scope, kind, pattern, init, defaultValue, global) => {
     // read before any write it can observe undefined, so no raw slot
     if (pattern._storageType != null && !(pattern._uninitialized && pattern._storageHazardRef)) {
       metadata.storageType = pattern._storageType;
-      if (storageInt(pattern)) metadata.storageInt = true;
+      if (storageInt(pattern)) {
+        metadata.storageInt = true;
+        if (storageWide(pattern)) metadata.storageWide = true;
+      }
     }
     if (init?.type === 'ObjectExpression') {
       metadata.ownProperties = new Set();
@@ -3839,7 +3932,8 @@ const generateAssign = (scope, decl, valueUnused = false) => {
   }
 
   const op = assignmentOp(decl.operator);
-  const compound = (cur, curType = null) => performOp(scope, op, readBeforeRight(scope, cur, decl.right), generate(scope, decl.right), curType, getNodeType(scope, decl.right));
+  const as = op === '=' || logicalChecks[op] ? null : elementAs(scope, op, decl.left, decl.right);
+  const compound = (cur, curType = null) => performOp(scope, op, readBeforeRight(scope, cur, decl.right), generateOperand(scope, decl.right, as), curType, getNodeType(scope, decl.right));
 
   // logical assignment ops short-circuit: x @= y is x @ (x = y), NOT x = x @ y
   // (the store only happens on the branch that evaluates the right)
@@ -3960,7 +4054,8 @@ const generateAssign = (scope, decl, valueUnused = false) => {
     const snapshotRef = v => v[N_KIND] === K.Local || v[N_KIND] === K.Global ? tmp(scope, v[N_TYPE], v) : reuse(scope, v);
     const needSnapshot = op === '=' && decl.right.type !== 'Literal' && decl.right.type !== 'Identifier';
     const obj = needSnapshot ? snapshotRef(generate(scope, object)) : reuse(scope, generate(scope, object));
-    const prop = needSnapshot ? snapshotRef(generate(scope, property)) : reuse(scope, generate(scope, property));
+    const key = generate(scope, property);
+    const prop = reuseKey(scope, key) ?? (needSnapshot ? snapshotRef(key) : reuse(scope, key));
     const simpleValue = op === '=' ? reuse(scope, generate(scope, decl.right)) : null;
 
     const hash = ctHash(decl.left);
@@ -4019,7 +4114,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
 
     const taSet = t => () => {
       const v = reuse(scope, op === '=' ? simpleValue
-        : compound(typedArrayGet(scope, obj, prop, t)));
+        : compound(typedArrayGet(scope, obj, prop, t, as)));
       typedArraySet(scope, obj, prop, t, v);
       return v[N_TYPE] === T.jsval ? v : valNumber(v);
     };
@@ -4386,6 +4481,7 @@ const generateUpdate = (scope, decl, valueUnused = false) => {
     const intLimit = ref[N_TYPE] === T.i32 ? (decl.operator === '++' ? 2147483647 : -2147483648) : (decl.operator === '++' ? 4294967295 : 0);
     const incForRef = v => ref[N_TYPE] === T.jsval ? valNumber(inc(v))
       : ref[N_TYPE] === T.f64 ? inc(v)
+      : isWide(ref) ? Bin(decl.operator === '++' ? '+' : '-', T.i64, v, Const(T.i64, 1))
       : ref[N_TYPE] !== T.i32 && ref[N_TYPE] !== T.u32 && ref[N_TYPE] !== T.ptr ? Convert(ref[N_TYPE], inc(v), 0)
       : Select(Bin('==', ref[N_TYPE], v, Const(ref[N_TYPE], intLimit)), v, Bin(decl.operator === '++' ? '+' : '-', ref[N_TYPE], v, Const(ref[N_TYPE], 1)));
 
@@ -5350,6 +5446,14 @@ const typedArrayElementAddr = (obj, idx, size) =>
 const indexConvert = () => mayHaveBigInt && !globalThis.precompile ? CONVERT_CHECKED : 0;
 
 const typedArrayIndex = (scope, obj, prop, write = false) => {
+  const int = exactInt(numValue(prop), true);
+  if (int) {
+    const i = reuse(scope, int[0]);
+    return {
+      idx: Convert(T.u32, i, 0),
+      valid: Bin('<', T.u64, Convert(T.u64, i, 0), Convert(T.u64, Convert(T.u32, typedArrayLength(scope, obj, write ? '__Porffor_typedArray_writeLength' : '__Porffor_typedArray_length')), 0))
+    };
+  }
   const num = reuse(scope, numValue(prop));
   const idx = reuse(scope, Convert(T.u32, num, indexConvert()));
   return {
@@ -5359,6 +5463,8 @@ const typedArrayIndex = (scope, obj, prop, write = false) => {
       Bin('<', T.u32, idx, Convert(T.u32, typedArrayLength(scope, obj, write ? '__Porffor_typedArray_writeLength' : '__Porffor_typedArray_length'))))
   };
 };
+
+const typedArrayInt = (obj, idx, t) => Load(typedArrayElements[t][0], typedArrayElementAddr(obj, idx, typedArrayElements[t][1]), 4);
 
 // idx must be in bounds
 const typedArrayLoad = (scope, obj, idx, t) => {
@@ -5371,8 +5477,17 @@ const typedArrayLoad = (scope, obj, idx, t) => {
     : Box(ctype === 'f32' || ctype === 'f64' ? loaded : Convert(T.f64, loaded, signed ? CONVERT_SIGNED : 0), Const(T.i32, TYPES.number));
 };
 
-const typedArrayGet = (scope, obj, prop, t) => {
+const typedArrayGet = (scope, obj, prop, t, as = null) => {
   const { idx, valid } = typedArrayIndex(scope, obj, prop);
+  // see elementAs
+  if (as != null && typedArrayElements[t][0] !== 'i64') {
+    const float = t === TYPES.float16array || t === TYPES.float32array || t === TYPES.float64array;
+    const type = as === T.i32 && !float ? (t === TYPES.uint32array ? T.u32 : T.i32) : T.f64;
+    const n = tmp(scope, type);
+    const load = () => numValue(typedArrayLoad(scope, obj, idx, t));
+    emitIf(scope, valid, () => assign(scope, n, type === T.f64 ? load() : typedArrayInt(obj, idx, t)), () => assign(scope, n, Const(type, type === T.f64 ? NaN : 0)));
+    return valNumber(numValue(n));
+  }
   const res = tmp(scope, T.jsval);
   emitIf(scope, valid, () => assign(scope, res, typedArrayLoad(scope, obj, idx, t)), () => assign(scope, res, valUndefined()));
   return res;
@@ -5418,6 +5533,11 @@ const arrayIndexGet = (scope, ptr, idx) => {
 };
 
 const denseArrayIndexKey = (scope, prop) => {
+  const int = exactInt(numValue(prop), true);
+  if (int) {
+    const i = reuse(scope, int[0]);
+    return { idx: Convert(T.u32, i, 0), valid: Bin('<=', T.u64, Convert(T.u64, i, 0), Const(T.u64, 2147483646)) };
+  }
   const num = reuse(scope, numValue(prop));
   const idx = reuse(scope, Convert(T.u32, num, indexConvert()));
   return {
@@ -6115,7 +6235,8 @@ const generateMember = (scope, decl, objValue = null) => {
 
   if (decl.property.type === 'PrivateIdentifier') return privateGet(scope, decl.property, obj);
 
-  const prop = reuse(scope, generate(scope, property));
+  const key = generate(scope, property);
+  const prop = reuseKey(scope, key) ?? reuse(scope, key);
 
   // builtin prototype getters dispatch to __X_prototype_NAME$get by the object's runtime type
   let extraBC = [];
@@ -6227,9 +6348,9 @@ const generateMember = (scope, decl, objValue = null) => {
     [ [ TYPES.string, TYPES.bytestring ], () => builtinCall(scope, '__Porffor_string_get', [ obj, prop ]) ],
     // unknown receivers inline every typed array of numbers, the BigInt ones share one call
     ...(sharesTypedArrays(scope, known) ? [
-      ...numberTypedArrays.map(t => [ t, () => typedArrayGet(scope, obj, prop, t) ]),
+      ...numberTypedArrays.map(t => [ t, () => typedArrayGet(scope, obj, prop, t, decl._elementAs) ]),
       [ TYPED_ARRAY_TYPES.filter(t => !numberTypedArrays.includes(t)), () => builtinCall(scope, '__Porffor_typedArray_getIndex', [ obj, prop ]) ]
-    ] : TYPED_ARRAY_TYPES.map(t => [ t, () => typedArrayGet(scope, obj, prop, t) ])),
+    ] : TYPED_ARRAY_TYPES.map(t => [ t, () => typedArrayGet(scope, obj, prop, t, decl._elementAs) ])),
     ...genericMemberGetBC
   ];
 
@@ -7288,7 +7409,7 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
           if (variable.node?._storageType !== TYPES.number) continue;
           if (!variable.node._storageInitSeen || variable.node._storageHazardRef) continue;
           if (func.closureOwnLocals?.[localName] || func.closureCaptures?.[localName]) continue;
-          allocVar(func, localName, false, storageInt(variable.node) ? T.i32 : T.f64);
+          allocVar(func, localName, false, storageInt(variable.node) ? (storageWide(variable.node) ? T.i64 : T.i32) : T.f64);
         }
       }
 

@@ -275,8 +275,25 @@ const storageExpressionType = node => {
   return null;
 };
 
-// always an int32 when a number: locals only written these can live in an i32
+// a step a counter can take without ever leaving an i64's (and a double's) exact integers: 2^43 of them reach 2^47
+const smallStep = node => node?.type === 'Literal' && Number.isInteger(node.value) && node.value >= 0 && node.value <= 16 && !Object.is(node.value, -0);
+const noWideInts = !!process.env.PORF_NO_WIDE_INTS;
+
+// always an int32 when a number: locals only written these can live in an i32. deps.wide: an int32 or one stepped by
+// small literals (a loop's counter), which lives in an i64
 const storageExpressionInt = (node, deps) => {
+  if (!globalThis.precompile && !noWideInts) {
+    if (node.type === 'UpdateExpression' && node.argument.type === 'Identifier') {
+      deps.wide = true;
+      return storageExpressionInt(node.argument, deps);
+    }
+    if (node.type === 'BinaryExpression' && (node.operator === '+' || node.operator === '-')) {
+      const step = smallStep(node.right) ? node.left : node.operator === '+' && smallStep(node.left) ? node.right : null;
+      if (step == null || step.type === 'Literal') return false;
+      deps.wide = true;
+      return storageExpressionInt(step, deps);
+    }
+  }
   if (node.type === 'Literal') return typeof node.value === 'number' && (node.value | 0) === node.value && !Object.is(node.value, -0);
   if (node.type === 'Identifier') {
     const variable = node._noStorageInfer ? null : (node._resolvedVariable ?? resolveVariable(node.name))?.node;
@@ -305,6 +322,13 @@ export const storageInt = (node, seen = new Set()) => {
   if (node._storageIntDeps.every(x => storageInt(x, seen))) return true;
   node._storageInt = false;
   return false;
+};
+
+// of the locals storageInt takes, those that need an i64
+export const storageWide = (node, seen = new Set()) => {
+  if (seen.has(node)) return false;
+  seen.add(node);
+  return !!node._storageIntDeps?.wide || !!node._storageIntDeps?.some(x => storageWide(x, seen));
 };
 
 const nearestEvalScope = () => {
@@ -618,6 +642,11 @@ const analyze = (node, strict = false) => {
       }
       // only an initializer at the top of the func body dominates later reads
       if (scopes.length - 1 - scopes.lastFuncs.at(-1) <= 1) {
+        for (const x of node.declarations) {
+          if (x.init && x.id?.type === 'Identifier') x.id._storageTopDecl = true;
+        }
+      } else if (node.kind !== 'var' && !globalThis.precompile && scopes.at(-1).type !== 'SwitchStatement') {
+        // a nested let's or const's reads are in its block, after it (a switch's cases can jump over it)
         for (const x of node.declarations) {
           if (x.init && x.id?.type === 'Identifier') x.id._storageTopDecl = true;
         }
