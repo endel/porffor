@@ -1899,6 +1899,23 @@ const setType = (scope, name, type, noInfer = false) => {
 // top-level `this` is undefined in modules, scripts get the global object even if strict
 const moduleThis = scope => scope.ast?.type === 'Program' && (Prefs.module || scope.ast._module);
 
+// the names an expression itself assigns, or null
+const writtenVars = node => {
+  if (node == null || typeof node !== 'object' || isFuncType(node.type)) return null;
+  if (node._writtenVars !== undefined) return node._writtenVars;
+  let names = null;
+  const add = x => { if (x) names = names ? new Set([ ...names, ...x ]) : x; };
+  const target = x => {
+    if (x == null || typeof x !== 'object' || x.type === 'MemberExpression') return;
+    if (x.type === 'Identifier') return add(new Set([ x.name ]));
+    for (const k in x) if (k[0] !== '_') target(x[k]);
+  };
+  if (node.type === 'AssignmentExpression') target(node.left);
+  if (node.type === 'UpdateExpression') target(node.argument);
+  for (const k in node) if (k[0] !== '_') add(writtenVars(node[k]));
+  return node._writtenVars = names;
+};
+
 const getNodeType = (scope, node) => {
   if (node._type != null) return knownType(scope, node._type);
 
@@ -1961,7 +1978,7 @@ const getNodeType = (scope, node) => {
   else if (node.type === 'BinaryExpression') {
     if (['==', '===', '!=', '!==', '>', '>=', '<', '<=', 'instanceof', 'in'].includes(node.operator)) ret = TYPES.boolean;
     else {
-      const stack = [ node ];
+      const stack = [ node ], written = globalThis.precompile ? null : writtenVars(node);
       let anyBigint = false, anyKnown = false, anyUnknown = false, anyNumeric = false, anyStringLike = false, anyString = false, allBytes = true, allNumeric = true, allPrimitive = true;
       while (stack.length !== 0) {
         const n = stack.pop();
@@ -1970,7 +1987,8 @@ const getNodeType = (scope, node) => {
           continue;
         }
 
-        const known = getNodeType(scope, n);
+        // v + (v = 2): v's type now is not the one it was read with
+        const known = written !== null && n.type === 'Identifier' && written.has(n.name) && (scope.locals[n.name]?.type ?? T.jsval) === T.jsval ? null : getNodeType(scope, n);
         if (known === TYPES.bigint) anyBigint = true;
         if (known != null) anyKnown = true;
           else anyUnknown = true;
@@ -3966,6 +3984,18 @@ const generateAssign = (scope, decl, valueUnused = false) => {
     }, undefined, valueUnused);
   }
 
+  // each receiver type's branch makes its own copy of the right, which would see the types the copy before it assigned
+  if (op !== '=' && type === 'MemberExpression' && !globalThis.precompile && decl.left.object.type !== 'Super' &&
+    decl.left.property.type !== 'PrivateIdentifier' && decl.left._closureSlot == null && writtenVars(decl.right)) {
+    const left = bindMemberTarget(scope, decl.left, '#compound_', knownType(scope, getNodeType(scope, getProperty(decl.left))) !== TYPES.number);
+    return generate(scope, {
+      type: 'AssignmentExpression',
+      operator: '=',
+      left: { ...left },
+      right: { type: 'BinaryExpression', operator: op, left, right: decl.right }
+    }, undefined, valueUnused);
+  }
+
   if (type === 'MemberExpression' && decl.left.object.type === 'Super') {
     const thisVal = reuse(scope, generate(scope, decl.left.object._this));
     let key = reuse(scope, generate(scope, getProperty(decl.left)));
@@ -4031,9 +4061,15 @@ const generateAssign = (scope, decl, valueUnused = false) => {
 
     const obj = reuse(scope, generate(scope, decl.left.object));
     const res = tmp(scope, T.jsval);
+    // each branch makes the right anew, neither with the types the other assigned
+    inferBranchStart(scope);
     emitIf(scope, Bin('!=', T.i32, Bin('&', T.i32, JvType(obj), Const(T.i32, TYPE_FLAGS.length)), Const(T.i32, 0)),
       () => assign(scope, res, coerceValue(storeLength(JvPtr(obj), Bin('==', T.i32, JvType(obj), Const(T.i32, TYPES.array))), T.jsval)),
-      () => assign(scope, res, generate(scope, { ...decl, _internalAssign: true })));
+      () => {
+        inferBranchElse(scope);
+        assign(scope, res, generate(scope, { ...decl, _internalAssign: true }));
+      });
+    inferBranchEnd(scope);
     return valueUnused ? valUndefined() : res;
   }
 
