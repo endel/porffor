@@ -6630,7 +6630,8 @@ ${st}jsval porf_str_join(i32 n, jsval* parts) {
   int wide = 0;
   u8 digits[16];
   for (i32 i = 0; i < n; i++) {
-    if (porf_jv_is_num(parts[i]) && parts[i].val == (f64)(i32)parts[i].val) {
+    // the range first: converting a double past it is undefined, and clang then tests only that it is whole
+    if (porf_jv_is_num(parts[i]) && parts[i].val >= -2147483648.0 && parts[i].val <= 2147483647.0 && parts[i].val == (f64)(i32)parts[i].val) {
       len += porf_int_len((i32)parts[i].val);
       continue;
     }
