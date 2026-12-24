@@ -761,9 +761,21 @@ const markWiths = (node, variable) => {
   }
 };
 
+// the lists of statements being read: a var's initializer dominates what comes after it in the list it stands in, and
+// nothing outside it (the list may be skipped, or left before the var)
+const openLists = new Set();
+const isStmtList = node => node.type === 'BlockStatement' || node.type === 'Program' || node.type === 'SwitchCase' || node.type === 'StaticBlock';
 const annotate = (node, parent = null, key = null) => {
   if (!node) return;
+  if ((node.type === 'VariableDeclaration' && node.kind === 'var') || node.type === 'ForStatement' || node.type === 'LabeledStatement')
+    node._stmtList = parent && isStmtList(parent) ? parent : parent?.type === 'LabeledStatement' || (parent?.type === 'ForStatement' && key === 'init') ? parent._stmtList : node;
+  const opens = isStmtList(node) || node._stmtList === node;
+  if (opens) openLists.add(node);
+  annotateNode(node, parent, key);
+  if (opens) openLists.delete(node);
+};
 
+const annotateNode = (node, parent, key) => {
   let openedScope = false;
   let openedFunc = false;
   // loops too, so bindings in their bodies are known to be per iteration
@@ -817,9 +829,12 @@ const annotate = (node, parent = null, key = null) => {
       annotate(node.init, node, 'init');
       if (node.init) recordStorageWrite(node.id, node.init);
         else if (node.id.type === 'Identifier') node.id._uninitialized = true;
-      if (node.init && node.id._storageTopDecl) {
+      if (node.init && node.id.type === 'Identifier' && (parent?._stmtList || node.id._storageTopDecl)) {
         const variable = node.id._variable ?? resolveVariable(node.id.name);
-        if (variable) variable.node._storageInitSeen = true;
+        if (variable) {
+          if (parent?._stmtList) (variable.node._storageInitIn ??= []).push(parent._stmtList);
+            else variable.node._storageInitSeen = true;
+        }
       }
       return;
 
@@ -907,7 +922,7 @@ const annotate = (node, parent = null, key = null) => {
         if (boxRefs !== null && (variable.loopBody ??= variable.kind !== 'var' && !!(variable.node._declarator || variable.node.decorators?.length) && !isLoopScope(variable.scope) && bindingHasLoopScope(variable)))
           (variable.refs ??= []).push([ node, parent, key ]);
         // reads from other funcs or before the dominating init can see undefined
-        if (variable.func !== currentFunc || !variable.node._storageInitSeen) {
+        if (variable.func !== currentFunc || !(variable.node._storageInitSeen || variable.node._storageInitIn?.some(x => openLists.has(x)))) {
           node._noStorageInfer = true;
           variable.node._storageHazardRef = true;
         }

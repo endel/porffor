@@ -3547,7 +3547,7 @@ const generateVarDstr = (scope, kind, pattern, init, defaultValue, global) => {
     const metadata = { kind };
     if (pattern._appended) metadata.appended = true;
     // read before any write it can observe undefined, so no raw slot
-    if (pattern._storageType != null && !(pattern._uninitialized && pattern._storageHazardRef)) {
+    if (pattern._storageType != null && !((pattern._uninitialized || kind === 'var') && pattern._storageHazardRef)) {
       metadata.storageType = pattern._storageType;
       if (storageInt(pattern)) {
         metadata.storageInt = true;
@@ -7447,7 +7447,7 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
         for (const [localName, variable] of Object.entries(decl._variables ?? {})) {
           if (func.hoists?.get(localName) !== HOIST_DECL) continue;
           if (variable.node?._storageType !== TYPES.number) continue;
-          if (!variable.node._storageInitSeen || variable.node._storageHazardRef) continue;
+          if (!(variable.node._storageInitSeen || variable.node._storageInitIn) || variable.node._storageHazardRef) continue;
           if (func.closureOwnLocals?.[localName] || func.closureCaptures?.[localName]) continue;
           allocVar(func, localName, false, storageInt(variable.node) ? (storageWide(variable.node) ? T.i64 : T.i32) : T.f64);
         }
