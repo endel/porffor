@@ -5281,6 +5281,8 @@ static inline i32 porf_jv_eq(jsval a, jsval b) {
 
 // truthiness: number path = one compare; boxed = payload check, strings load length
 static inline i32 porf_truthy_of(jsval v) {
+  // (a BigInt's value is a double too: a negative one is 0 as a u32)
+  if (v.type == ${TYPES.bigint}) return v.val != 0.0;
   if (v.type == ${TYPES.number}) return v.val == v.val && v.val != 0.0;
   if (v.type == ${TYPES.string} || v.type == ${TYPES.bytestring}) return *(u32*)(MEM + (u32)v.val) != 0u;
   // Boolean/Number objects hold their primitive inline but are always truthy
@@ -6756,6 +6758,98 @@ static u32 porf_bigint_heapify(f64 d) {
 static jsbits porf_pack_bigint(f64 d) {
   const u32 ptr = d >= 2251799813685248.0 && d < 2251804108652544.0 ? (u32)(d - 2251799813685248.0) : porf_bigint_heapify(d);
   return JV_PATTERN | ((u64)${TYPES.bigint} << 43) | (1ull << 42) | (u64)ptr;
+}
+
+// a BigInt of at most 64 bits as its sign and magnitude, 0 for a longer one
+static inline int porf_bigint_u64(f64 v, int *neg, u64 *mag) {
+  if (v < 2251799813685248.0) {
+    *neg = v < 0;
+    *mag = (u64)(v < 0 ? -v : v);
+    return 1;
+  }
+  const u32 p = (u32)(v - 2251799813685248.0), len = *(u16*)(MEM + p + 2);
+  u64 m = 0;
+  for (u32 i = 0; i < len; i++) {
+    if (m >> 32) return 0;
+    m = (m << 32) | *(u32*)(MEM + p + 4 + (i << 2));
+  }
+  *neg = *(u8*)(MEM + p) != 0;
+  *mag = m;
+  return 1;
+}
+
+static f64 porf_bigint_of_u64(int neg, u64 m) {
+  if (m < 2251799813685248ull) return neg && m != 0 ? -(f64)m : (f64)m;
+  const u32 n = m >> 32 ? 2 : 1;
+  const u32 p = porf_alloc((4 + n * 4 + 7) & ~7u, ${TYPES.bigint});
+  *(u8*)(MEM + p) = (u8)neg;
+  *(u16*)(MEM + p + 2) = (u16)n;
+  if (n == 2) *(u32*)(MEM + p + 4) = (u32)(m >> 32);
+  *(u32*)(MEM + p + 4 * n) = (u32)m;
+  return (f64)p + 2251799813685248.0;
+}
+
+// what __Porffor_bigint_arith does (its op numbers), where both sides and the result fit 64 bits of magnitude; NaN
+// leaves it, and every error, to the digits
+${st}f64 porf_bigint_small(i32 op, f64 a, f64 b) {
+  const f64 no = porf_bits_to_f64(0x7FF8000000000000ull);
+  int an, bn;
+  u64 am, bm;
+  if (!porf_bigint_u64(a, &an, &am) || !porf_bigint_u64(b, &bn, &bm)) return no;
+  int neg = 0;
+  u64 m;
+  switch (op) {
+    case 1: bn = !bn; // fallthrough
+    case 0:
+      if (an == bn) {
+        m = am + bm;
+        if (m < am) return no;
+        neg = an;
+      } else {
+        neg = am >= bm ? an : bn;
+        m = am >= bm ? am - bm : bm - am;
+      }
+      break;
+    case 2:
+      if (am != 0 && bm > ~(u64)0 / am) return no;
+      m = am * bm;
+      neg = an != bn;
+      break;
+    case 3:
+    case 4:
+      if (bm == 0) return no;
+      m = op == 3 ? am / bm : am % bm;
+      neg = op == 3 ? an != bn : an;
+      break;
+    case 6:
+    case 7:
+    case 8: {
+      // two's complement, whose sign the 64 bits have no room for: neg keeps it
+      const u64 x = an ? ~am + 1 : am, y = bn ? ~bm + 1 : bm;
+      m = op == 6 ? x & y : op == 7 ? x | y : x ^ y;
+      neg = op == 6 ? an && bn : op == 7 ? an || bn : an != bn;
+      if (neg) {
+        // -2^64
+        if (m == 0) return no;
+        m = ~m + 1;
+      }
+      break;
+    }
+    case 9:
+    case 10:
+      if ((op == 9) != bn) {
+        if (am != 0 && (bm > 63 || (am << bm) >> bm != am)) return no;
+        m = am == 0 ? 0 : am << bm;
+        neg = an;
+      } else if (an) {
+        // floor for negatives
+        m = (bm > 63 ? 0 : (am - 1) >> bm) + 1;
+        neg = 1;
+      } else m = bm > 63 ? 0 : am >> bm;
+      break;
+    default: return no;
+  }
+  return porf_bigint_of_u64(neg, m);
 }
 
 static PORF_NOINLINE i32 porf_bigint_cmp(jsval a, jsval b) {

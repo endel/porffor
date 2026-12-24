@@ -1602,8 +1602,8 @@ const generateBinaryExp = (scope, decl) => {
   const leftType = getNodeType(scope, decl.left);
   const r = decl.right.type;
   if (r !== 'Literal' && !(r === 'Identifier' && !ifIdentifierErrors(scope, decl.right)) && r !== 'ThisExpression') {
-    // bitwise ops only read ToUint32 of an exact integer left, so keep that instead
-    const exact = [ '|', '&', '^', '<<', '>>', '>>>' ].includes(decl.operator) && left[N_KIND] === K.Box && exactUint32(JvNum(left));
+    // bitwise ops only read ToUint32 of an exact integer left, so keep that instead (not a BigInt's)
+    const exact = [ '|', '&', '^', '<<', '>>', '>>>' ].includes(decl.operator) && left[N_KIND] === K.Box && !(left[N_B][N_KIND] === K.Const && left[N_B][N_A] === TYPES.bigint) && exactUint32(JvNum(left));
     left = exact ? valNumber(Convert(T.f64, snapshot(scope, exact[0]), 0)) : snapshot(scope, left);
   }
   const right = generateOperand(scope, decl.right, as);
@@ -2063,7 +2063,11 @@ const getNodeType = (scope, node) => {
 
 const generateLiteral = (scope, decl) => {
   if (decl.bigint != null) {
-    // todo/opt: parse and inline small BigInt literals instead of constructing them at runtime
+    // one that fits inline is its value (0 as a negative literal has no sign)
+    const text = String(decl.bigint).replaceAll('_', ''), magnitude = BigInt(text.replace(/^-/, ''));
+    if (magnitude < 0x8000000000000n)
+      return Box(Const(T.f64, magnitude === 0n ? 0 : Number(magnitude) * (text[0] === '-' ? -1 : 1)), Const(T.i32, TYPES.bigint));
+
     return builtinCall(scope, '__Porffor_bigint_fromString', [ makeString(scope, decl.bigint) ]);
   }
 
