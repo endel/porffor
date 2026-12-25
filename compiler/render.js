@@ -656,6 +656,7 @@ export default ({ funcs, data = [], dataUnits = [], dataKeys = [], globals = [],
         if (t === T.i64) return [`${v}ll`, v < 0 ? P_UNARY : P_PRIM];
         if (t === T.u64) return [`${v}ull`, P_PRIM];
         if (t === T.u32 || t === T.ptr) return [`${v >>> 0}u`, P_PRIM];
+        if ((v | 0) === -2147483648) return ['(-2147483647 - 1)', P_PRIM]; // C reads -2147483648 as a long
         return [String(v | 0), v < 0 ? P_UNARY : P_PRIM];
       }
 
