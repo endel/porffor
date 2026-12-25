@@ -1119,17 +1119,20 @@ const appendOp = (scope, left, right, leftType, rightType) => {
   if (knownStr(leftType) && knownStr(rightType)) return Call('porf_str_append', [ l, r ]);
   if (knownStr(leftType) && numRight) return Call('porf_str_append', [ l, builtinCall(scope, '__ecma262_ToString', [ r ]) ]);
   if (leftType != null && !knownStr(leftType)) return performOp(scope, '+', l, r, leftType, rightType);
-  const add = () => Select(Bin('&&', T.i32, JvIsNum(l), JvIsNum(r)), Box(Bin('+', T.f64, JvNum(l), JvNum(r)), Const(T.i32, TYPES.number)), builtinCall(scope, '__Porffor_numappend', [ l, r ]));
-  if (numRight) return add();
+  const sum = () => Box(Bin('+', T.f64, JvNum(l), JvNum(r)), Const(T.i32, TYPES.number));
+  if (numRight) return Select(Bin('&&', T.i32, JvIsNum(l), JvIsNum(r)), sum(), builtinCall(scope, '__Porffor_numappend', [ l, r ]));
   if (rightType != null && !knownStr(rightType)) return performOp(scope, '+', l, r, leftType, rightType);
 
   const isStrVal = x => Bin('==', T.i32, Bin('|', T.i32, JvType(x), Const(T.i32, 0b10000000)), Const(T.i32, TYPES.bytestring));
-  const bothStr = tmp(scope, T.i32, Const(T.i32, 0));
-  emitIf(scope, isStrVal(l), () => assign(scope, bothStr, isStrVal(r)));
   const out = tmp(scope, T.jsval);
-  emitIf(scope, bothStr,
-    () => assign(scope, out, Call('porf_str_append', [ l, r ])),
-    () => assign(scope, out, add()));
+  // sums before strings: two tests more in a call that copies characters
+  emitIf(scope, Bin('&&', T.i32, JvIsNum(l), JvIsNum(r)), () => assign(scope, out, sum()), () => {
+    const bothStr = tmp(scope, T.i32, Const(T.i32, 0));
+    emitIf(scope, isStrVal(l), () => assign(scope, bothStr, isStrVal(r)));
+    emitIf(scope, bothStr,
+      () => assign(scope, out, Call('porf_str_append', [ l, r ])),
+      () => assign(scope, out, builtinCall(scope, '__Porffor_numappend', [ l, r ])));
+  });
   return out;
 };
 // obj[key] += y: strings may become or extend ropes (see porf_rope_add)
