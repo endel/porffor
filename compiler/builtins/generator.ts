@@ -50,9 +50,37 @@ export const __Porffor_iterator_inPlace = (t: i32): boolean => {
     Porffor.fastAnd(t >= Porffor.TYPES.uint8clampedarray, t <= Porffor.TYPES.float64array));
 };
 
+// whether the program gives some value a Symbol.iterator that an array, a map, a set or a typed array could have
+export const __Porffor_iterator_ownUsed = (): void => {};
+
+// a value usually iterated in place that has a way of its own: its class's, or one set on it
+export const __Porffor_iterator_owned = (obj: any): boolean => {
+  let patched: boolean = false;
+  if (Porffor.comptime.flag`hasFunc.__Porffor_array_iteratorPatched`) patched = Porffor.type(obj) == Porffor.TYPES.array;
+  if (!patched) {
+    if (!__Porffor_iterator_inPlace(Porffor.type(obj))) return false;
+    if (__Porffor_object_underlyingIfAny(obj) == null) return false;
+  }
+  const method: any = obj[Symbol.iterator];
+  switch (Porffor.type(obj)) {
+    case Porffor.TYPES.array: return method !== __Array_prototype_Symbol_iterator;
+    case Porffor.TYPES.set: return method !== __Set_prototype_Symbol_iterator;
+    case Porffor.TYPES.map: return method !== __Map_prototype_Symbol_iterator;
+    case Porffor.TYPES.__porffor_generator: return false;
+  }
+  return method !== __TypedArray_prototype_Symbol_iterator;
+};
+
+// what obj's own iterator gives, or obj where it has none
+export const __Porffor_iterator_ownValues = (obj: any): any => __Porffor_iterator_owned(obj) ? __Porffor_iterator_rest(__Porffor_iterator_get(obj)) : obj;
+
 export const __Porffor_iterator_get = (obj: any): any[] => {
   let iter: any = obj;
-  if (!__Porffor_iterator_inPlace(Porffor.type(obj))) {
+  let inPlace: boolean = __Porffor_iterator_inPlace(Porffor.type(obj));
+  if (Porffor.comptime.flag`hasFunc.__Porffor_iterator_ownUsed`) {
+    if (inPlace) inPlace = !__Porffor_iterator_owned(obj);
+  }
+  if (!inPlace) {
     const method: any = obj[Symbol.iterator];
     if (Porffor.type(method) != Porffor.TYPES.function) throw new TypeError('Object is not iterable');
     iter = method.call(obj);

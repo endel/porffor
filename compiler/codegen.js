@@ -1779,6 +1779,7 @@ const asmFunc = (name, func) => {
   throw new Error(`${name} has no IR built-in`);
 };
 
+const ownIterators = new Set([ '__Porffor_array_spread', '__Porffor_iterator_get', '__Porffor_iterator_owned', '__Array_from', 'Set', 'Map' ]);
 const includeBuiltin = (scope, builtin) => {
   scope.includes ??= new Set();
   scope.includes.add(builtin);
@@ -1795,6 +1796,11 @@ const includeBuiltin = (scope, builtin) => {
   if (builtin === '__Porffor_setFatalHook') includeBuiltin(scope, '__Porffor_fatal');
   // what stores into a guarded array ask
   if ((builtin === '__Porffor_array_guard' || builtin === '__Array_prototype_push') && !globalThis.precompile) includeBuiltin(scope, '__Porffor_array_askedSet');
+  // these take an array, a map, a set or a typed array in place
+  if (ownIterators.has(builtin) && !globalThis.precompile && (definedKeys.has('#ownIterator') || definedKeys.has('#arrayIterator'))) {
+    includeBuiltin(scope, '__Porffor_iterator_ownUsed');
+    memberDemands.add('Symbol_iterator');
+  }
   // these read @@iterator off any iterable
   if ((builtin === '__Porffor_iterator_flattenable' || builtin === '__Porffor_iterator_getSync' || builtin === '__Iterator_concat') && !globalThis.precompile) memberDemands.add('Symbol_iterator');
   return func;
@@ -2183,12 +2189,16 @@ const aliasPrimObjsBC = bc => {
   add(TYPES.string, TYPES.stringobject);
 };
 
+// some array, map, set or typed array may have a Symbol.iterator of its own: one that has is iterated through its record
+const ownIteration = () => !globalThis.precompile && definedKeys.has('#ownIterator');
 const iteratorRecord = (scope, value, known, inPlace, getter = '__Porffor_iterator_get', typedInPlace = true) => {
   if (definedKeys.has('#arrayIterator')) {
     includeBuiltin(scope, '__Porffor_array_iteratorPatched');
     inPlace = inPlace.filter(x => x !== TYPES.array);
   }
-  if (inPlace.includes(known) || (typedInPlace && known >= TYPES.uint8clampedarray && known <= TYPES.float64array)) return null;
+  const placed = inPlace.includes(known) || (typedInPlace && known >= TYPES.uint8clampedarray && known <= TYPES.float64array);
+  const own = ownIteration();
+  if (placed && (!own || known === TYPES.string || known === TYPES.bytestring)) return null;
 
   // linked so a throw leaving the loop or pattern closes it
   const rec = tmp(scope, T.jsval);
@@ -2196,6 +2206,15 @@ const iteratorRecord = (scope, value, known, inPlace, getter = '__Porffor_iterat
     assign(scope, rec, builtinCall(scope, getter, [ value ]));
     stmt(scope, Call('porf_iter_link', [ rec ], T.none));
   };
+  const openOwned = () => {
+    const owned = JvTruthy(builtinCall(scope, '__Porffor_iterator_owned', [ value ]));
+    emitIf(scope, known === TYPES.array ? Bin('&&', T.i32, Bin('!=', T.i32, Bin('&', T.i32, Load('i32', JvPtr(value), 12), Const(T.i32, -8)), Const(T.i32, 0)), owned) : owned, open);
+  };
+  if (placed) {
+    assign(scope, rec, valUndefined());
+    openOwned();
+    return rec;
+  }
   if (known != null) {
     open();
     return rec;
@@ -2207,7 +2226,7 @@ const iteratorRecord = (scope, value, known, inPlace, getter = '__Porffor_iterat
     else emitIf(scope, Un('!', T.i32, !typedInPlace ? typeIsOneOf(t, inPlace) : Bin('|', T.i32, typeIsOneOf(t, inPlace),
       Bin('&', T.i32,
         Bin('>=', T.i32, t, Const(T.i32, TYPES.uint8clampedarray)),
-        Bin('<=', T.i32, t, Const(T.i32, TYPES.float64array))))), open);
+        Bin('<=', T.i32, t, Const(T.i32, TYPES.float64array))))), open, own ? openOwned : null);
   return rec;
 };
 
@@ -3433,7 +3452,7 @@ const generatePatternDstr = (scope, tmpPrefix, pattern, init, defaultValue, emit
     const iterCall = name => ({ type: 'CallExpression', callee: identNode(name), arguments: [ recNode ] });
     const read = (indexed, iterated) => {
       if (!rec) return indexed;
-      if (known != null) return iterated;
+      if (known != null && !(ownIteration() && [ TYPES.array, TYPES.bytestring ].includes(known))) return iterated;
       const test = { type: 'BinaryExpression', operator: '!==', left: recNode, right: identNode('undefined') };
       return { type: 'ConditionalExpression', test, consequent: iterated, alternate: indexed };
     };
@@ -4919,6 +4938,21 @@ const generateForOf = (scope, decl) => {
 
   const valName = tmp(scope, T.jsval)[N_A];
   const body = collect(scope, () => {
+    const recordStep = () => {
+      const v = tmp(scope, T.jsval);
+      const step = () => {
+        assign(scope, v, builtinCall(scope, '__Porffor_iterator_step', [ rec ]));
+        emitIf(scope, iteratorDone(rec), () => stmt(scope, Break(L)));
+        if (isAwait) assign(scope, v, awaitValue(scope, v));
+      };
+      // async iterators' values are not awaited
+      if (isAwait) emitIf(scope, Bin('==', T.jsval, ArrGet(JvPtr(rec), Const(T.i32, 3)), valNum(2)), () => {
+        assign(scope, v, builtinCall(scope, '__Porffor_iterator_stepAsync', [ rec, awaitValue(scope, builtinCall(scope, '__Porffor_iterator_nextAsync', [ rec ])) ]));
+        emitIf(scope, iteratorDone(rec), () => stmt(scope, Break(L)));
+      }, step);
+        else step();
+      return v;
+    };
     const cases = [
       [ [ TYPES.array ], () => {
         emitIf(scope, Bin('>=', T.i32, counter, LenGet(pointer)), () => stmt(scope, Break(L)));
@@ -4972,22 +5006,17 @@ const generateForOf = (scope, decl) => {
         return generateArray(scope, { type: 'ArrayExpression', elements: [ { type: 'Identifier', name: kName }, { type: 'Identifier', name: vName } ] });
       } ],
 
-      [ 'default', () => {
-        const v = tmp(scope, T.jsval);
-        const step = () => {
-          assign(scope, v, builtinCall(scope, '__Porffor_iterator_step', [ rec ]));
-          emitIf(scope, iteratorDone(rec), () => stmt(scope, Break(L)));
-          if (isAwait) assign(scope, v, awaitValue(scope, v));
-        };
-        // async iterators' values are not awaited
-        if (isAwait) emitIf(scope, Bin('==', T.jsval, ArrGet(JvPtr(rec), Const(T.i32, 3)), valNum(2)), () => {
-          assign(scope, v, builtinCall(scope, '__Porffor_iterator_stepAsync', [ rec, awaitValue(scope, builtinCall(scope, '__Porffor_iterator_nextAsync', [ rec ])) ]));
-          emitIf(scope, iteratorDone(rec), () => stmt(scope, Break(L)));
-        }, step);
-          else step();
-        return v;
-      } ]
+      [ 'default', recordStep ]
     ];
+    if (rec && ownIteration()) for (const c of cases) {
+      const [ types, next ] = c;
+      if (types === 'default' || types === TYPES.__porffor_generator || types === TYPES.string || types === TYPES.bytestring) continue;
+      c[1] = () => {
+        const v = tmp(scope, T.jsval);
+        emitIf(scope, Bin('!=', T.jsval, rec, valUndefined()), () => assign(scope, v, recordStep()), () => assign(scope, v, coerceValue(next(), T.jsval)));
+        return v;
+      };
+    }
 
     // a replaced Array.prototype[Symbol.iterator] iterates arrays through the record
     if (definedKeys.has('#arrayIterator')) cases.shift();
@@ -7155,6 +7184,15 @@ let preludeGlobals = new Map();
 let moduleVars = new Set(), scriptVariables;
 const collectDefinedKeys = program => {
   const out = new Set();
+  // classes by name, and those with a Symbol.iterator: one that comes from a builtin class iterates it another way
+  const classes = new Map(), iterated = [];
+  const fromBuiltin = (node, seen = new Set()) => {
+    if (!node.superClass || seen.has(node)) return false;
+    seen.add(node);
+    const supers = node.superClass.type === 'Identifier' ? classes.get(node.superClass.name) : null;
+    return !supers || supers.some(x => fromBuiltin(x, seen));
+  };
+  const isIterator = key => key?.name === '__Symbol_iterator';
   const walk = (node, called = false) => {
     if (!node || typeof node !== 'object') return;
     if (Array.isArray(node)) {
@@ -7183,12 +7221,19 @@ const collectDefinedKeys = program => {
     // writes to Array.prototype[Symbol.iterator] make arrays iterate through it
     const target = node.type === 'AssignmentExpression' ? node.left : node.operator === 'delete' ? node.argument : null;
     if (target?.object?.name === '__Array_prototype' && target.property.name === '__Symbol_iterator') out.add('#arrayIterator');
+      else if (isIterator(target?.property) && target.object.property?.name !== 'prototype') out.add('#ownIterator');
+    if (node.type === 'CallExpression' && node.callee.name === '__Object_defineProperty' && isIterator(node.arguments[1]) && node.arguments[0].property?.name !== 'prototype') out.add('#ownIterator');
+    if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') {
+      if (node.id) classes.set(node.id.name, [ ...classes.get(node.id.name) ?? [], node ]);
+      if (node.superClass && node.body.body.some(x => !x.static && x.computed && isIterator(x.key))) iterated.push(node);
+    }
     if (node.name === '__Symbol_hasInstance') out.add('#hasInstance');
     if (node.name === 'Proxy' || node.name === '__Proxy_revocable' || node.value === 'Proxy') out.add('Proxy');
     if (node._evalParsed) walk(node._evalParsed);
     for (const k in node) if (k[0] !== '_' && k !== 'start' && k !== 'end') walk(node[k], node.type === 'CallExpression' && k === 'callee');
   };
   walk(program);
+  if (iterated.some(x => fromBuiltin(x))) out.add('#ownIterator');
   return out;
 };
 

@@ -108,6 +108,7 @@ export const __Array_from = function (this: any, items: any, mapper: any = undef
   const mapping: boolean = Porffor.type(mapper) != Porffor.TYPES.undefined;
   if (mapping) if (Porffor.type(mapper) != Porffor.TYPES.function) throw new TypeError('Called Array.from with a non-function mapper');
   if (items == null) throw new TypeError('Argument cannot be nullish');
+  if (Porffor.comptime.flag`hasFunc.__Porffor_iterator_ownUsed`) items = __Porffor_iterator_ownValues(items);
 
   if (!custom) if (__Porffor_iterator_inPlace(Porffor.type(items))) {
     const out: any[] = Porffor.array.new(4);
@@ -723,6 +724,7 @@ export const __Porffor_array_ofSpread = (src: any): any[] => {
 
 export const __Porffor_array_spread = (arr: any[], src: any) => {
   let len: i32 = arr.length;
+  if (Porffor.comptime.flag`hasFunc.__Porffor_iterator_ownUsed`) src = __Porffor_iterator_ownValues(src);
 
   if (Porffor.type(src) != Porffor.TYPES.array) switch (Porffor.type(src)) {
     case Porffor.TYPES.set:
