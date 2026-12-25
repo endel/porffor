@@ -398,6 +398,7 @@ export const __Porffor_array_set = (O: any, k: number, V: any): void => {
 export const __Porffor_array_deleteProperty = (O: any, k: number): void => {
   if (Porffor.type(O) == Porffor.TYPES.array) {
     if (__Porffor_array_has(O as any[], k)) {
+      if (Porffor.IR.loadI32(O, 8) & 0x40000000) throw new TypeError('Cannot delete non-configurable property of array');
       __Porffor_array_delete(O as any[], k);
       return;
     }
@@ -438,6 +439,12 @@ export const __Porffor_array_truncate = (arr: any[], newLen: number): number => 
 
       if (__Porffor_array_propertyKeyIndex(key) >= finalLen) __Porffor_object_delete(u, key);
     }
+  }
+
+  // sealed: down to the last element there
+  if (Porffor.IR.loadI32(arr, 8) & 0x40000000) for (let i: i32 = (arr.length as i32) - 1; i >= finalLen; i--) if (__Porffor_array_has(arr, i)) {
+    finalLen = i + 1;
+    break;
   }
 
   __Porffor_array_setLength(arr, finalLen);
@@ -514,7 +521,10 @@ export const __Porffor_array_defineLength = (A: any[], desc: any): void => {
       }
   }
 
-  if (!newWritable) Porffor.IR.storeU8(__Porffor_array_lengthEntry(A), 16, flags & 0b0111);
+  if (!newWritable) {
+    Porffor.IR.storeU8(__Porffor_array_lengthEntry(A), 16, flags & 0b0111);
+    __Porffor_array_guard(A, 0);
+  }
 };
 
 export const __Porffor_array_setLengthOf = (O: any, len: number): void => {
@@ -1599,9 +1609,9 @@ export const __Array_prototype_concat = function (this: any, ...items: any[]) {
       if (Porffor.fastAnd(fresh, Porffor.type(E) == Porffor.TYPES.array, Porffor.fastOr(len <= 2147483647, __Porffor_object_indexKeysUsed() == 0))) {
         const src: any[] = E;
         const out: any[] = A;
-        // past its storage an array is only holes, unless index keys are used
+        // past its storage an array is only holes, unless index keys are used, or it may have some of its own
         let stop: i32 = Porffor.IR.loadI32(src, 8);
-        if (Porffor.fastOr(len < stop, __Porffor_object_indexKeysUsed() != 0)) stop = len;
+        if (Porffor.fastOr(len < stop, __Porffor_object_indexKeysUsed() != 0, __Porffor_object_underlyingPtr(src) != 0)) stop = len;
         for (let j: i32 = 0; j < stop; j++) {
           if (__Porffor_array_has(src, j)) out[n] = src[j];
             else if (__Porffor_array_hasProperty(src, j)) out[n] = __Porffor_object_get(src, j);

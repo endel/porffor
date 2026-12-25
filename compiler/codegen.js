@@ -1793,6 +1793,8 @@ const includeBuiltin = (scope, builtin) => {
   if (builtin === 'Proxy') includeBuiltin(scope, '__Porffor_proxy_call').indirect = true;
   // porf_throw hands uncaught errors to it
   if (builtin === '__Porffor_setFatalHook') includeBuiltin(scope, '__Porffor_fatal');
+  // what stores into a guarded array ask
+  if ((builtin === '__Porffor_array_guard' || builtin === '__Array_prototype_push') && !globalThis.precompile) includeBuiltin(scope, '__Porffor_array_askedSet');
   // these read @@iterator off any iterable
   if ((builtin === '__Porffor_iterator_flattenable' || builtin === '__Porffor_iterator_getSync' || builtin === '__Iterator_concat') && !globalThis.precompile) memberDemands.add('Symbol_iterator');
   return func;
@@ -4212,7 +4214,8 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       emitIf(scope, valid, () => {
         const v = reuse(scope, op === '=' ? simpleValue
           : compound(ArrGet(arr, idx)));
-        stmt(scope, ArrSet(arr, idx, v));
+        if (!globalThis.precompile) includeBuiltin(scope, '__Porffor_array_askedSet');
+        stmt(scope, ArrSet(arr, idx, v, 1, scope.strict || globalThis.precompile ? 0 : 1));
         assign(scope, res, v[N_TYPE] === T.jsval ? v : valNumber(v));
       }, () => assign(scope, res, genericMemberSet()));
       return res;
@@ -4273,7 +4276,8 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       const ot = reuse(scope, JvType(o));
       emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, ot, Const(T.i32, TYPES.array)), JvIsNum(k)), () => {
         const { idx, valid } = denseArrayIndexKey(scope, k);
-        emitIf(scope, valid, () => stmt(scope, ArrSet(reuse(scope, JvPtr(o)), idx, v)), shared);
+        includeBuiltin(scope, '__Porffor_array_askedSet');
+        emitIf(scope, valid, () => stmt(scope, ArrSet(reuse(scope, JvPtr(o)), idx, v, 1, scope.strict ? 0 : 1)), shared);
       }, () => {
         // typed arrays of numbers inline too (Float32Array first: a game's vertices), each a compare on the type
         const order = [ TYPES.float32array, ...numberTypedArrays.filter(x => x !== TYPES.float32array) ];

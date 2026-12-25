@@ -432,8 +432,17 @@ export const __Object_freeze = (obj: any): any => {
   // make all properties non-configurable and non-writable (if data descriptor)
   Porffor.object.overrideAllFlags(obj, 0b0000, 0b10101);
   __Porffor_object_markAllSetKeys(obj);
+  if (Porffor.type(obj) == Porffor.TYPES.array) __Porffor_array_guard(obj, 0x60000000);
 
   return obj;
+};
+
+// whether an array's elements, if there are any, were all closed at once: how as for __Porffor_array_guard
+export const __Porffor_array_elementsAre = (arr: any, how: i32): boolean => {
+  if (Porffor.IR.loadI32(arr, 8) & how) return true;
+  const len: i32 = (arr as any[]).length;
+  for (let i: i32 = 0; i < len; i++) if (__Porffor_array_has(arr as any[], i)) return false;
+  return true;
 };
 
 export const __Object_isFrozen = (obj: any): boolean => {
@@ -446,6 +455,8 @@ export const __Object_isFrozen = (obj: any): boolean => {
     return false;
   }
 
+  if (Porffor.type(obj) == Porffor.TYPES.array) if (!__Porffor_array_elementsAre(obj, 0x20000000)) return false;
+
   // check all properties are non-configurable and non-writable (if data descriptor)
   return Porffor.object.checkAllFlags(obj, 0b1010, 0b0010, 0, 0);
 };
@@ -457,6 +468,7 @@ export const __Object_seal = (obj: any): any => {
 
   // make all properties non-configurable
   Porffor.object.overrideAllFlags(obj, 0b0000, 0b11101);
+  if (Porffor.type(obj) == Porffor.TYPES.array) __Porffor_array_guard(obj, 0x40000000);
 
   return obj;
 };
@@ -470,6 +482,8 @@ export const __Object_isSealed = (obj: any): boolean => {
   if (!Porffor.object.isInextensible(obj)) {
     return false;
   }
+
+  if (Porffor.type(obj) == Porffor.TYPES.array) if (!__Porffor_array_elementsAre(obj, 0x40000000)) return false;
 
   // check all properties are non-configurable
   return Porffor.object.checkAllFlags(obj, 0b0010, 0b0010, 0, 0);
@@ -510,9 +524,10 @@ export const __Object_getOwnPropertyDescriptor = (obj: any, prop: any): object|u
       if (!__Porffor_array_has(arr, idx)) return undefined;
       const out: object = {};
       out.value = arr[idx];
-      out.writable = true;
+      const how: i32 = Porffor.IR.loadI32(arr, 8);
+      out.writable = (how & 0x20000000) == 0;
       out.enumerable = true;
-      out.configurable = true;
+      out.configurable = (how & 0x40000000) == 0;
       return out;
     }
 
@@ -681,6 +696,19 @@ export const __Object_defineProperty = (target: any, prop: any, desc: any): any 
   if (enumerable) flags |= 0b0100;
   if (writable) flags |= 0b1000;
 
+  if (arrayIndex != -1) if (__Porffor_array_has(target as any[], arrayIndex)) if (Porffor.IR.loadI32(target, 8) & 0x40000000) {
+    // sealed: a writable one takes a value or becomes read only, nothing else changes
+    if (Porffor.fastOr(accessor, !!configurable, !enumerable)) throw new TypeError('Cannot redefine property');
+    if (!existingDesc.writable) {
+      if (Porffor.fastOr(!!writable, !__Object_is(value, existingDesc.value))) throw new TypeError('Cannot redefine property');
+      return target;
+    }
+    if (writable) {
+      (target as any[])[arrayIndex] = value;
+      return target;
+    }
+  }
+
   if (arrayIndex != -1) if (Porffor.fastAnd(!accessor, flags == 0b1110)) {
     // a default data property is kept as a dense element
     const u: any = __Porffor_object_underlying(target);
@@ -700,12 +728,20 @@ export const __Object_defineProperty = (target: any, prop: any, desc: any): any 
     if (__Porffor_object_find(__Porffor_object_underlying(target), p, __Porffor_object_hash(p)) == 0) throw new TypeError('Cannot define property, object is inextensible');
   }
 
+  if (arrayIndex != -1) if (__Porffor_array_has(target as any[], arrayIndex)) {
+    // a property of its own from here on: first with the attributes it had
+    const u: any = __Porffor_object_underlying(target);
+    const h: i32 = __Porffor_object_hash(p);
+    if (__Porffor_object_find(u, p, h) == 0) __Porffor_object_slotWrite(u, __Porffor_object_add(u, p, h, 0b1110), (target as any[])[arrayIndex]);
+    __Porffor_array_delete(target as any[], arrayIndex);
+  }
+
   if (accessor) Porffor.object.defineAccessor(target, p, get, set, flags);
     else Porffor.object.define(target, p, value, flags);
 
   if (arrayIndex != -1) {
     if (arrayIndex >= (target as any[]).length) __Porffor_array_setLength(target as any[], arrayIndex + 1);
-    __Porffor_array_delete(target as any[], arrayIndex);
+    __Porffor_array_guard(target, 0);
   }
 
   return target;

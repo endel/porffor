@@ -221,9 +221,10 @@ export const __Porffor_json_serialize = (_buffer: i32, value: any, depth: i32, s
     const hasSpace: boolean = space !== undefined;
     depth += 1;
 
-    let i: i32 = 0;
-    for (const item of (value as any[])) {
-      const x: any = __Porffor_json_toJSON(item, i++);
+    for (let i: i32 = 0; i < (value as any[]).length; i++) {
+      let item: any = (value as any[])[i];
+      if (item === undefined) item = __Porffor_array_undefinedGet(value as any[], i);
+      const x: any = __Porffor_json_toJSON(item, i);
       if (hasSpace) {
         buffer = __Porffor_bytestring_bufferChar(buffer, 10); // \n
         for (let i: i32 = 0; i < depth; i++) buffer = __Porffor_bytestring_bufferStr(buffer, space as bytestring);
