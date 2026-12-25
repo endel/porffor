@@ -5160,7 +5160,7 @@ extern const u32 porf_static_end;
 #define PORF_GC_ENABLED ${prefs.gc === false ? 0 : 1}
 
 #define JV_PATTERN 0xFFF8000000000000ull
-#define JV_TYPE_MASK 0x07F8000000000000ull
+#define JV_TYPE_MASK (0xFFull << 43)
 #define JV_UNDEFINED_BITS (JV_PATTERN | ((u64)${TYPES.undefined} << 43))
 #define JV_UNDEFINED ((jsval){0.0, ${TYPES.undefined}})
 #define JV_ZERO_BITS (JV_PATTERN | ((u64)${TYPES.number} << 43))
