@@ -5352,6 +5352,9 @@ static inline f64 porf_mod(f64 a, f64 b) {
   if (a > 0.0 && a <= 2147483647.0 && b >= 1.0 && b <= 2147483647.0) {
     const i32 ia = (i32)a, ib = (i32)b;
     if ((f64)ia == a && (f64)ib == b) return (f64)(ia % ib);
+  } else if (a > 0.0 && a <= 9007199254740992.0 && b >= 1.0 && b <= 9007199254740992.0) {
+    const i64 ia = (i64)a, ib = (i64)b;
+    if ((f64)ia == a && (f64)ib == b) return (f64)(ia % ib);
   }
   return fmod(a, b);
 }
