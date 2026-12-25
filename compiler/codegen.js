@@ -4250,10 +4250,17 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       const { idx, valid } = denseArrayIndexKey(scope, prop);
       const res = tmp(scope, T.jsval);
       emitIf(scope, valid, () => {
-        const v = reuse(scope, op === '=' ? simpleValue
-          : compound(ArrGet(arr, idx)));
+        let old = null;
+        if (op !== '=' && globalThis.precompile) old = ArrGet(arr, idx);
+        else if (op !== '=') {
+          old = tmp(scope, T.jsval);
+          stmt(scope, BlockStmt(collect(scope, () => assign(scope, old, arrayIndexGet(scope, arr, idx)))));
+          markIndexed(scope, obj, prop, old);
+        }
+        const v = reuse(scope, old === null ? simpleValue : compound(old));
         if (!globalThis.precompile) includeBuiltin(scope, '__Porffor_array_askedSet');
         stmt(scope, ArrSet(arr, idx, v, 1, scope.strict || globalThis.precompile ? 0 : 1));
+        if (old !== null) markIndexed(scope, obj, prop, null, coerceValue(v, T.jsval));
         assign(scope, res, v[N_TYPE] === T.jsval ? v : valNumber(v));
       }, () => assign(scope, res, genericMemberSet()));
       if (op === '=' && objectKnown === TYPES.array) markIndexed(scope, obj, prop, res, coerceValue(simpleValue, T.jsval));
