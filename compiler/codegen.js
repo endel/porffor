@@ -10,7 +10,7 @@ import {
 } from './ir.js';
 import { BuiltinFuncs, BuiltinVars, InlineCalls, fullPrototypes } from './builtins.js';
 import { TYPES, TYPE_FLAGS, TYPE_NAMES, TYPED_ARRAY_TYPES, ITERATOR_TYPES } from './types.js';
-import { markRead, markStore, markStores, shareReads } from './rereads.js';
+import { markRead, markStore, markStores, markElement, shareReads } from './rereads.js';
 import semantic, { knownValue, unknownValue, storageInt, storageWide, storageBits, WIDE_BITS, numberMathName } from './semantic.js';
 import parse from './parse.js';
 import { patternNames } from './modules.js';
@@ -4256,6 +4256,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
         stmt(scope, ArrSet(arr, idx, v, 1, scope.strict || globalThis.precompile ? 0 : 1));
         assign(scope, res, v[N_TYPE] === T.jsval ? v : valNumber(v));
       }, () => assign(scope, res, genericMemberSet()));
+      if (op === '=' && objectKnown === TYPES.array) markIndexed(scope, obj, prop, res, coerceValue(simpleValue, T.jsval));
       return res;
     };
 
@@ -4323,6 +4324,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
           () => typedArraySet(scope, o, k, order[n], v), () => next(n + 1));
         next(0);
       });
+      markIndexed(scope, o, k, null, v);
       return valueUnused ? valUndefined() : v;
     }
 
@@ -4334,6 +4336,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       });
     } else {
       res = typeSwitch(scope, obj, objectKnown, memberSetBC);
+      if (op === '=' && objectKnown == null && decl.left.computed && canFastComputedIndex) markIndexed(scope, obj, prop, res, coerceValue(simpleValue, T.jsval));
     }
     if (valueUnused) {
       exprStmt(scope, res);
@@ -5683,6 +5686,13 @@ const typedArraySet = (scope, obj, prop, t, v) => {
   });
 };
 
+// the statement just made reads element k of o into res, or stores v there
+const markIndexed = (scope, o, k, res, v = null) => {
+  if (globalThis.precompile || runsOnce(scope) || !(isRawNum(k) || k[N_KIND] === K.Const || (k[N_KIND] === K.Box && k[N_B][N_KIND] === K.Const && k[N_B][N_A] === TYPES.number))) return;
+  const int = exactInt(numValue(k), true);
+  if (int) markElement(curBlock(scope).at(-1), o, int[0], res, v);
+};
+
 // array holes may be shadowed by underlying object accessors or inherited indexed props
 const arrayIndexGet = (scope, ptr, idx) => {
   if (globalThis.precompile) return ArrGet(ptr, idx);
@@ -6513,6 +6523,7 @@ const generateMember = (scope, decl, objValue = null) => {
           if (decl._prefetch) prefetchAhead(scope, res, ptr, Bin('+', T.u32, idx, Const(T.u32, PREFETCH_AHEAD)));
         },
         () => assign(scope, res, genericMemberGet()));
+      if (known === TYPES.array) markIndexed(scope, obj, prop, res);
       return res;
     } ],
     [ [ TYPES.string, TYPES.bytestring ], () => builtinCall(scope, '__Porffor_string_get', [ obj, prop ]) ],
@@ -6551,6 +6562,7 @@ const generateMember = (scope, decl, objValue = null) => {
       }, shared);
     }, () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, t, Const(T.i32, TYPES.float32array)), JvIsNum(k)),
       () => assign(scope, res, typedArrayGet(scope, o, k, TYPES.float32array)), rest));
+    markIndexed(scope, o, k, res);
     return res;
   }
   if (decl.computed) return typeSwitch(scope, prop, propertyKnown, {
@@ -8402,7 +8414,8 @@ export default (program, opts = {}) => {
   }
   irFinalizers.length = 0;
   // every arm of every type switch is there now
-  if (!globalThis.precompile) for (const f of funcs) if (f.generate && f.body) shareReads(f, f.body);
+  const shared = new Set(sharedFuncs.values()), byIndex = new Map(funcs.map(f => [ f.index, f ]));
+  if (!globalThis.precompile) for (const f of funcs) if (f.generate && f.body) shareReads(f, f.body, x => !byIndex.get(x)?.internal && !shared.has(byIndex.get(x)));
 
   // (a chunk keeps its 256 sites' room whatever it uses: its inline entries are found past them, and zeros are not stored)
 

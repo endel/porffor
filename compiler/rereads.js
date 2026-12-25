@@ -3,11 +3,13 @@
 // What may run other code (a getter, a valueOf, any call) clears a flag where it does, so only the paths that did look
 // the property up again. Of what is made in place, only icSet's stores change a property of an object that was there
 // before (markStore); the rest write new objects, environments and elements. In place: body's lists are changed.
-import { K, T, FX, N_KIND, N_TYPE, N_FX, N_A, N_B, N_C, Local, Assign, Select, Const, Call, Bin, Convert, JvIsNum, Load } from './ir.js';
+// An array's elements likewise: where they are and how many (PORF_OPEN) is asked once for a[0], a[1], a[2] and out[0] =,
+// and once for a loop that calls none of the program's functions. Only calls, and a store past the room, change it.
+import { K, T, FX, N_KIND, N_TYPE, N_FX, N_A, N_B, N_C, Local, Assign, Select, Const, Call, Bin, Un, If, Convert, JvIsNum, Load } from './ir.js';
 import { TYPES } from './types.js';
 
-const off = !!process.env.PORF_NO_REREADS, check = !!process.env.PORF_REREADS_CHECK;
-let reads = new WeakMap(), stores = new WeakMap();
+const off = !!process.env.PORF_NO_REREADS, check = !!process.env.PORF_REREADS_CHECK, noRooms = off || !!process.env.PORF_NO_ROOMS;
+let reads = new WeakMap(), stores = new WeakMap(), elements = new WeakMap();
 
 const keyId = ptr => ptr[N_KIND] === K.Const || ptr[N_KIND] === K.DataRef ? ptr[N_KIND] + ':' + ptr[N_A] : null;
 const named = o => o[N_KIND] === K.Local || o[N_KIND] === K.Global;
@@ -15,6 +17,12 @@ const named = o => o[N_KIND] === K.Local || o[N_KIND] === K.Global;
 export const markRead = (node, o, key) => { const id = keyId(key); if (!off && id != null && named(o)) reads.set(node, { o, id }); return node; };
 export const markStore = (node, o, key, v) => { const id = keyId(key); if (!off && node != null) stores.set(node, { o: named(o) ? o : null, id, v }); return node; };
 export const markStores = node => { if (!off && node != null) stores.set(node, { o: null, id: null }); };
+
+const pure = x => (x[N_FX] & (FX.call | FX.writeLocal)) === 0;
+// node: the statement that reads element index (an i64) of o into res, or stores v there (and in res, when there is one)
+export const markElement = (node, o, index, res, v = null) => {
+  if (!noRooms && node != null && named(o) && pure(index) && (v == null || pure(v))) elements.set(node, { o, index, res, v });
+};
 
 // of the runtime's functions, those that run no JavaScript and change no property
 const quietCalls = new Set([ 'porf_box', 'porf_box_num', 'porf_bits_to_f64', 'porf_str_eq', 'porf_str_is', 'porf_str_append', 'porf_str_seal', 'porf_type_has_underlying', 'porf_ic_count', 'porf_math_pow', 'porf_env_new', 'porf_fn_new', 'porf_arr_new', 'porf_arr_clone_static', 'PORF_KEEP' ]);
@@ -33,7 +41,8 @@ const numberIf = n => {
   return null;
 };
 
-export const shareReads = (func, body) => {
+// ownCall(function's index): one of the program's functions, not a builtin's slow path
+export const shareReads = (func, body, ownCall) => {
   if (off || func.generator || func.async || func._feedbackPlan) return;
 
   const sure = Local('#sure', T.i32);
@@ -46,9 +55,11 @@ export const shareReads = (func, body) => {
   let open, vn;
   const top = () => open[open.length - 1];
   const idOf = o => { const name = o[N_KIND] + ':' + o[N_A]; let id = vn.get(name); if (id === undefined) vn.set(name, id = ++ids); return id; };
-  const setLocal = (name, id) => { if (id == null) vn.delete(name); else vn.set(name, id); top().set.add(name); };
+  // the loops around, and how many arms of the innermost one's body
+  const loops = [];
+  const setLocal = (name, id) => { if (id == null) vn.delete(name); else vn.set(name, id); top().set.add(name); for (const l of loops) l.sets.add(name); };
   const find = key => { for (let i = open.length - 1; i >= 0; i--) { const e = open[i].seen.get(key); if (e) return e; } return null; };
-  const dropAll = () => { for (const b of open) b.seen.clear(); vn.clear(); };
+  const dropAll = () => { for (const b of open) b.seen.clear(); vn.clear(); for (const l of loops) l.calls = true; };
   const dropKey = id => { for (const b of open) for (const k of b.seen.keys()) if (k.endsWith('.' + id)) b.seen.delete(k); };
   const block = fn => {
     open.push({ seen: new Map(), set: new Set() });
@@ -76,19 +87,19 @@ export const shareReads = (func, body) => {
     const loud = () => { if (out.maybe) out.slow = true; else out.loud = true; };
     switch (kind) {
       case K.Assign: out.sets.push(n[N_A][N_KIND] + ':' + n[N_A][N_A]); return;
-      case K.Call: if (!quiet(n[N_A])) loud(); return;
+      case K.Call: if (!quiet(n[N_A])) { loud(); if (typeof n[N_A] !== 'string' && ownCall(n[N_A])) out.own = true; } return;
+      case K.CallDynamic: out.own = true; loud(); return;
       case K.Add: case K.Cmp: { const a = numberIf(n[N_A]), b = a && numberIf(n[N_B]); if (b) out.tests.push(...a, ...b); else loud(); return; }
       case K.Eq: if (!n[N_A]) { const a = numberIf(n[N_B]), b = a && numberIf(n[N_C]); if (b) out.tests.push(...a, ...b); else loud(); } return;
       // in place while the index is below what the array has room for (porf_arr_store)
       case K.ArrSet: case K.ArrSetSloppy: {
-        const plain = x => (x[N_FX] & (FX.call | FX.writeLocal)) === 0;
-        if (plain(n[N_A]) && plain(n[N_B])) out.tests.push(Bin('<', T.i32, Convert(T.i32, n[N_B]), Load('i32', n[N_A], 8))); else loud();
+        if (pure(n[N_A]) && pure(n[N_B])) out.tests.push(Bin('<', T.i32, Convert(T.i32, n[N_B]), Load('i32', n[N_A], 8))); else loud();
         return;
       }
-      case K.CallDynamic: case K.Throw: case K.ThrowNew: case K.Await: case K.Yield: case K.StrJoin: case K.RawC: loud(); return;
+      case K.Throw: case K.ThrowNew: case K.Await: case K.Yield: case K.StrJoin: case K.RawC: loud(); return;
     }
   };
-  const look = n => { const out = { reads: [], tests: [], sets: [], slow: false, loud: false, maybe: false }; scan(n, out); return out; };
+  const look = n => { const out = { reads: [], tests: [], sets: [], slow: false, loud: false, maybe: false, own: false }; scan(n, out); return out; };
 
   // calls in an expression, each clearing the flag as it is made
   const clearing = n => {
@@ -122,6 +133,7 @@ export const shareReads = (func, body) => {
         target = e.id;
       }
       if (w.loud) top().seen.clear();
+      if (loops.length > 0 && (w.own || (w.loud && loops[loops.length - 1].arms === 0))) loops[loops.length - 1].calls = true;
       for (const name of w.sets) setLocal(name, null);
       if (n[N_KIND] === K.Assign && n[N_A][N_KIND] !== undefined) {
         const name = n[N_A][N_KIND] + ':' + n[N_A][N_A], v = n[N_B];
@@ -153,7 +165,32 @@ export const shareReads = (func, body) => {
       const put = r => { if (r === null) return; const [ before, m, after ] = r; list.splice(i, 1, ...before, m, ...after); i += before.length + after.length; };
       // the statement with another first expression
       const head = r => { if (r === null) return s; const [ before, m ] = r, t = s.slice(); t[N_A] = m; list.splice(i, 1, ...before, t); i += before.length; return t; };
-      const arms = (...lists) => { for (const x of lists) if (x) block(() => walk(x)); };
+      const inner = loops[loops.length - 1];
+      const arms = (...lists) => { if (inner) inner.arms++; for (const x of lists) if (x) block(() => walk(x)); if (inner) inner.arms--; };
+      const el = elements.get(s);
+      if (el && !bare.has(s)) {
+        const at = pos++, was = [ s ];
+        if (plan === null) {
+          const base = idOf(el.o), key = base + '.#';
+          let e = find(key);
+          if (e) e.uses.add(e.last = at); else { e = entry(at, base, key); e.rooms = []; }
+          inner?.marks.push({ at, base, e, o: el.o });
+          through(base);
+        }
+        bare.add(s); arms(was); bare.delete(s);
+        const e = plan && (plan.defs.get(at) ?? plan.uses.get(at)), before = [];
+        if (!e) { if (plan) { list.splice(i, 1, ...was); i += was.length - 1; } continue; }
+        let ok = check ? Call('porf_open_same', [ sure, e.seen, e.room, el.o ], T.i32) : sure;
+        if (plan.defs.has(at)) {
+          if (!plan.live[at]) before.push(Assign(sure, Const(T.i32, 1)));
+          before.push(Assign(e.room, Call('PORF_OPEN', [ e.seen, el.o ], T.u32)));
+          ok = Const(T.i32, 1);
+        }
+        const quick = Call(el.v ? 'PORF_PUT' : 'PORF_GET', [ el.v ?? el.res, ok, e.seen, e.room, el.index ], T.i32);
+        list.splice(i, 1, ...before, el.v && el.res ? If(quick, [ Assign(el.res, el.v) ], was) : If(Un('!', T.i32, quick), was));
+        i += before.length;
+        continue;
+      }
       switch (s[N_KIND]) {
         case K.If: {
           const st = stores.get(s), at = st ? pos++ : -1;
@@ -173,7 +210,7 @@ export const shareReads = (func, body) => {
         }
         case K.Block:
           if (stores.has(s) && plan === null) dropAll();
-          if (s[N_B] == null) walk(s[N_A]); else arms(s[N_A]);
+          if (s[N_B] == null) walk(s[N_A]); else block(() => walk(s[N_A]));
           break;
         case K.TypeSwitch: {
           const at = pos++, others = s[N_B].map(c => c[1]);
@@ -189,14 +226,21 @@ export const shareReads = (func, body) => {
           break;
         }
         case K.Loop: {
+          const at = pos++;
           if (plan === null) dropAll();
+          const loop = { arms: 0, calls: false, sets: new Set(), marks: [] };
+          loops.push(loop);
+          const opened = plan?.loops.get(at);
           block(() => {
             let t = s;
             if (s[N_A]) { const r = step(s[N_A], false); if (r) { t = s.slice(); t[N_A] = r[0].reduceRight((m, x) => Call('PORF_THEN', [ x[N_A], x[N_B], m ], m[N_TYPE]), r[1]); list[i] = t; } }
             block(() => walk(s[N_C][0]));
+            if (opened) s[N_C][0].unshift(If(Un('!', T.i32, sure), [ Assign(sure, Const(T.i32, 1)), ...opened.map(e => Assign(e.room, Call('PORF_OPEN', [ e.seen, e.o ], T.u32))) ]));
             if (s[N_B]) { const up = [ s[N_B] ]; if (plan === null) for (const b of open) b.seen.clear(); step(s[N_B], false); }
           });
-          if (plan === null) dropAll();
+          loops.pop();
+          if (opened) list.splice(i++, 0, Assign(sure, Const(T.i32, 0)));
+          if (plan === null) { if (!loop.calls) openOnce(loop, at); dropAll(); }
           break;
         }
         case K.Try:
@@ -209,19 +253,31 @@ export const shareReads = (func, body) => {
       }
     }
   };
+  // the elements of what a loop leaves alone, looked at before it and again after what may have changed them: its reads
+  // and stores move to that entry, whatever name they go by
+  const openOnce = (loop, at) => {
+    const once = new Map();
+    for (const { base, o } of loop.marks) if (!once.has(base) && !loop.sets.has(o[N_KIND] + ':' + o[N_A])) once.set(base, o);
+    for (const [ base, o ] of once) {
+      const e = { def: at, last: pos - 1, uses: new Set(), id: ++ids, base, rooms: [], loop: true, o };
+      for (const m of loop.marks) if (m.base === base) { e.uses.add(m.at); m.e.uses.clear(); }
+      entries.push(e);
+    }
+  };
+  const bare = new Set();
   const run = () => { pos = 0; open = []; vn = new Map(); block(() => walk(body)); };
 
   run();
   const used = entries.filter(e => e.uses.size > 0);
   if (used.length === 0) return;
-  plan = { defs: new Map(), uses: new Map(), split: new Set(), live: new Uint8Array(pos + 1) };
+  plan = { defs: new Map(), uses: new Map(), split: new Set(), live: new Uint8Array(pos + 1), loops: new Map() };
   func.locals['#sure'] ??= { type: T.i32 };
   let k = 0;
+  const kept = (name, type) => { func.locals[name] ??= { type }; return Local(name, type); };
   for (const e of used) {
-    const name = '#seen' + ++k;
-    func.locals[name] ??= { type: T.jsval };
-    e.seen = Local(name, T.jsval);
-    plan.defs.set(e.def, e);
+    k++;
+    if (e.rooms) { e.seen = kept('#at' + k, T.u32); e.room = kept('#room' + k, T.u32); } else e.seen = kept('#seen' + k, T.jsval);
+    if (e.loop) { if (plan.loops.has(e.def)) plan.loops.get(e.def).push(e); else plan.loops.set(e.def, [ e ]); } else plan.defs.set(e.def, e);
     for (const at of e.split ?? []) plan.split.add(at);
     for (const u of e.uses) plan.uses.set(u, e);
     plan.live.fill(1, e.def + 1, e.last + 1);
