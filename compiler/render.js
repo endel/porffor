@@ -5497,6 +5497,35 @@ static inline f64 porf_math_asin(f64 x) { return asin(x); }
 static inline f64 porf_math_acos(f64 x) { return acos(x); }
 static inline f64 porf_math_atan(f64 x) { return atan(x); }
 static inline f64 porf_f64_min(f64 a, f64 b) { return a != a ? a : b != b ? b : a < b ? a : b; }
+// element i of a typed array of numbers of type t (no Float32Array nor Float16Array, see typedArrayGetAny), its data at.
+// They leave the caller's registers alone, so what a loop holds in them can stay there
+#if defined(__clang__) && !defined(_WIN32) && (defined(__aarch64__) || defined(__x86_64__))
+#define PORF_LEAF __attribute__((noinline, cold, preserve_most))
+#else
+#define PORF_LEAF PORF_NOINLINE
+#endif
+static PORF_LEAF f64 porf_ta_load(i32 t, u32 at, u32 i) {
+  const u8* const p = MEM + at + 4;
+  switch (t) {
+    case ${TYPES.uint8array}: case ${TYPES.uint8clampedarray}: return p[i];
+    case ${TYPES.int8array}: return ((const int8_t*)p)[i];
+    case ${TYPES.uint16array}: return ((const u16*)p)[i];
+    case ${TYPES.int16array}: return ((const int16_t*)p)[i];
+    case ${TYPES.uint32array}: return ((const u32*)p)[i];
+    case ${TYPES.int32array}: return ((const i32*)p)[i];
+    default: return ((const f64*)p)[i];
+  }
+}
+static PORF_LEAF void porf_ta_store(i32 t, u32 at, u32 i, f64 v) {
+  u8* const p = MEM + at + 4;
+  switch (t) {
+    case ${TYPES.uint8array}: case ${TYPES.int8array}: p[i] = (u8)porf_to_uint32(v); return;
+    case ${TYPES.uint8clampedarray}: p[i] = (u8)porf_f64_to_u32(porf_nearest(porf_f64_min(v, 255.0))); return;
+    case ${TYPES.uint16array}: case ${TYPES.int16array}: ((u16*)p)[i] = (u16)porf_to_uint32(v); return;
+    case ${TYPES.uint32array}: case ${TYPES.int32array}: ((u32*)p)[i] = porf_to_uint32(v); return;
+    default: ((f64*)p)[i] = v;
+  }
+}
 static inline f64 porf_f64_max(f64 a, f64 b) { return a != a ? a : b != b ? b : a > b ? a : b; }
 
 static struct timespec porf_performance_start;

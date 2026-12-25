@@ -4288,7 +4288,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
     const indexedMemberSetBC = [
       [ TYPES.array, arraySet ],
       ...(sharesTypedArrays(scope, objectKnown) ? [
-        ...(op === '=' && !globalThis.precompile ? [ [ numberTypedArrays, () => { typedArraySetAny(scope, obj, prop, reuse(scope, JvType(obj)), simpleValue); return simpleValue[N_TYPE] === T.jsval ? simpleValue : valNumber(simpleValue); } ] ]
+        ...(op === '=' && !globalThis.precompile ? [ [ TYPES.float16array, taSet(TYPES.float16array) ], [ plainTypedArrays, () => { typedArraySetAny(scope, obj, prop, reuse(scope, JvType(obj)), simpleValue); return simpleValue[N_TYPE] === T.jsval ? simpleValue : valNumber(simpleValue); } ] ]
           : numberTypedArrays.map(t => [ t, taSet(t) ])),
         [ TYPED_ARRAY_TYPES.filter(t => !numberTypedArrays.includes(t)), taSetCall ]
       ] : TYPED_ARRAY_TYPES.map(t => [ t, taSet(t) ]))
@@ -4329,8 +4329,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
         includeBuiltin(scope, '__Porffor_array_askedSet');
         emitIf(scope, valid, () => stmt(scope, ArrSet(reuse(scope, JvPtr(o)), idx, v, 1, scope.strict ? 0 : 1)), shared);
       }, () => {
-        // typed arrays of numbers inline too, Float32Array first: a game's vertices
-        emitIf(scope, Bin('&&', T.i32, isNumberTypedArray(ot), JvIsNum(k)), () => typedArraySetAny(scope, o, k, ot, v), shared);
+        emitIf(scope, Bin('&&', T.i32, isPlainTypedArray(ot), JvIsNum(k)), () => typedArraySetAny(scope, o, k, ot, v), shared);
       });
       markIndexed(scope, o, k, null, v);
       return valueUnused ? valUndefined() : v;
@@ -5714,11 +5713,26 @@ const markIndexed = (scope, o, k, res, v = null, twoWays = false, prefetch = fal
     prefetch ? collect(scope, () => prefetchAhead(scope, res, JvPtr(o), Bin('+', T.u32, Convert(T.u32, int[0], 0), Const(T.u32, PREFETCH_AHEAD)))) : null);
 };
 
-// a store into a typed array of numbers, its type not known: what they do alike is made once, not in ten cases
-const isNumberTypedArray = type => {
-  const low = Math.min(...numberTypedArrays), high = Math.max(...numberTypedArrays);
-  return TYPED_ARRAY_TYPES.filter(t => t > low && t < high && !numberTypedArrays.includes(t)).reduce((all, t) => Bin('&&', T.i32, all, Bin('!=', T.i32, type, Const(T.i32, t))),
-    Bin('<=', T.u32, Bin('-', T.u32, Convert(T.u32, type, 0), Const(T.u32, low)), Const(T.u32, high - low)));
+// typed arrays whose type isn't known: what they do alike is made once, a Float32Array (a game's vertices) in place and
+// the others through porf_ta_load and porf_ta_store
+const plainTypedArrays = numberTypedArrays.filter(t => t !== TYPES.float16array);
+const isPlainTypedArray = type => {
+  const runs = [];
+  for (const t of plainTypedArrays) if (runs.length > 0 && t === runs[0][1] + 1) runs[0][1] = t; else runs.unshift([ t, t ]);
+  return runs.map(([ from, to ]) => Bin('<=', T.u32, Bin('-', T.u32, Convert(T.u32, type, 0), Const(T.u32, from)), Const(T.u32, to - from)))
+    .reduce((a, b) => Bin('||', T.i32, a, b), Bin('==', T.i32, type, Const(T.i32, TYPES.float32array)));
+};
+const typedArrayGetAny = (scope, obj, prop, type) => {
+  const { idx, valid } = typedArrayIndex(scope, obj, prop);
+  const res = tmp(scope, T.jsval);
+  emitIf(scope, valid, () => {
+    const data = reuse(scope, Load('u32', JvPtr(obj), 4)), n = tmp(scope, T.f64);
+    emitIf(scope, Bin('==', T.i32, type, Const(T.i32, TYPES.float32array)),
+      () => assign(scope, n, Load('f32', Bin('+', T.u32, data, Bin('*', T.u32, idx, Const(T.u32, 4))), 4)),
+      () => assign(scope, n, Call('porf_ta_load', [ type, data, idx ], T.f64)));
+    assign(scope, res, Box(n, Const(T.i32, TYPES.number)));
+  }, () => assign(scope, res, valUndefined()));
+  return res;
 };
 const typedArraySetAny = (scope, obj, prop, type, v) => {
   let n;
@@ -5730,14 +5744,9 @@ const typedArraySetAny = (scope, obj, prop, type, v) => {
   const { idx, valid } = typedArrayIndex(scope, obj, prop, true);
   emitIf(scope, valid, () => {
     const data = reuse(scope, Load('u32', JvPtr(obj), 4));
-    const store = (ctype, size, x) => stmt(scope, Store(ctype, Bin('+', T.u32, data, size === 1 ? idx : Bin('*', T.u32, idx, Const(T.u32, size))), 4, x));
-    const is = (...types) => types.map(t => Bin('==', T.i32, type, Const(T.i32, t))).reduce((a, b) => Bin('||', T.i32, a, b));
-    emitIf(scope, is(TYPES.float32array), () => store('f32', 4, n), () => emitIf(scope, is(TYPES.float64array), () => store('f64', 8, n), () =>
-      emitIf(scope, is(TYPES.uint8clampedarray), () => store('u8', 1, Convert(T.u32, Un('nearest', T.f64, Bin('min', T.f64, n, Const(T.f64, 255))), 0)), () =>
-        emitIf(scope, is(TYPES.float16array), () => store('u16', 2, coerceValue(builtinCall(scope, '__Porffor_dataview_f64ToF16', [ n ]), T.u32)), () => {
-          const u = reuse(scope, toUint32(scope, n));
-          emitIf(scope, is(TYPES.uint8array, TYPES.int8array), () => store('u8', 1, u), () => emitIf(scope, is(TYPES.uint16array, TYPES.int16array), () => store('u16', 2, u), () => store('u32', 4, u)));
-        }))));
+    emitIf(scope, Bin('==', T.i32, type, Const(T.i32, TYPES.float32array)),
+      () => stmt(scope, Store('f32', Bin('+', T.u32, data, Bin('*', T.u32, idx, Const(T.u32, 4))), 4, n)),
+      () => stmt(scope, Call('porf_ta_store', [ type, data, idx, n ], T.none)));
   });
 };
 
@@ -6607,8 +6616,7 @@ const generateMember = (scope, decl, objValue = null) => {
         assign(scope, res, arrayIndexGet(scope, ptr, idx));
         if (decl._prefetch) prefetchAhead(scope, res, ptr, Bin('+', T.u32, idx, Const(T.u32, PREFETCH_AHEAD)));
       }, shared);
-    }, () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, t, Const(T.i32, TYPES.float32array)), JvIsNum(k)),
-      () => assign(scope, res, typedArrayGet(scope, o, k, TYPES.float32array)), rest));
+    }, () => emitIf(scope, Bin('&&', T.i32, isPlainTypedArray(t), JvIsNum(k)), () => assign(scope, res, typedArrayGetAny(scope, o, k, t)), rest));
     markIndexed(scope, o, k, res, null, true, decl._prefetch);
     return res;
   }

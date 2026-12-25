@@ -31,7 +31,7 @@ export const markTyped = (node, o, index, type, inRange) => {
 const opened = (e, o = e.o) => Call(e.kind !== '' ? 'PORF_OPEN_TYPED' : e.stores ? 'PORF_OPEN_STORES' : 'PORF_OPEN', [ e.seen, o, ...(e.kind === '' ? [] : [ Const(T.i32, e.kind) ]) ], T.u32);
 
 // of the runtime's functions, those that run no JavaScript and change no property
-const quietCalls = new Set([ 'porf_box', 'porf_box_num', 'porf_bits_to_f64', 'porf_str_eq', 'porf_str_is', 'porf_str_append', 'porf_str_seal', 'porf_type_has_underlying', 'porf_ic_count', 'porf_math_pow', 'porf_env_new', 'porf_fn_new', 'porf_arr_new', 'porf_arr_clone_static', 'PORF_KEEP' ]);
+const quietCalls = new Set([ 'porf_box', 'porf_box_num', 'porf_bits_to_f64', 'porf_str_eq', 'porf_str_is', 'porf_str_append', 'porf_str_seal', 'porf_type_has_underlying', 'porf_ic_count', 'porf_math_pow', 'porf_env_new', 'porf_fn_new', 'porf_arr_new', 'porf_arr_clone_static', 'porf_ta_load', 'porf_ta_store', 'PORF_KEEP' ]);
 const quiet = f => typeof f === 'string' && (quietCalls.has(f) || f.startsWith('porf_math_'));
 
 const isNode = x => Array.isArray(x) && x.length === 6 && typeof x[N_KIND] === 'number' && typeof x[N_FX] === 'number';
