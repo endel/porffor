@@ -164,6 +164,13 @@ export const __Porffor_object_newProtoCached = (fn: any, site: i32): any => {
   return proto;
 };
 
+// whether newProtos holds that function's prototype for the site
+export const __Porffor_object_newProtoKept = (fn: any, site: i32): boolean => {
+  if (Porffor.IR.ptr(newProtos) == 0) return false;
+  const cached: any = (newProtos as any[])[site * 2];
+  return Porffor.fastAnd(Porffor.type(cached) == Porffor.TYPES.function, Porffor.IR.ptr(cached) == Porffor.IR.ptr(fn));
+};
+
 // a fresh object of a constructor's prototype, for new: what setPrototype would make of a fresh object, without its
 // walk (the prototype's root shape, the last one kept: a loop makes many of one class). A prototype that is not a
 // plain object goes through setPrototype

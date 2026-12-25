@@ -285,6 +285,13 @@ export const __Porffor_object_instanceofAt = (obj: any, constr: any, site: i32):
     throw new TypeError('instanceof prototype is not an object');
   }
 
+  // Object.prototype isn't written down in the objects that have it
+  if (Porffor.type(checkProto) == Porffor.TYPES.object) if (Porffor.IR.ptr(checkProto) != Porffor.IR.ptr(__Object_prototype)) if (__Porffor_object_newProtoKept(constr, site)) {
+    const fp: i32 = Porffor.IR.ptr(constr);
+    const pp: i32 = Porffor.IR.ptr(checkProto);
+    Porffor.c`porf_instance_fill(${site}, ${fp}, ${pp});`;
+  }
+
   let lastProto: any = obj;
   while (true) {
     obj = Porffor.object.getPrototypeWithHidden(obj, Porffor.type(obj));

@@ -2802,6 +2802,25 @@ static void porf_new_site_fill(i32 site, i32 ok, i32 fn, i32 proto, i32 shape, i
   porf_new_recent = (u32)recent;
   c[1] = (u32)proto; c[2] = (u32)shape; c[0] = (u32)fn;
 }
+// x instanceof F at a site of its own, whose entry holds F and its prototype alike: the prototypes of plain objects are
+// walked in place. -1: the runtime's to say
+static void porf_instance_fill(i32 site, i32 fn, i32 proto) {
+  if ((u32)site >= PORF_NEW_CACHE) return;
+  u32* c = porf_new_cache + (u32)site * 4;
+  c[1] = (u32)proto; c[0] = (u32)fn;
+}
+static inline i32 porf_instance_at(jsval v, jsval f, i32 site) {
+  const u32* c = porf_new_cache + ((u32)site & (PORF_NEW_CACHE - 1)) * 4;
+  if (__builtin_expect((u32)site >= PORF_NEW_CACHE || f.type != ${TYPES.function} || c[0] != (u32)f.val || c[0] == 0, 0)) return -1;
+  if (v.type != ${TYPES.object}) return v.type < ${TYPES.function} || v.type == ${TYPES.string} || v.type == ${TYPES.bytestring} ? 0 : -1;
+  for (u32 o = (u32)v.val; o != 0;) {
+    const u32 kind = *(u8*)(MEM + o + 5);
+    if (kind != ${TYPES.object}) return kind == 0 ? 0 : -1;
+    o = *(u32*)(MEM + o + 8);
+    if (o == c[1]) return 1;
+  }
+  return 0;
+}
 ${miss ? `PORF_CC jsval ${miss}(i32, jsval, i32, i32);
 static inline __attribute__((always_inline)) jsval porf_new_site(i32 cap, jsval fn, i32 site, i32 hint) {
   const u32* c = porf_new_cache + ((u32)site & (PORF_NEW_CACHE - 1)) * 4;

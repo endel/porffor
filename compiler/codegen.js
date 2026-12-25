@@ -1605,8 +1605,14 @@ const generateBinaryExp = (scope, decl) => {
 
     // copy the left value first: the right side may reassign it
     const left = tmp(scope, T.jsval, coerceValue(generate(scope, decl.left), T.jsval));
-    if (!globalThis.precompile && !process.env.PORF_NO_INSTANCEOF_AT)
-      return builtinCall(scope, '__Porffor_object_instanceofAt', [ left, generate(scope, decl.right), Const(T.i32, newProtoSites++) ]);
+    if (!globalThis.precompile && !process.env.PORF_NO_INSTANCEOF_AT) {
+      const right = reuse(scope, coerceValue(generate(scope, decl.right), T.jsval)), site = Const(T.i32, newProtoSites++);
+      const ask = () => builtinCall(scope, '__Porffor_object_instanceofAt', [ left, right, site ]);
+      if (definedKeys.has('#hasInstance')) return ask();
+      const is = tmp(scope, T.i32, Call('porf_instance_at', [ left, right, site ], T.i32));
+      emitIf(scope, Bin('<', T.i32, is, Const(T.i32, 0)), () => assign(scope, is, truthy(scope, ask(), TYPES.boolean)));
+      return Box(is, Const(T.i32, TYPES.boolean));
+    }
     return builtinCall(scope, '__Porffor_object_instanceof', [ left, generate(scope, decl.right) ]);
   }
 
