@@ -7215,6 +7215,8 @@ const assignedBuiltinMembers = program => {
     let p = path(target);
     if (p?.startsWith('globalThis_')) p = p.slice(11);
     if (p != null && p.includes('_')) out.add('__' + p);
+    // strings of single bytes have their own copy of each method
+    if (p?.startsWith('String_prototype_')) out.add('__Byte' + p);
   };
   // polyfill guards (Math.x = Math.x || ..., Math.x ||= ...) keep the builtin
   const sameMember = (a, b) => a?.type === 'MemberExpression' && b?.type === 'MemberExpression' && path(a) != null && path(a) === path(b);
