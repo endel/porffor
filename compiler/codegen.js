@@ -219,6 +219,8 @@ const reuseKey = (scope, expr) => {
   return int && expr[N_KIND] !== K.Const ? valNumber(Convert(T.f64, tmp(scope, T.i64, int[0]), CONVERT_SIGNED)) : null;
 };
 
+const neverMinusZero = d => d[N_KIND] === K.Bin && d[N_TYPE] === T.f64 ? d[N_A] !== '*' && neverMinusZero(d[N_B]) && neverMinusZero(d[N_C]) : !Object.is(d[N_A], -0);
+
 // reuse but always a named node (Local/Global): callers mint an AST Identifier from N_A
 const reuseNamed = (scope, expr) => {
   const k = expr[N_KIND];
@@ -2643,8 +2645,10 @@ const generateCall = (scope, decl, valueUnused = false) => {
       // charCodeAt of a byte string at a number index in range reads the byte inline
       const byteAt = protoName === 'charCodeAt' && args.length === 1 && args[0].type !== 'SpreadElement' && !decl.optional && !decl._sharedDispatch &&
         (targetKnownType == null || targetKnownType === TYPES.bytestring) && !objectHackAssigned.has('__ByteString_prototype_charCodeAt')
-        ? reuseNamed(scope, generate(scope, args[0])) : null;
-      if (byteAt) args[0] = { type: 'Identifier', name: byteAt[N_A] };
+        ? generate(scope, args[0]) : null;
+      // worked out from integers it stays one, unless it may be -0: a method of the program's own could tell
+      const byteKey = byteAt && neverMinusZero(numValue(byteAt)) ? reuseKey(scope, byteAt) : null, byteName = byteAt && reuseNamed(scope, byteKey ?? byteAt);
+      if (byteAt) args[0] = { type: 'Identifier', name: byteName[N_A] };
 
       // the target is already evaluated (targetTmp), so the generic call must not evaluate it again
       const calleeMember = (decl.callee.expression ?? decl.callee).type === 'MemberExpression' ? (decl.callee.expression ?? decl.callee) : null;
@@ -2753,12 +2757,13 @@ const generateCall = (scope, decl, valueUnused = false) => {
       };
       if (!byteAt) return dispatch();
 
-      const at = numValue(byteAt);
-      let inRange = Bin('&&', T.i32, Bin('>=', T.f64, at, Const(T.f64, 0)), Bin('<', T.f64, at, Convert(T.f64, LenGet(JvPtr(targetTmp)))));
-      if (!isRawNum(byteAt)) inRange = Bin('&&', T.i32, JvIsNum(byteAt), inRange);
+      const at = byteKey ? byteKey[N_A][N_B] : numValue(byteName);
+      let inRange = byteKey ? Bin('<', T.u64, Convert(T.u64, at, 0), Convert(T.u64, Convert(T.u32, LenGet(JvPtr(targetTmp)), 0), 0))
+        : Bin('&&', T.i32, Bin('>=', T.f64, at, Const(T.f64, 0)), Bin('<', T.f64, at, Convert(T.f64, LenGet(JvPtr(targetTmp)))));
+      if (!byteKey && !isRawNum(byteName)) inRange = Bin('&&', T.i32, JvIsNum(byteName), inRange);
       const out = tmp(scope, T.jsval);
       emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, JvType(targetTmp), Const(T.i32, TYPES.bytestring)), inRange),
-        () => assign(scope, out, valNumber(Convert(T.f64, Load('u8', Bin('+', T.u32, JvPtr(targetTmp), Convert(T.u32, at, CONVERT_RANGE_KNOWN)), 4)))),
+        () => assign(scope, out, valNumber(Convert(T.f64, Load('u8', Bin('+', T.u32, JvPtr(targetTmp), Convert(T.u32, at, byteKey ? 0 : CONVERT_RANGE_KNOWN)), 4)))),
         () => assign(scope, out, coerceValue(dispatch(), T.jsval)));
       return out;
     }
