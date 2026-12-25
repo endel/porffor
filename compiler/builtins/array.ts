@@ -115,11 +115,14 @@ export const __Array_from = function (this: any, items: any, mapper: any = undef
     let i: i32 = 0;
     if (mapping) {
       for (const x of items) {
-        out[i] = mapper.call(thisArg, x, i);
+        out[i] = mapper.call(thisArg, Porffor.fastAnd(Porffor.type(x) == Porffor.TYPES.undefined, Porffor.type(items) == Porffor.TYPES.array) ? __Porffor_array_undefinedGet(items as any[], i) : x, i);
         i++;
       }
     } else {
-      for (const x of items) out[i++] = x;
+      for (const x of items) {
+        out[i] = Porffor.fastAnd(Porffor.type(x) == Porffor.TYPES.undefined, Porffor.type(items) == Porffor.TYPES.array) ? __Porffor_array_undefinedGet(items as any[], i) : x;
+        i++;
+      }
     }
 
     out.length = i;
