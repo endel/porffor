@@ -2286,6 +2286,14 @@ export const __Porffor_array_storeIndex = (arr: any, u: any, index: i32, key: an
       if (strict) throw new TypeError('Cannot add property past a read only length');
       return;
     }
+
+    let far: i32 = 0;
+    Porffor.c`${far} = porf_arr_far((u32)${arr}.val, (u32)${index});`;
+    if (far != 0) if (Porffor.IR.loadU16(u, 0) < 60000) {
+      __Porffor_object_slotWrite(u, __Porffor_object_add(u, key, hash, 0b1110), value);
+      if (index >= (arr as any[]).length) __Porffor_array_setLength(arr as any[], index + 1);
+      return;
+    }
   }
 
   const at: i32 = Porffor.IR.ptr(arr);

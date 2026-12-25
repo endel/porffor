@@ -5859,11 +5859,14 @@ ${st}void porf_arr_guard(u32 a, u32 how) {
   porf_arr_grow(a, len);
   PORF_ARR_CAP(a) = (i32)((u32)PORF_ARR_CAP(a) | PORF_ARR_GUARDED | how);
 }
+// so far past what a has room for that it is kept as a property: a = []; a[1e9] = 1. Not in new Array(5e6), filled from its end
+${sti}i32 porf_arr_far(u32 a, u32 i) { return i >= (1u << 22) && i / 4u > PORF_ARR_ROOM(a) + 1024u && (i >= (u32)PORF_ARR_LEN(a) || i >= (1u << 26)); }
+
 ${arrAsk ? `PORF_CC jsval ${arrAsk}(jsval, jsval, jsval, jsval);
 ` : ''}${st}PORF_NOINLINE void porf_arr_set_slow(u32 a, u32 i, jsval v, i32 strict) {
   const int guarded = PORF_ARR_CAP(a) < 0;
 ${arrAsk ? `  // an element that is there can be written unless frozen
-  if (guarded && (((u32)PORF_ARR_CAP(a) & PORF_ARR_FROZEN) || !porf_arr_has_own(a, i))) {
+  if (guarded ? ((u32)PORF_ARR_CAP(a) & PORF_ARR_FROZEN) || !porf_arr_has_own(a, i) : porf_arr_far(a, i)) {
     ${arrAsk}(porf_box((f64)a, ${TYPES.array}), porf_box_num((f64)i), v, porf_box((f64)strict, ${TYPES.boolean}));
     return;
   }

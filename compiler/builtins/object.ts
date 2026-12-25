@@ -43,8 +43,11 @@ export const __Porffor_object_ownKeys = (_obj: any, kind: i32): any[] => {
   const indices: any[] = Porffor.array.new(4);
   let indicesLen: i32 = 0;
   if (Porffor.fastAnd(wantStrings, Porffor.type(_obj) == Porffor.TYPES.array)) {
-    const arrayLen: i32 = (_obj as any[]).length;
-    for (let j: i32 = 0; j < arrayLen; j++) {
+    // elements only where there is room for them
+    const room: i32 = Porffor.IR.loadI32(_obj, 8) & 0x1fffffff;
+    const arrayLen: number = (_obj as any[]).length;
+    const dense: i32 = arrayLen < room ? arrayLen : room;
+    for (let j: i32 = 0; j < dense; j++) {
       if (__Porffor_array_has(_obj as any[], j)) indices[indicesLen++] = j;
     }
   }

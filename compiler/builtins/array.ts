@@ -18,7 +18,8 @@ export const Array = function (...args: any[]): any[] {
         !Number.isInteger(n) // non-integer/non-finite
       )) throw new RangeError('Invalid array length');
 
-      const out: any[] = Porffor.array.new(n);
+      // a longer one gets room as it is filled
+      const out: any[] = Porffor.array.new(n > 33554432 ? 4 : n);
       out.length = n;
       return out;
     }
