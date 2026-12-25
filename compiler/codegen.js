@@ -2103,9 +2103,8 @@ const getNodeType = (scope, node) => {
     }
   }
   else if (node.type === 'UpdateExpression') {
-    // identifiers may hold BigInts (see generateUpdate)
     const argType = getNodeType(scope, node.argument);
-    ret = argType === TYPES.bigint ? TYPES.bigint : (argType == null && unknownMayBeBigInt(scope) && node.argument.type === 'Identifier' ? null : TYPES.number);
+    ret = argType === TYPES.bigint ? TYPES.bigint : argType == null && unknownMayBeBigInt(scope) ? null : TYPES.number;
   }
   else if (node.type === 'MemberExpression' && constMember(node)) ret = getNodeType(scope, constMember(node));
   else if (node.type === 'MemberExpression') {
@@ -8544,6 +8543,12 @@ export default (program, opts = {}) => {
   hackScopeStack = globalThis.precompile ? null : [];
   program = objectHack(program);
   hackScopeStack = null;
+  // what a variable holds is worked out there, and arithmetic may give a BigInt
+  semantic.bigints = !globalThis.precompile && usesBigInt(program);
+  if (semantic.bigints && (Prefs.bigintByFunction || Prefs.bigintByUnit)) {
+    const unit = x => x._unit ?? x._hoistedUnit ?? '', units = new Set(program.body.filter(usesBigInt).map(unit));
+    for (const x of program.body) x._numbersOnly = Prefs.bigintByUnit && !units.has(unit(x)) || Prefs.bigintByFunction && x.type === 'FunctionDeclaration' && !usesBigInt(x);
+  }
   if (Prefs.closures) program = semantic(program);
   // module classes are declared before their unit runs, their hidden bindings with them
   for (const x of program.body) if (x._unit != null && x._home && x.type === 'ClassDeclaration') {
@@ -8553,7 +8558,7 @@ export default (program, opts = {}) => {
       if (fn) moduleVars.add(fn.name);
     }
   }
-  mayHaveBigInt = globalThis.precompile || usesBigInt(program);
+  mayHaveBigInt = globalThis.precompile || semantic.bigints || usesBigInt(program);
   bigIntUnits = null;
   bigIntFreeFuncs = null;
   if (Prefs.bigintByFunction && mayHaveBigInt && !globalThis.precompile) {
