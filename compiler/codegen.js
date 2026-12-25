@@ -4212,17 +4212,20 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       return newVal;
     };
 
-    if (known != null && (known & TYPE_FLAGS.length) !== 0) {
+    // of the types that keep a length in their first word, arrays alone let a program set it
+    if (known != null && (globalThis.precompile ? (known & TYPE_FLAGS.length) !== 0 : known === TYPES.array)) {
       const v = storeLength(JvPtr(generate(scope, decl.left.object)), known === TYPES.array);
       return valueUnused ? valUndefined() : v;
     }
+    if (known != null) return generate(scope, { ...decl, _internalAssign: true }, undefined, valueUnused);
 
     const obj = reuse(scope, generate(scope, decl.left.object));
     const res = tmp(scope, T.jsval);
+    const isArray = Bin('==', T.i32, JvType(obj), Const(T.i32, TYPES.array));
     // each branch makes the right anew, neither with the types the other assigned
     inferBranchStart(scope);
-    emitIf(scope, Bin('!=', T.i32, Bin('&', T.i32, JvType(obj), Const(T.i32, TYPE_FLAGS.length)), Const(T.i32, 0)),
-      () => assign(scope, res, coerceValue(storeLength(JvPtr(obj), Bin('==', T.i32, JvType(obj), Const(T.i32, TYPES.array))), T.jsval)),
+    emitIf(scope, globalThis.precompile ? Bin('!=', T.i32, Bin('&', T.i32, JvType(obj), Const(T.i32, TYPE_FLAGS.length)), Const(T.i32, 0)) : isArray,
+      () => assign(scope, res, coerceValue(storeLength(JvPtr(obj), globalThis.precompile ? isArray : true), T.jsval)),
       () => {
         inferBranchElse(scope);
         assign(scope, res, generate(scope, { ...decl, _internalAssign: true }));

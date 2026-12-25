@@ -2334,6 +2334,46 @@ export const __Porffor_array_guard = (arr: any, how: i32): void => {
   Porffor.c`porf_arr_guard((u32)${arr}.val, (u32)${how});`;
 };
 
+// a store on a number, boolean, symbol or BigInt: an inherited setter takes it, else strict code throws
+export const __Porffor_object_setPrimitive = (base: any, key: any, value: any, strict: boolean): any => {
+  if (Porffor.type(base) == Porffor.TYPES.undefined) throw new TypeError('Cannot set property of undefined');
+  key = ecma262.ToPropertyKey(key);
+  const hash: i32 = __Porffor_object_hash(key);
+  if (hash == 212292208) if (Porffor.strcmp(key, '__proto__')) return value;
+
+  if (__Porffor_object_mayHaveSetter(hash)) {
+    let proto: any = __Porffor_object_getPrototypeWithHidden(base, Porffor.type(base));
+    while (proto != null) {
+      if (Porffor.comptime.flag`hasFunc.Proxy`) {
+        if (Porffor.type(proto) == Porffor.TYPES.proxy) {
+          if (__Porffor_proxy_set(proto, key, value, base)) return value;
+          break;
+        }
+      }
+
+      const holder: any = __Porffor_object_underlying(proto);
+      const slot: i32 = __Porffor_object_find(holder, key, hash);
+      if (slot != 0) {
+        if (__Porffor_object_slotFlags(holder, slot - 1) & 0b0001) {
+          const set: Function = __Porffor_object_slotSetter(holder, slot - 1);
+          if (Porffor.IR.ptr(set) != 0) {
+            Porffor.callThis(set, base, value);
+            return value;
+          }
+        }
+        break;
+      }
+
+      const next: any = __Porffor_object_getPrototypeWithHidden(proto, Porffor.type(proto));
+      if (Porffor.IR.ptr(next) == Porffor.IR.ptr(proto)) break;
+      proto = next;
+    }
+  }
+
+  if (strict) throw new TypeError('Cannot create property on a primitive value');
+  return value;
+};
+
 export const __Porffor_object_set = (_obj: any, key: any, value: any): any => {
   let obj: any = _obj;
   const trueType: i32 = Porffor.type(obj);
@@ -2351,7 +2391,7 @@ export const __Porffor_object_set = (_obj: any, key: any, value: any): any => {
   if (trueType == Porffor.TYPES.regexp) if (__Porffor_object_regexLiKey(_obj, key)) if (__Porffor_object_regexLiStore(_obj, value)) return value;
   if (Porffor.type(obj) != Porffor.TYPES.object) {
     obj = __Porffor_object_underlying(obj);
-    if (Porffor.type(obj) != Porffor.TYPES.object) return value;
+    if (Porffor.type(obj) != Porffor.TYPES.object) return __Porffor_object_setPrimitive(_obj, key, value, false);
   }
 
   if (Porffor.IR.ptr(obj) == 0) throw new TypeError('Cannot set property of null');
@@ -2471,7 +2511,7 @@ export const __Porffor_object_set_withHash = (_obj: any, key: any, value: any, h
     // integer-indexed exotic objects take numeric keys without the prototype chain
     if (Porffor.fastAnd(trueType >= Porffor.TYPES.uint8clampedarray, trueType <= Porffor.TYPES.float64array)) return __Porffor_object_set(_obj, key, value);
     obj = __Porffor_object_underlying(obj);
-    if (Porffor.type(obj) != Porffor.TYPES.object) return value;
+    if (Porffor.type(obj) != Porffor.TYPES.object) return __Porffor_object_setPrimitive(_obj, key, value, false);
   }
 
   if (Porffor.IR.ptr(obj) == 0) throw new TypeError('Cannot set property of null');
@@ -2621,7 +2661,7 @@ export const __Porffor_object_setStrict = (_obj: any, key: any, value: any): any
   }
   if (Porffor.type(obj) != Porffor.TYPES.object) {
     obj = __Porffor_object_underlying(obj);
-    if (Porffor.type(obj) != Porffor.TYPES.object) return value;
+    if (Porffor.type(obj) != Porffor.TYPES.object) return __Porffor_object_setPrimitive(_obj, key, value, true);
   }
 
   if (Porffor.IR.ptr(obj) == 0) throw new TypeError('Cannot set property of null');
@@ -2755,7 +2795,7 @@ export const __Porffor_object_setStrict_withHash = (_obj: any, key: any, value: 
     // integer-indexed exotic objects take numeric keys without the prototype chain
     if (Porffor.fastAnd(trueType >= Porffor.TYPES.uint8clampedarray, trueType <= Porffor.TYPES.float64array)) return __Porffor_object_setStrict(_obj, key, value);
     obj = __Porffor_object_underlying(obj);
-    if (Porffor.type(obj) != Porffor.TYPES.object) return value;
+    if (Porffor.type(obj) != Porffor.TYPES.object) return __Porffor_object_setPrimitive(_obj, key, value, true);
   }
 
   if (Porffor.IR.ptr(obj) == 0) throw new TypeError('Cannot set property of null');
