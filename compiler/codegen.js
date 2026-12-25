@@ -11,7 +11,7 @@ import {
 import { BuiltinFuncs, BuiltinVars, InlineCalls, fullPrototypes } from './builtins.js';
 import { TYPES, TYPE_FLAGS, TYPE_NAMES, TYPED_ARRAY_TYPES, ITERATOR_TYPES } from './types.js';
 import { markRead, markStore, markStores, shareReads } from './rereads.js';
-import semantic, { knownValue, unknownValue, storageInt, storageWide, numberMathName } from './semantic.js';
+import semantic, { knownValue, unknownValue, storageInt, storageWide, storageBits, WIDE_BITS, numberMathName } from './semantic.js';
 import parse from './parse.js';
 import { patternNames } from './modules.js';
 import temporalPolyfillSource from './intl/temporal.js';
@@ -83,6 +83,8 @@ const coerceValue = (v, type) => type === T.jsval ? (v[N_TYPE] === T.jsval ? v :
   : (type === T.i32 || type === T.u32) && isRawInt(v) ? Convert(type, v, type === T.i32 ? CONVERT_SIGNED : 0)
   : Convert(type, numValue(v), type === T.i32 ? CONVERT_SIGNED : 0);
 const constBits = x => Math.max(1, Math.ceil(Math.log2(Math.abs(x) + 1)));
+// a counter's own bound, where its node says it (lookup)
+const wideBits = v => v[N_KIND] === K.Local && v[N_B] || WIDE_BITS;
 // f64 arithmetic on integers that stays exact (< 2^53), done in i64: [ value, magnitude bits ]. Only where -0 and 0 are
 // the same: comparisons, element indexes. An index may go past 2^53 in a product or in a sum with something under
 // 2^48: rounded or not, that is still out of every array's range at the end
@@ -91,7 +93,7 @@ const exactInt = (d, index = false) => {
   if (d[N_KIND] === K.Const && d[N_TYPE] === T.f64 && Number.isInteger(d[N_A]) && Math.abs(d[N_A]) < 2 ** 52) return [ Const(T.i64, d[N_A] + 0), constBits(d[N_A]) ];
   if (d[N_KIND] === K.Convert && d[N_TYPE] === T.f64) {
     const v = d[N_B], t = v[N_TYPE];
-    if (t === T.i64) return [ v, WIDE_BITS ];
+    if (t === T.i64) return [ v, wideBits(v) ];
     if (t === T.i32 || t === T.u32 || t === T.ptr) return [ Convert(T.i64, v, t === T.i32 ? CONVERT_SIGNED : 0), 32 ];
     return null;
   }
@@ -105,7 +107,6 @@ const exactInt = (d, index = false) => {
   const bits = op === '*' ? l[1] + r[1] : Math.max(l[1], r[1]) + 1;
   return bits <= 53 || (index && bits <= 62 && (op === '*' || Math.min(l[1], r[1]) <= 48)) ? [ Bin(op, T.i64, l[0], r[0]), bits ] : null;
 };
-const WIDE_BITS = 47;
 const coerceReturnValue = (scope, v) => {
   if (scope.retType !== T.jsval) return coerceValue(v, scope.retType);
   if (v[N_TYPE] === T.jsval) {
@@ -202,7 +203,11 @@ const reuse = (scope, expr) => {
   if (k === K.Box && expr[N_A][N_KIND] === K.Convert && !globalThis.precompile && expr[N_B][N_KIND] === K.Const && expr[N_B][N_A] === TYPES.number) {
     const from = expr[N_A][N_B][N_TYPE];
     // copied even when a local: the caller may assign it before using this
-    if (from === T.i32 || from === T.u32 || from === T.i64) return valNumber(Convert(T.f64, tmp(scope, from, expr[N_A][N_B]), expr[N_A][N_C]));
+    if (from === T.i32 || from === T.u32 || from === T.i64) {
+      const copy = tmp(scope, from, expr[N_A][N_B]);
+      if (from === T.i64) copy[N_B] = wideBits(expr[N_A][N_B]);
+      return valNumber(Convert(T.f64, copy, expr[N_A][N_C]));
+    }
   }
   // a known number is kept as its double, not boxed
   if (k === K.Box && expr[N_A][N_TYPE] === T.f64 && !globalThis.precompile && expr[N_B][N_KIND] === K.Const && expr[N_B][N_A] === TYPES.number) return valNumber(tmp(scope, T.f64, expr[N_A]));
@@ -816,7 +821,8 @@ const lookup = (scope, name, allowImplicitArguments = true, markFunctionReferenc
     return Box(Convert(T.f64, LenGet(JvPtr(Local('#allargs', T.jsval)))), Const(T.i32, TYPES.number));
 
   if (name in scope.locals) {
-    const local = Local(name, scope.locals[name].type);
+    const local = Local(name, scope.locals[name].type), bits = scope.locals[name].metadata?.storageBits;
+    if (bits && isWide(local)) local[N_B] = bits;
     return scope.locals[name].type === T.f64 || isWide(local) ? valNumber(local) : local;
   }
 
@@ -1224,7 +1230,7 @@ const nullish = (scope, node, type = null) => {
 // exact f64 integer arithmetic (< 2^53) wraps the same in u32: [ u32 value, magnitude bits ]
 const exactUint32 = d => {
   if (d[N_KIND] === K.Convert && (d[N_B][N_TYPE] === T.i32 || d[N_B][N_TYPE] === T.u32)) return [ Convert(T.u32, d[N_B], 0), 32 ];
-  if (d[N_KIND] === K.Convert && isWide(d[N_B])) return [ Convert(T.u32, d[N_B], 0), WIDE_BITS ];
+  if (d[N_KIND] === K.Convert && isWide(d[N_B])) return [ Convert(T.u32, d[N_B], 0), wideBits(d[N_B]) ];
   if (d[N_KIND] === K.Const && d[N_TYPE] === T.f64 && Number.isInteger(d[N_A]) && Math.abs(d[N_A]) < 2 ** 32) return [ Const(T.u32, d[N_A] >>> 0), Math.max(1, Math.ceil(Math.log2(Math.abs(d[N_A]) + 1))) ];
   if (d[N_KIND] !== K.Bin || d[N_TYPE] !== T.f64 || (d[N_A] !== '+' && d[N_A] !== '-' && d[N_A] !== '*')) return null;
   const l = exactUint32(d[N_B]), r = l && exactUint32(d[N_C]);
@@ -3628,7 +3634,7 @@ const generateVarDstr = (scope, kind, pattern, init, defaultValue, global) => {
       metadata.storageType = pattern._storageType;
       if (storageInt(pattern)) {
         metadata.storageInt = true;
-        if (storageWide(pattern)) metadata.storageWide = true;
+        if (storageWide(pattern)) { metadata.storageWide = true; metadata.storageBits = storageBits(pattern); }
       }
     }
     if (init?.type === 'ObjectExpression') {
