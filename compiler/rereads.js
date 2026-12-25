@@ -19,10 +19,16 @@ export const markStore = (node, o, key, v) => { const id = keyId(key); if (!off 
 export const markStores = node => { if (!off && node != null) stores.set(node, { o: null, id: null }); };
 
 const pure = x => (x[N_FX] & (FX.call | FX.writeLocal)) === 0;
-// node: the statement that reads element index (an i64) of o into res, or stores v there (and in res, when there is one)
-export const markElement = (node, o, index, res, v = null) => {
-  if (!noRooms && node != null && named(o) && pure(index) && (v == null || pure(v))) elements.set(node, { o, index, res, v });
+// node: the statement that reads element index (an i64) of o into res, or stores v there (and in res, when there is one).
+// twoWays: it is an if whose else does it for any o, only slower for an array
+export const markElement = (node, o, index, res, v = null, twoWays = false) => {
+  if (!noRooms && node != null && named(o) && pure(index) && (v == null || pure(v))) elements.set(node, { o, index, res, v, kind: '', twoWays });
 };
+// o: a typed array of that type; inRange(where its data is): the statements that do it for an index in range
+export const markTyped = (node, o, index, type, inRange) => {
+  if (!noRooms && node != null && named(o) && pure(index)) elements.set(node, { o, index, kind: type, inRange });
+};
+const opened = (e, o = e.o) => Call(e.kind !== '' ? 'PORF_OPEN_TYPED' : e.stores ? 'PORF_OPEN_STORES' : 'PORF_OPEN', [ e.seen, o, ...(e.kind === '' ? [] : [ Const(T.i32, e.kind) ]) ], T.u32);
 
 // of the runtime's functions, those that run no JavaScript and change no property
 const quietCalls = new Set([ 'porf_box', 'porf_box_num', 'porf_bits_to_f64', 'porf_str_eq', 'porf_str_is', 'porf_str_append', 'porf_str_seal', 'porf_type_has_underlying', 'porf_ic_count', 'porf_math_pow', 'porf_env_new', 'porf_fn_new', 'porf_arr_new', 'porf_arr_clone_static', 'PORF_KEEP' ]);
@@ -171,22 +177,34 @@ export const shareReads = (func, body, ownCall) => {
       if (el && !bare.has(s)) {
         const at = pos++, was = [ s ];
         if (plan === null) {
-          const base = idOf(el.o), key = base + '.#';
+          const base = idOf(el.o), key = base + '.#' + el.kind;
           let e = find(key);
-          if (e) e.uses.add(e.last = at); else { e = entry(at, base, key); e.rooms = []; }
-          inner?.marks.push({ at, base, e, o: el.o });
+          if (e) e.uses.add(e.last = at); else { e = entry(at, base, key); e.rooms = true; e.kind = el.kind; e.o = el.o; }
+          if (el.v) e.stores = true;
+          inner?.marks.push({ at, key, base, e, o: el.o, kind: el.kind, stores: el.v != null });
           through(base);
         }
         bare.add(s); arms(was); bare.delete(s);
         const e = plan && (plan.defs.get(at) ?? plan.uses.get(at)), before = [];
         if (!e) { if (plan) { list.splice(i, 1, ...was); i += was.length - 1; } continue; }
-        let ok = check ? Call('porf_open_same', [ sure, e.seen, e.room, el.o ], T.i32) : sure;
         if (plan.defs.has(at)) {
           if (!plan.live[at]) before.push(Assign(sure, Const(T.i32, 1)));
-          before.push(Assign(e.room, Call('PORF_OPEN', [ e.seen, el.o ], T.u32)));
-          ok = Const(T.i32, 1);
+          before.push(Assign(e.room, opened(e)));
+        } else {
+          // looked at again where a call was made since, for this one alone unless nothing else was kept
+          const same = check ? Call('porf_open_same', [ e.seen, e.room, el.o, Const(T.i32, el.kind || TYPES.array), Const(T.i32, e.stores ? 1 : 0) ], T.u32) : e.room;
+          before.push(Assign(e.room, Call('PORF_SURE', [ sure, same, opened(e, el.o) ], T.u32)));
+          if (plan.live[at] === 1) before.push(Assign(sure, Const(T.i32, 1)));
         }
-        const quick = Call(el.v ? 'PORF_PUT' : 'PORF_GET', [ el.v ?? el.res, ok, e.seen, e.room, el.index ], T.i32);
+        if (el.inRange) {
+          const inside = Bin('<', T.u64, Convert(T.u64, el.index, 0), Convert(T.u64, e.room, 0));
+          list.splice(i, 1, ...before, If(inside, el.inRange(e.seen), was));
+          i += before.length;
+          continue;
+        }
+        // what the quick way leaves of an array's is for the runtime: a hole, or an index out of range
+        if (el.twoWays && was[was.length - 1][N_KIND] === K.If) was.splice(-1, 1, ...was[was.length - 1][N_C]);
+        const quick = Call(el.v ? 'PORF_PUT' : 'PORF_GET', [ el.v ?? el.res, e.seen, e.room, el.index ], T.i32);
         list.splice(i, 1, ...before, el.v && el.res ? If(quick, [ Assign(el.res, el.v) ], was) : If(Un('!', T.i32, quick), was));
         i += before.length;
         continue;
@@ -230,16 +248,16 @@ export const shareReads = (func, body, ownCall) => {
           if (plan === null) dropAll();
           const loop = { arms: 0, calls: false, sets: new Set(), marks: [] };
           loops.push(loop);
-          const opened = plan?.loops.get(at);
+          const once = plan?.loops.get(at);
           block(() => {
             let t = s;
             if (s[N_A]) { const r = step(s[N_A], false); if (r) { t = s.slice(); t[N_A] = r[0].reduceRight((m, x) => Call('PORF_THEN', [ x[N_A], x[N_B], m ], m[N_TYPE]), r[1]); list[i] = t; } }
             block(() => walk(s[N_C][0]));
-            if (opened) s[N_C][0].unshift(If(Un('!', T.i32, sure), [ Assign(sure, Const(T.i32, 1)), ...opened.map(e => Assign(e.room, Call('PORF_OPEN', [ e.seen, e.o ], T.u32))) ]));
+            if (once) s[N_C][0].unshift(If(Un('!', T.i32, sure), [ Assign(sure, Const(T.i32, 1)), ...once.map(e => Assign(e.room, opened(e))) ]));
             if (s[N_B]) { const up = [ s[N_B] ]; if (plan === null) for (const b of open) b.seen.clear(); step(s[N_B], false); }
           });
           loops.pop();
-          if (opened) list.splice(i++, 0, Assign(sure, Const(T.i32, 0)));
+          if (once) list.splice(i++, 0, Assign(sure, Const(T.i32, 0)));
           if (plan === null) { if (!loop.calls) openOnce(loop, at); dropAll(); }
           break;
         }
@@ -257,10 +275,10 @@ export const shareReads = (func, body, ownCall) => {
   // and stores move to that entry, whatever name they go by
   const openOnce = (loop, at) => {
     const once = new Map();
-    for (const { base, o } of loop.marks) if (!once.has(base) && !loop.sets.has(o[N_KIND] + ':' + o[N_A])) once.set(base, o);
-    for (const [ base, o ] of once) {
-      const e = { def: at, last: pos - 1, uses: new Set(), id: ++ids, base, rooms: [], loop: true, o };
-      for (const m of loop.marks) if (m.base === base) { e.uses.add(m.at); m.e.uses.clear(); }
+    for (const m of loop.marks) if (!once.has(m.key) && !loop.sets.has(m.o[N_KIND] + ':' + m.o[N_A])) once.set(m.key, m);
+    for (const [ key, { base, o, kind } ] of once) {
+      const e = { def: at, last: pos - 1, uses: new Set(), id: ++ids, base, rooms: true, loop: true, o, kind, stores: loop.marks.some(m => m.key === key && m.stores) };
+      for (const m of loop.marks) if (m.key === key) { e.uses.add(m.at); m.e.uses.clear(); }
       entries.push(e);
     }
   };
@@ -270,7 +288,7 @@ export const shareReads = (func, body, ownCall) => {
   run();
   const used = entries.filter(e => e.uses.size > 0);
   if (used.length === 0) return;
-  plan = { defs: new Map(), uses: new Map(), split: new Set(), live: new Uint8Array(pos + 1), loops: new Map() };
+  plan = { defs: new Map(), uses: new Map(), split: new Set(), live: new Uint16Array(pos + 1), loops: new Map() };
   func.locals['#sure'] ??= { type: T.i32 };
   let k = 0;
   const kept = (name, type) => { func.locals[name] ??= { type }; return Local(name, type); };
@@ -280,7 +298,7 @@ export const shareReads = (func, body, ownCall) => {
     if (e.loop) { if (plan.loops.has(e.def)) plan.loops.get(e.def).push(e); else plan.loops.set(e.def, [ e ]); } else plan.defs.set(e.def, e);
     for (const at of e.split ?? []) plan.split.add(at);
     for (const u of e.uses) plan.uses.set(u, e);
-    plan.live.fill(1, e.def + 1, e.last + 1);
+    for (let at = e.def + 1; at <= e.last; at++) plan.live[at]++;
   }
   run();
 };

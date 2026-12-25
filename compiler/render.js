@@ -5206,11 +5206,11 @@ ${process.env.PORF_REREADS_CHECK ? `static jsval porf_reread_same(i32 sure, jsva
   if (sure && (seen.type != now.type || memcmp(&seen.val, &now.val, 8) != 0)) { fprintf(stderr, "porffor: a property read again is another\\n"); abort(); }
   return now;
 }
-static i32 porf_open_same(i32 sure, u32 at, u32 room, jsval a) {
-  if (!sure || room == 0) return sure;
-  const u32 p = (u32)a.val, len = *(u32*)(MEM + p); const i32 cap = *(i32*)(MEM + p + 8);
-  if (a.type != ${TYPES.array} || *(u32*)(MEM + p + 4) != at || cap < 0 || room > (len < (u32)cap ? len : (u32)cap)) { fprintf(stderr, "porffor: an array's elements are elsewhere\\n"); abort(); }
-  return 1;
+static u32 porf_open_same(u32 at, u32 room, jsval a, i32 type, i32 stores) {
+  if (room == 0) return room;
+  const u32 p = (u32)a.val, len = *(u32*)(MEM + p); const i32 cap = type == ${TYPES.array} ? *(i32*)(MEM + p + 8) : 0x7FFFFFFF;
+  if (a.type != type || *(u32*)(MEM + p + 4) != at || (stores && cap < 0) || (type != ${TYPES.array} && len == 0xFFFFFFFFu) || room > (len < (u32)cap ? len : (u32)cap)) { fprintf(stderr, "porffor: an array's elements are elsewhere\\n"); abort(); }
+  return room;
 }
 ` : ''}static inline jsval porf_box(f64 payload, i32 type) {
   return type == ${TYPES.number} ? porf_box_num(payload) : (jsval){payload, type};
@@ -5809,17 +5809,22 @@ ${st}void porf_idle_sleep(f64 ms) {
 #define PORF_ARR_ROOM(a) ((u32)PORF_ARR_CAP(a) & 0x1FFFFFFFu)
 // cached underlying object (props beyond the elements), see __Porffor_object_underlyingPtr
 #define PORF_ARR_UNDERLYING(a) (*(u32*)(MEM + (a) + 12))
-// where a's elements are, and how many can be read and written there: none when it is no array or its stores ask first.
-// PORF_GET, PORF_PUT: whether element i was read into v, or v stored there; a hole and an undefined (it may be a hole's
+// where a's elements are, and how many can be read there (none when it is no array), or also stored (none when its stores
+// ask first). PORF_GET, PORF_PUT: whether element i was read into v, or v stored there; a hole and an undefined (it may be a hole's
 // from elsewhere) are not read, what the collector must be told of is not stored
-#define PORF_OPEN(at, a) ({ const jsval o_ = (a); u32 n_ = 0; if (porf_jv_type(o_) == ${TYPES.array}) { \\
-    const u32 p_ = (u32)o_.val, l_ = *(u32*)(MEM + p_); const i32 c_ = PORF_ARR_CAP(p_); const u32 r_ = c_ < 0 ? 0u : (u32)c_; \\
-    at = PORF_ARR_ENT(p_); n_ = l_ < r_ ? l_ : r_; } n_; })
-#define PORF_GET(v, ok, at, n, i) ({ i32 q_ = 0; if (__builtin_expect(!!((ok) && (u64)(i) < (u64)(n)), 1)) { \\
+#define PORF_OPEN(at, a) PORF_OPEN_ROOM(at, a, (u32)PORF_ARR_CAP(p_))
+#define PORF_OPEN_STORES(at, a) PORF_OPEN_ROOM(at, a, PORF_ARR_CAP(p_) < 0 ? 0u : (u32)PORF_ARR_CAP(p_))
+#define PORF_OPEN_ROOM(at, a, room) ({ const jsval o_ = (a); u32 n_ = 0; if (porf_jv_type(o_) == ${TYPES.array}) { \\
+    const u32 p_ = (u32)o_.val, l_ = *(u32*)(MEM + p_), r_ = room; at = PORF_ARR_ENT(p_); n_ = l_ < r_ ? l_ : r_; } n_; })
+// of a typed array of type t: none for one that works its length out, or whose buffer can't be written
+#define PORF_OPEN_TYPED(at, a, t) ({ const jsval o_ = (a); u32 n_ = 0; if (porf_jv_type(o_) == (t)) { const u32 p_ = (u32)o_.val; \\
+    n_ = *(u32*)(MEM + p_); if (n_ == 0xFFFFFFFFu) n_ = 0; else at = *(u32*)(MEM + p_ + 4); } n_; })
+#define PORF_SURE(sure, room, open) (__builtin_expect(!!(sure), 1) ? room : open)
+#define PORF_GET(v, at, n, i) ({ i32 q_ = 0; if (__builtin_expect(!!((u64)(i) < (u64)(n)), 1)) { \\
     const jsbits b_ = *(jsbits*)(MEM + (at) + ((u64)(i) << 3)); \\
     if (__builtin_expect(!!(b_ - 1 < JV_PATTERN - 1), 1)) { v = porf_box_num(porf_bits_to_f64(b_)); q_ = 1; } \\
     else if (b_ != 0 && (b_ & JV_TYPE_MASK) != 0) { v = porf_unpack(b_); q_ = 1; } } q_; })
-#define PORF_PUT(v, ok, at, n, i) ({ i32 q_ = 0; if (__builtin_expect(!!((ok) && (u64)(i) < (u64)(n)), 1)) { const jsval w_ = (v); \\
+#define PORF_PUT(v, at, n, i) ({ i32 q_ = 0; if (__builtin_expect(!!((u64)(i) < (u64)(n)), 1)) { const jsval w_ = (v); \\
     if (__builtin_expect(!!(porf_jv_is_num(w_) || !porf_gc_type_can_reference((i32)porf_jv_type(w_))), 1)) { \\
       *(jsbits*)(MEM + (at) + ((u64)(i) << 3)) = porf_arr_pack(w_); q_ = 1; } } q_; })
 

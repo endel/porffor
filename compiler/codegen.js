@@ -10,7 +10,7 @@ import {
 } from './ir.js';
 import { BuiltinFuncs, BuiltinVars, InlineCalls, fullPrototypes } from './builtins.js';
 import { TYPES, TYPE_FLAGS, TYPE_NAMES, TYPED_ARRAY_TYPES, ITERATOR_TYPES } from './types.js';
-import { markRead, markStore, markStores, markElement, shareReads } from './rereads.js';
+import { markRead, markStore, markStores, markElement, markTyped, shareReads } from './rereads.js';
 import semantic, { knownValue, unknownValue, storageInt, storageWide, storageBits, WIDE_BITS, numberMathName } from './semantic.js';
 import parse from './parse.js';
 import { patternNames } from './modules.js';
@@ -4262,8 +4262,8 @@ const generateAssign = (scope, decl, valueUnused = false) => {
 
     const taSet = t => () => {
       const v = reuse(scope, op === '=' ? simpleValue
-        : compound(typedArrayGet(scope, obj, prop, t, as)));
-      typedArraySet(scope, obj, prop, t, v);
+        : compound(typedArrayGet(scope, obj, prop, t, as, objectKnown === t)));
+      typedArraySet(scope, obj, prop, t, v, objectKnown === t);
       return v[N_TYPE] === T.jsval ? v : valNumber(v);
     };
 
@@ -4278,7 +4278,8 @@ const generateAssign = (scope, decl, valueUnused = false) => {
     const indexedMemberSetBC = [
       [ TYPES.array, arraySet ],
       ...(sharesTypedArrays(scope, objectKnown) ? [
-        ...numberTypedArrays.map(t => [ t, taSet(t) ]),
+        ...(op === '=' && !globalThis.precompile ? [ [ numberTypedArrays, () => { typedArraySetAny(scope, obj, prop, reuse(scope, JvType(obj)), simpleValue); return simpleValue[N_TYPE] === T.jsval ? simpleValue : valNumber(simpleValue); } ] ]
+          : numberTypedArrays.map(t => [ t, taSet(t) ])),
         [ TYPED_ARRAY_TYPES.filter(t => !numberTypedArrays.includes(t)), taSetCall ]
       ] : TYPED_ARRAY_TYPES.map(t => [ t, taSet(t) ]))
     ];
@@ -4318,11 +4319,8 @@ const generateAssign = (scope, decl, valueUnused = false) => {
         includeBuiltin(scope, '__Porffor_array_askedSet');
         emitIf(scope, valid, () => stmt(scope, ArrSet(reuse(scope, JvPtr(o)), idx, v, 1, scope.strict ? 0 : 1)), shared);
       }, () => {
-        // typed arrays of numbers inline too (Float32Array first: a game's vertices), each a compare on the type
-        const order = [ TYPES.float32array, ...numberTypedArrays.filter(x => x !== TYPES.float32array) ];
-        const next = n => n === order.length ? shared() : emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, ot, Const(T.i32, order[n])), JvIsNum(k)),
-          () => typedArraySet(scope, o, k, order[n], v), () => next(n + 1));
-        next(0);
+        // typed arrays of numbers inline too, Float32Array first: a game's vertices
+        emitIf(scope, Bin('&&', T.i32, isNumberTypedArray(ot), JvIsNum(k)), () => typedArraySetAny(scope, o, k, ot, v), shared);
       });
       markIndexed(scope, o, k, null, v);
       return valueUnused ? valUndefined() : v;
@@ -5616,6 +5614,7 @@ const typedArrayIndex = (scope, obj, prop, write = false) => {
   if (int) {
     const i = reuse(scope, int[0]);
     return {
+      i,
       idx: Convert(T.u32, i, 0),
       valid: Bin('<', T.u64, Convert(T.u64, i, 0), Convert(T.u64, Convert(T.u32, typedArrayLength(scope, obj, write ? '__Porffor_typedArray_writeLength' : '__Porffor_typedArray_length')), 0))
     };
@@ -5643,8 +5642,16 @@ const typedArrayLoad = (scope, obj, idx, t) => {
     : Box(ctype === 'f32' || ctype === 'f64' ? loaded : Convert(T.f64, loaded, signed ? CONVERT_SIGNED : 0), Const(T.i32, TYPES.number));
 };
 
-const typedArrayGet = (scope, obj, prop, t, as = null) => {
-  const { idx, valid } = typedArrayIndex(scope, obj, prop);
+// the statement just made is for element i of a typed array known to be a t; inRange: what it does where i is in range
+const markTypedIndex = (scope, obj, i, t, inRange) => {
+  if (i && !globalThis.precompile && !runsOnce(scope) && t !== TYPES.float16array && typedArrayElements[t][0] !== 'i64')
+    markTyped(curBlock(scope).at(-1), obj, i, t, at => inRange(Bin('+', T.u32, at, typedArrayElements[t][1] === 1 ? Convert(T.u32, i, 0) : Bin('*', T.u32, Convert(T.u32, i, 0), Const(T.u32, typedArrayElements[t][1])))));
+};
+
+// isT: obj is known to be one, not in a case for it
+const typedArrayGet = (scope, obj, prop, t, as = null, isT = false) => {
+  const { i = null, idx, valid } = typedArrayIndex(scope, obj, prop);
+  const [ ctype, , signed ] = typedArrayElements[t], real = ctype === 'f32' || ctype === 'f64';
   // see elementAs
   if (as != null && typedArrayElements[t][0] !== 'i64') {
     const float = t === TYPES.float16array || t === TYPES.float32array || t === TYPES.float64array;
@@ -5652,14 +5659,16 @@ const typedArrayGet = (scope, obj, prop, t, as = null) => {
     const n = tmp(scope, type);
     const load = () => numValue(typedArrayLoad(scope, obj, idx, t));
     emitIf(scope, valid, () => assign(scope, n, type === T.f64 ? load() : typedArrayInt(obj, idx, t)), () => assign(scope, n, Const(type, type === T.f64 ? NaN : 0)));
+    if (isT) markTypedIndex(scope, obj, i, t, addr => [ Assign(n, type !== T.f64 || real ? Load(ctype, addr, 4) : Convert(T.f64, Load(ctype, addr, 4), signed ? CONVERT_SIGNED : 0)) ]);
     return valNumber(numValue(n));
   }
   const res = tmp(scope, T.jsval);
   emitIf(scope, valid, () => assign(scope, res, typedArrayLoad(scope, obj, idx, t)), () => assign(scope, res, valUndefined()));
+  if (isT) markTypedIndex(scope, obj, i, t, addr => [ Assign(res, Box(real ? Load(ctype, addr, 4) : Convert(T.f64, Load(ctype, addr, 4), signed ? CONVERT_SIGNED : 0), Const(T.i32, TYPES.number))) ]);
   return res;
 };
 
-const typedArraySet = (scope, obj, prop, t, v) => {
+const typedArraySet = (scope, obj, prop, t, v, isT = false) => {
   const [ ctype, size ] = typedArrayElements[t];
   let n;
   if (ctype === 'i64') {
@@ -5673,24 +5682,52 @@ const typedArraySet = (scope, obj, prop, t, v) => {
       () => assign(scope, n, numValue(builtinCall(scope, '__ecma262_ToNumber', [ v ]))));
   }
 
-  const { idx, valid } = typedArrayIndex(scope, obj, prop, true);
+  const { i = null, idx, valid } = typedArrayIndex(scope, obj, prop, true);
+  const convert = () => ctype === 'i64' ? builtinCall(scope, '__Porffor_bigint_toI64', [ n ])
+    : ctype === 'f32' || ctype === 'f64' ? n
+    : t === TYPES.float16array ? coerceValue(builtinCall(scope, '__Porffor_dataview_f64ToF16', [ n ]), T.u32)
+    : t === TYPES.uint8clampedarray ? Convert(T.u32, Un('nearest', T.f64, Bin('min', T.f64, n, Const(T.f64, 255))), 0)
+    : toUint32(scope, n);
+  const marks = isT && i && !globalThis.precompile && ctype !== 'i64' && t !== TYPES.float16array, once = marks ? reuse(scope, convert()) : null;
   emitIf(scope, valid, () => {
     const addr = reuse(scope, typedArrayElementAddr(obj, idx, size));
-    let stored;
-    if (ctype === 'i64') stored = builtinCall(scope, '__Porffor_bigint_toI64', [ n ]);
-      else if (ctype === 'f32' || ctype === 'f64') stored = n;
-      else if (t === TYPES.float16array) stored = coerceValue(builtinCall(scope, '__Porffor_dataview_f64ToF16', [ n ]), T.u32);
-      else if (t === TYPES.uint8clampedarray) stored = Convert(T.u32, Un('nearest', T.f64, Bin('min', T.f64, n, Const(T.f64, 255))), 0);
-      else stored = toUint32(scope, n);
-    stmt(scope, Store(ctype, addr, 4, stored));
+    stmt(scope, Store(ctype, addr, 4, once ?? convert()));
   });
+  if (marks) markTypedIndex(scope, obj, i, t, addr => [ Store(ctype, addr, 4, once) ]);
 };
 
 // the statement just made reads element k of o into res, or stores v there
-const markIndexed = (scope, o, k, res, v = null) => {
+const markIndexed = (scope, o, k, res, v = null, twoWays = false) => {
   if (globalThis.precompile || runsOnce(scope) || !(isRawNum(k) || k[N_KIND] === K.Const || (k[N_KIND] === K.Box && k[N_B][N_KIND] === K.Const && k[N_B][N_A] === TYPES.number))) return;
   const int = exactInt(numValue(k), true);
-  if (int) markElement(curBlock(scope).at(-1), o, int[0], res, v);
+  if (int) markElement(curBlock(scope).at(-1), o, int[0], res, v, twoWays);
+};
+
+// a store into a typed array of numbers, its type not known: what they do alike is made once, not in ten cases
+const isNumberTypedArray = type => {
+  const low = Math.min(...numberTypedArrays), high = Math.max(...numberTypedArrays);
+  return TYPED_ARRAY_TYPES.filter(t => t > low && t < high && !numberTypedArrays.includes(t)).reduce((all, t) => Bin('&&', T.i32, all, Bin('!=', T.i32, type, Const(T.i32, t))),
+    Bin('<=', T.u32, Bin('-', T.u32, Convert(T.u32, type, 0), Const(T.u32, low)), Const(T.u32, high - low)));
+};
+const typedArraySetAny = (scope, obj, prop, type, v) => {
+  let n;
+  if (isRawNum(v)) n = reuse(scope, numValue(v));
+  else {
+    n = tmp(scope, T.f64);
+    emitIf(scope, JvIsNum(v), () => assign(scope, n, JvNum(v)), () => assign(scope, n, numValue(builtinCall(scope, '__ecma262_ToNumber', [ v ]))));
+  }
+  const { idx, valid } = typedArrayIndex(scope, obj, prop, true);
+  emitIf(scope, valid, () => {
+    const data = reuse(scope, Load('u32', JvPtr(obj), 4));
+    const store = (ctype, size, x) => stmt(scope, Store(ctype, Bin('+', T.u32, data, size === 1 ? idx : Bin('*', T.u32, idx, Const(T.u32, size))), 4, x));
+    const is = (...types) => types.map(t => Bin('==', T.i32, type, Const(T.i32, t))).reduce((a, b) => Bin('||', T.i32, a, b));
+    emitIf(scope, is(TYPES.float32array), () => store('f32', 4, n), () => emitIf(scope, is(TYPES.float64array), () => store('f64', 8, n), () =>
+      emitIf(scope, is(TYPES.uint8clampedarray), () => store('u8', 1, Convert(T.u32, Un('nearest', T.f64, Bin('min', T.f64, n, Const(T.f64, 255))), 0)), () =>
+        emitIf(scope, is(TYPES.float16array), () => store('u16', 2, coerceValue(builtinCall(scope, '__Porffor_dataview_f64ToF16', [ n ]), T.u32)), () => {
+          const u = reuse(scope, toUint32(scope, n));
+          emitIf(scope, is(TYPES.uint8array, TYPES.int8array), () => store('u8', 1, u), () => emitIf(scope, is(TYPES.uint16array, TYPES.int16array), () => store('u16', 2, u), () => store('u32', 4, u)));
+        }))));
+  });
 };
 
 // array holes may be shadowed by underlying object accessors or inherited indexed props
@@ -6531,7 +6568,7 @@ const generateMember = (scope, decl, objValue = null) => {
     ...(sharesTypedArrays(scope, known) ? [
       ...numberTypedArrays.map(t => [ t, () => typedArrayGet(scope, obj, prop, t, decl._elementAs) ]),
       [ TYPED_ARRAY_TYPES.filter(t => !numberTypedArrays.includes(t)), () => builtinCall(scope, '__Porffor_typedArray_getIndex', [ obj, prop ]) ]
-    ] : TYPED_ARRAY_TYPES.map(t => [ t, () => typedArrayGet(scope, obj, prop, t, decl._elementAs) ])),
+    ] : TYPED_ARRAY_TYPES.map(t => [ t, () => typedArrayGet(scope, obj, prop, t, decl._elementAs, known === t) ])),
     ...genericMemberGetBC
   ];
 
@@ -6562,7 +6599,7 @@ const generateMember = (scope, decl, objValue = null) => {
       }, shared);
     }, () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, t, Const(T.i32, TYPES.float32array)), JvIsNum(k)),
       () => assign(scope, res, typedArrayGet(scope, o, k, TYPES.float32array)), rest));
-    markIndexed(scope, o, k, res);
+    markIndexed(scope, o, k, res, null, true);
     return res;
   }
   if (decl.computed) return typeSwitch(scope, prop, propertyKnown, {
