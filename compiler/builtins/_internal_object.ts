@@ -2970,6 +2970,46 @@ export const __Porffor_object_set_icMiss = (_obj: any, key: any, value: any, has
   return out;
 };
 
+// Object.defineProperty(obj, 'key', { value, … }), its descriptor a literal: how is its flags, and << 4 those it gave.
+// The site keeps [from shape, to shape, epoch] of a key added there, for the next object of that shape: no descriptor
+// made (one inherits from Object.prototype, where a change moves icEpoch)
+export const __Porffor_object_defineAt = (obj: any, key: i32, value: any, how: i32, slot: i32): void => {
+  let from: i32 = 0;
+  let size: i32 = 0;
+  if (Porffor.type(obj) == Porffor.TYPES.object) if (Porffor.IR.ptr(obj) != 0) {
+    from = Porffor.IR.loadU16(obj, 6);
+    size = Porffor.IR.loadU16(obj, 0);
+    if (from != 0) if (Porffor.fastAnd(
+      Porffor.IR.loadI32(slot, 0) == from, Porffor.IR.loadI32(slot, 8) == icEpoch,
+      Porffor.IR.loadU8(obj, 4) == 0, size < Porffor.IR.loadU16(obj, 2)
+    )) {
+      const values: i32 = Porffor.IR.loadI32(obj, 12);
+      Porffor.IR.storeF64(__Porffor_object_valueAt(values, size), 0, value);
+      Porffor.IR.storeU8(__Porffor_object_typeAt(values, size), 0, Porffor.type(value));
+      Porffor.IR.storeU16(obj, 0, size + 1);
+      Porffor.IR.storeU16(obj, 6, Porffor.IR.loadI32(slot, 4));
+      Porffor.IR.gcBarrierValue(obj, Porffor.TYPES.object, value);
+      return;
+    }
+  }
+
+  const desc: object = {};
+  desc.value = value;
+  if (how & 0b00100000) desc.configurable = (how & 0b0010) != 0;
+  if (how & 0b01000000) desc.enumerable = (how & 0b0100) != 0;
+  if (how & 0b10000000) desc.writable = (how & 0b1000) != 0;
+  __Object_defineProperty(obj, Porffor.as(key, Porffor.TYPES.bytestring), desc);
+
+  if (from != 0) {
+    const after: i32 = Porffor.IR.loadU16(obj, 6);
+    if (Porffor.fastAnd(after != 0, after != from, Porffor.IR.loadU16(obj, 0) == size + 1)) if (__Porffor_object_icFlagChain(desc)) {
+      Porffor.IR.storeI32(slot, 0, from);
+      Porffor.IR.storeI32(slot, 4, after);
+      Porffor.IR.storeI32(slot, 8, icEpoch);
+    }
+  }
+};
+
 export const __Porffor_object_define = (obj: any, key: any, value: any, flags: i32): void => {
   if (Porffor.type(obj) != Porffor.TYPES.object) {
     obj = __Porffor_object_underlying(obj);

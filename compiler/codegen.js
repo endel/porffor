@@ -2442,6 +2442,34 @@ const depdWrapperBody = (scope, node) => {
   return before === '"use strict"\nreturn function (' && after === ') {log.call(deprecate, message, site)\nreturn fn.apply(this, arguments)\n}' ? before + after : unknownValue;
 };
 
+// Object.defineProperty(o, 'k', { value: v, … }) and Object.defineProperties(o, { k: { … }, … }) with literals for
+// descriptors: [ key, value, flags | which were given << 4 ] of each, null when any is something else
+const literalDefs = (name, args) => {
+  if (args.some(x => x.type === 'SpreadElement')) return null;
+  const isKey = k => typeof k === 'string' && /^[A-Za-z_$][\w$]*$/.test(k) && k !== '__proto__';
+  const props = o => {
+    if (o?.type !== 'ObjectExpression' || !o.properties.every(p => p.type === 'Property' && p.kind === 'init' && !p.computed && !p.method)) return null;
+    const out = o.properties.map(p => [ p.key.name ?? p.key.value, p.value ]);
+    return out.every(([ k ]) => isKey(k)) && new Set(out.map(([ k ]) => k)).size === out.length ? out : null;
+  };
+  const bits = { configurable: 0b0010, enumerable: 0b0100, writable: 0b1000 };
+  const one = (key, o) => {
+    let how = 0, value = null;
+    for (const [ k, v ] of props(o) ?? []) {
+      if (k === 'value') {
+        // a function is named after the key
+        if ((isFuncType(v.type) || v.type === 'ClassExpression') && !v.id) return null;
+        value = v;
+      } else if (bits[k] && v.type === 'Literal' && typeof v.value === 'boolean') how |= bits[k] << 4 | (v.value ? bits[k] : 0);
+        else return null;
+    }
+    return value && [ key, value, how ];
+  };
+  const defs = name === '__Object_defineProperty' ? args.length === 3 && args[1].type === 'Literal' && isKey(args[1].value) ? [ one(args[1].value, args[2]) ] : null
+    : args.length === 2 ? props(args[1])?.map(([ k, v ]) => one(k, v)) : null;
+  return defs?.length && defs.every(Boolean) ? defs : null;
+};
+
 const generateCall = (scope, decl, valueUnused = false) => {
   if (decl.type === 'NewExpression') decl._new = true;
 
@@ -2469,6 +2497,16 @@ const generateCall = (scope, decl, valueUnused = false) => {
 
   // Number() of nothing is 0, of undefined NaN
   if (decl.callee.name === 'Number' && !decl.callee._resolvedVariable && decl.arguments.length === 0) decl = { ...decl, arguments: [ { type: 'Literal', value: 0 } ] };
+
+  if ((name === '__Object_defineProperty' || name === '__Object_defineProperties') && !decl._new && !decl.optional && !globalThis.precompile && !runsOnce(scope) && !process.env.PORF_NO_DEFINE_AT) {
+    const defs = literalDefs(name, decl.arguments);
+    if (defs) {
+      const obj = reuse(scope, generate(scope, decl.arguments[0]));
+      const vals = defs.map(([ , v ]) => reuse(scope, generate(scope, v)));
+      defs.forEach(([ key, , how ], i) => exprStmt(scope, builtinCall(scope, '__Porffor_object_defineAt', [ obj, JvPtr(generate(scope, { type: 'Literal', value: key })), vals[i], Const(T.i32, how), icSlot(scope) ])));
+      return obj;
+    }
+  }
 
   // inline Math.imul of two numbers
   if (name === '__Math_imul' && !decl._new && decl.arguments.length === 2 && decl.arguments.every(x => x.type !== 'SpreadElement' && knownType(scope, getNodeType(scope, x)) === TYPES.number)) {
