@@ -2224,7 +2224,15 @@ const getKnownThisSlots = node => {
         node.left.object?.type === 'ThisExpression' &&
         node.left.property?.type === 'Identifier') {
       slots.add(node.left.property.name);
+      walk(node.right);
       return;
+    }
+
+    // Object.defineProperty(this, 'id', …), Object.defineProperties(this, { … }): resolved to their builtins by now
+    if (node.type === 'CallExpression' && node.arguments[0]?.type === 'ThisExpression') {
+      const [ , at ] = node.arguments, how = node.callee.name;
+      if (how === '__Object_defineProperty' && typeof at?.value === 'string') slots.add(at.value);
+      if (how === '__Object_defineProperties' && at?.type === 'ObjectExpression') for (const p of at.properties) if (!p.computed && p.key) slots.add(p.key.name ?? String(p.key.value));
     }
 
     if (isFuncType(node.type)) {
@@ -2282,7 +2290,8 @@ const createThisArg = (scope, decl, calleeVal = null) => {
     if (!decl._forceCreateThis && name in builtinFuncs && !builtinShadowed(scope, name)) return valNull();
 
     // a fresh object whose prototype is callee.prototype
-    const knownSlots = name ? resolveNamedFunction(scope, name)?.knownThisSlots?.size : null;
+    // `var A = class` isn't resolved to its function: by its name then (it is only a size)
+    const knownSlots = name ? resolveNamedFunction(scope, name)?.knownThisSlots?.size ?? (globalThis.precompile ? null : classThisSlots.get(name)?.size) : null;
     let knownSlotCount = knownSlots == null ? 4 : Math.max(knownSlots, 2);
     if (knownSlotCount > 4) {
       let capacity = 8;
@@ -3710,7 +3719,25 @@ const generatePatternAssign = (scope, pattern, init, defaultValue) => {
   }
 };
 
+// the class an initializer gives: itself, or in the call that holds the binding of its own name (`class _A`)
+const classOf = init => {
+  if (init?.type === 'ClassExpression') return init;
+  if (init?.type !== 'CallExpression' || init.arguments.length > 0 || !isFuncType(init.callee.type)) return null;
+  const body = init.callee.body;
+  if (body.type !== 'BlockStatement') return classOf(body);
+  for (const x of body.body) {
+    if (x.type === 'ClassDeclaration') return x;
+    const c = classOf(x.type === 'ReturnStatement' ? x.argument : x.type === 'VariableDeclaration' ? x.declarations[0].init : x.type === 'ExpressionStatement' ? (x.expression.right ?? x.expression) : null);
+    if (c) return c;
+  }
+  return null;
+};
+
 const generateVar = (scope, decl) => {
+  if (!globalThis.precompile) for (const d of decl.declarations) {
+    const c = d.id.type === 'Identifier' ? classOf(d.init) : null;
+    if (c) classThisSlots.set(d.id.name, getKnownThisSlots(c));
+  }
   const topLevel = scope.topLevel;
   const global = decl._global ?? (topLevel || decl._bare);
 
