@@ -2301,7 +2301,7 @@ const closeIterator = (scope, rec, isAwait = false) => emitIf(scope, Bin('!=', T
   stmt(scope, Call('porf_iter_unlink', [], T.none));
   exprStmt(scope, isAwait ? awaitValue(scope, builtinCall(scope, '__Porffor_iterator_closeAsync', [ rec ])) : builtinCall(scope, '__Porffor_iterator_close', [ rec ]));
 });
-const iteratorDone = rec => JvTruthy(ArrGet(JvPtr(rec), Const(T.i32, 2)));
+const iteratorDone = rec => Bin('!=', T.i32, Load('i32', Load('u32', JvPtr(rec), 4), 16), Const(T.i32, 0));
 
 const getKnownThisSlots = node => {
   const slots = new Set();

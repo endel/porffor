@@ -29,6 +29,7 @@ export const __Porffor_Generator_prototype_throw = function (this: __Porffor_Gen
 
 // [ iterator, next method or index, done, kind (0 in place, 1 sync, 2 async, 3 sync and a Map's or a Set's own
 // iterator: stepBuiltin), prev, depth ]
+// The steps read them where they are, 8 bytes each: the first four are there from the start, and done is always a boolean
 export const __Porffor_iterator_new = (iter: any, next: any, kind: i32): any[] => {
   // stepped in place: 7 is a set's or map's order (hashtableStep)
   const rec: any[] = Porffor.array.new(kind == 0 ? 8 : 6);
@@ -136,16 +137,17 @@ export const __Porffor_iterator_next = (rec: any[]): any => {
 // and for a Map's keys or values no pair made. 2.6% of birds' frame was the general way round
 export const __Porffor_iterator_stepBuiltin = (rec: any[]): any => {
   const inner: any[] = Porffor.IR.loadI32(Porffor.IR.loadI32(rec, 4), 0); // rec[0], a pointer from the start
-  if (inner[2]) {
+  const at: i32 = Porffor.IR.loadI32(inner, 4);
+  if (Porffor.IR.loadI32(at, 16) != 0) {
     rec[2] = true;
     return undefined;
   }
 
-  const src: any = inner[0];
-  const table: i32 = Porffor.IR.loadI32(Porffor.IR.loadI32(inner, 4), 0);
+  const src: any = Porffor.IR.loadJv(at, 0);
+  const table: i32 = Porffor.IR.loadI32(at, 0);
   const keys: i32 = Porffor.IR.loadI32(table, 0);
-  let i: i32 = inner[1];
-  if (Porffor.fastOr(Porffor.IR.loadI32(Porffor.IR.loadI32(inner, 4), 56) != Porffor.IR.loadI32(table, 20), i == 0)) i = __Porffor_hashtableStep(src, inner);
+  let i: i32 = Porffor.IR.loadJv(at, 8);
+  if (Porffor.fastOr(Porffor.IR.loadI32(at, 56) != Porffor.IR.loadI32(table, 20), i == 0)) i = __Porffor_hashtableStep(src, inner);
 
   const len: i32 = Porffor.IR.loadI32(keys, 0);
   const entries: i32 = Porffor.IR.loadI32(keys, 4);
@@ -156,8 +158,8 @@ export const __Porffor_iterator_stepBuiltin = (rec: any[]): any => {
     return undefined;
   }
 
-  inner[1] = i + 1;
-  const kind: i32 = inner[6];
+  Porffor.IR.storeF64(at, 8, i + 1);
+  const kind: i32 = Porffor.IR.loadJv(at, 48);
   const isSet: boolean = Porffor.type(src) == Porffor.TYPES.set;
   if (Porffor.fastOr(kind == 1, Porffor.fastAnd(isSet, kind < 2))) return Porffor.IR.loadJv(entries + i * 8, 0);
 
@@ -174,11 +176,13 @@ export const __Porffor_iterator_stepBuiltin = (rec: any[]): any => {
 };
 
 export const __Porffor_iterator_step = (rec: any[]): any => {
-  if (rec[2]) return undefined;
+  const at: i32 = Porffor.IR.loadI32(rec, 4);
+  if (Porffor.IR.loadI32(at, 16) != 0) return undefined;
 
-  const iter: any = rec[0];
-  if (rec[3] != 0) {
-    if (rec[3] == 3) return __Porffor_iterator_stepBuiltin(rec);
+  const iter: any = Porffor.IR.loadJv(at, 0);
+  const kind: i32 = Porffor.IR.loadJv(at, 24);
+  if (kind != 0) {
+    if (kind == 3) return __Porffor_iterator_stepBuiltin(rec);
     const res: any = __Porffor_iterator_next(rec);
     if (rec[2]) return undefined;
 
@@ -196,11 +200,11 @@ export const __Porffor_iterator_step = (rec: any[]): any => {
     return __Porffor_Generator_value(iter);
   }
 
-  let i: i32 = rec[1];
+  let i: i32 = Porffor.IR.loadJv(at, 8);
   if (Porffor.fastOr(t == Porffor.TYPES.set, t == Porffor.TYPES.map)) {
-    const table: i32 = Porffor.IR.loadI32(Porffor.IR.loadI32(rec, 4), 0);
+    const table: i32 = Porffor.IR.loadI32(at, 0);
     const keys: i32 = Porffor.IR.loadI32(table, 0);
-    if (Porffor.fastOr(Porffor.IR.loadI32(Porffor.IR.loadI32(rec, 4), 56) != Porffor.IR.loadI32(table, 20), i == 0)) i = __Porffor_hashtableStep(iter, rec);
+    if (Porffor.fastOr(Porffor.IR.loadI32(at, 56) != Porffor.IR.loadI32(table, 20), i == 0)) i = __Porffor_hashtableStep(iter, rec);
 
     const len: i32 = Porffor.IR.loadI32(keys, 0);
     const entries: i32 = Porffor.IR.loadI32(keys, 4);
@@ -210,7 +214,7 @@ export const __Porffor_iterator_step = (rec: any[]): any => {
       return undefined;
     }
 
-    rec[1] = i + 1;
+    Porffor.IR.storeF64(at, 8, i + 1);
     if (t == Porffor.TYPES.set) return Porffor.IR.loadJv(entries + i * 8, 0);
 
     const values: i32 = Porffor.IR.loadI32(Porffor.IR.loadI32(table, 4), 4);
@@ -230,7 +234,7 @@ export const __Porffor_iterator_step = (rec: any[]): any => {
     return undefined;
   }
 
-  rec[1] = i + 1;
+  Porffor.IR.storeF64(at, 8, i + 1);
   if (Porffor.fastAnd(t == Porffor.TYPES.string, i + 1 < len)) {
     const lead: i32 = Porffor.IR.loadU16(Porffor.IR.ptr(iter) + i * 2, 4);
     const trail: i32 = Porffor.IR.loadU16(Porffor.IR.ptr(iter) + i * 2, 6);
@@ -333,7 +337,7 @@ export const __Porffor_iterator_stepAsync = (rec: any[], res: any): any => {
 export const __Porffor_iterator_resume = (rec: any[], value: any, mode: i32): any => {
   const iter: any = rec[0];
   if (Porffor.type(iter) == Porffor.TYPES.__porffor_generator) {
-    rec[2] = Porffor.coroutine.resume(iter, value, mode);
+    rec[2] = !!Porffor.coroutine.resume(iter, value, mode);
     Porffor.coroutine.setRaw(Porffor.coroutine.raw(iter));
     return Porffor.coroutine.value(iter);
   }
