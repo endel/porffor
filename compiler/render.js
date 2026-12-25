@@ -4210,9 +4210,11 @@ static void porf_gc_scan_body(i32 body, i32 type) {
       const i32 keys = *(u32*)(MEM + body);
       const i32 vals = *(u32*)(MEM + body + 4);
       const i32 buckets = *(u32*)(MEM + body + 8);
+      const i32 order = *(u32*)(MEM + body + 20);
       if (keys != 0) porf_gc_mark_js((f64)keys, ${TYPES.array});
       if (vals != 0) porf_gc_mark_js((f64)vals, ${TYPES.array});
       if (buckets != 0) porf_gc_mark_body(buckets);
+      if (order != 0 && order != 1) porf_gc_mark_body(order);
       break;
     }
     case ${TYPES.weakmap}: {

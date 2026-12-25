@@ -1,5 +1,8 @@
 // shared ordered hash table core (Map/Set/WeakMap/WeakSet)
-// container: { keys array @0, vals array or 0 @4, buckets @8, bucket capacity @12, tombstones @16 }
+// container: { keys array @0, vals array or 0 @4, buckets @8, bucket capacity @12, tombstones @16, order @20 }
+// order: entries count as numbered in the order they were added, and a walk under way when they move goes on from the
+// number it was at. 0 until the map or set is walked, then 1 while each one's number is its index, then { how many moved
+// i32 @0, the number of the first after them f64 @8, their numbers f64 @16 }, another each time (weakmaps: an index)
 // buckets: 8 bytes, lazily allocated: i32 0 = empty, -1 = deleted, else key index + 1; then the key's pointer when
 // it is an object or symbol (0 else, and once deleted), so identity lookups match without reading the keys
 // deleted dense entries: key type byte 0xff (value 0)
@@ -169,6 +172,59 @@ export const __Porffor_hashtableGrow = (container: any, newCapacity: i32): void 
   }
 };
 
+export const __Porffor_hashtableNumber = (order: i32, index: i32): f64 => {
+  if (order == 1) return index;
+  const moved: i32 = Porffor.IR.loadI32(order, 0);
+  if (index < moved) return Porffor.IR.loadF64(order + index * 8, 16);
+  return Porffor.IR.loadF64(order, 8) + (index - moved);
+};
+
+// a walked table's order once only left of its entries remain, without their numbers yet
+export const __Porffor_hashtableNewOrder = (container: any, left: i32): i32 => {
+  const keys: any[] = Porffor.IR.loadI32(container, 0);
+  const next: f64 = __Porffor_hashtableNumber(Porffor.IR.loadI32(container, 20), keys.length);
+  const order: i32 = Porffor.malloc(16 + left * 8);
+  Porffor.IR.gcBarrier(order, Porffor.TYPES.bytestring); // nothing to trace in it
+  Porffor.IR.storeI32(order, 0, left);
+  Porffor.IR.storeF64(order, 8, next);
+  Porffor.IR.storeI32(container, 20, order);
+  Porffor.IR.gcBarrier(container, Porffor.type(container));
+  return order;
+};
+
+// the index of what a walk has next that was at index when the table's order was old
+export const __Porffor_hashtableWalk = (container: any, old: i32, index: i32): i32 => {
+  const at: f64 = __Porffor_hashtableNumber(old, index);
+  const order: i32 = Porffor.IR.loadI32(container, 20);
+  const moved: i32 = Porffor.IR.loadI32(order, 0);
+  const past: f64 = at - Porffor.IR.loadF64(order, 8);
+  if (past >= 0) return moved + past;
+
+  let lo: i32 = 0;
+  let hi: i32 = moved;
+  while (lo < hi) {
+    const mid: i32 = (lo + hi) >>> 1;
+    if (Porffor.IR.loadF64(order + mid * 8, 16) < at) lo = mid + 1;
+      else hi = mid;
+  }
+  return lo;
+};
+
+// the next index of a walk that keeps it in rec[1] and the order in rec[7], when that isn't the table's: at the first step,
+// and when entries have moved since the last
+export const __Porffor_hashtableStep = (container: any, rec: any[]): i32 => {
+  let order: i32 = Porffor.IR.loadI32(container, 20);
+  let i: i32 = rec[1];
+  if (order == 0) {
+    order = 1;
+    Porffor.IR.storeI32(container, 20, 1);
+  } else if (i != 0) {
+    i = __Porffor_hashtableWalk(container, Porffor.IR.loadI32(Porffor.IR.loadI32(rec, 4) + 56, 0), i);
+  }
+  rec[7] = Porffor.as(order, Porffor.TYPES.bytestring);
+  return i;
+};
+
 export const __Porffor_hashtableCompact = (container: any): void => {
   const keys: any[] = Porffor.IR.loadI32(container, 0);
   const keysEntries: i32 = Porffor.IR.loadI32(keys, 4);
@@ -177,11 +233,20 @@ export const __Porffor_hashtableCompact = (container: any): void => {
   if (vals != 0) valsEntries = Porffor.IR.loadI32(vals, 4);
 
   const len: i32 = keys.length;
+  let old: i32 = Porffor.IR.loadI32(container, 20);
+  let order: i32 = 0;
+  if (Porffor.type(container) == Porffor.TYPES.weakmap) {
+    Porffor.IR.storeI32(container, 20, 0);
+    old = 0;
+  }
+  if (old != 0) order = __Porffor_hashtableNewOrder(container, len - Porffor.IR.loadI32(container, 16));
+
   let out: i32 = 0;
   for (let i: i32 = 0; i < len; i++) {
     const keyPtr: i32 = keysEntries + i * 8;
     if (Porffor.IR.loadU64(keyPtr, 0) == -1) continue;
 
+    if (order != 0) Porffor.IR.storeF64(order + out * 8, 16, __Porffor_hashtableNumber(old, i));
     if (out != i) {
       const outPtr: i32 = keysEntries + out * 8;
       Porffor.IR.copy(outPtr, keyPtr, 8);
@@ -204,7 +269,6 @@ export const __Porffor_hashtableCompact = (container: any): void => {
     Porffor.IR.gcBarrier(vals, Porffor.TYPES.array);
   }
   Porffor.IR.storeI32(container, 16, 0);
-  Porffor.IR.storeI32(container, 20, 0);
 
   const capacity: i32 = Porffor.IR.loadI32(container, 12);
   __Porffor_hashtableRebuild(container, capacity);
@@ -347,7 +411,7 @@ export const __Porffor_hashtableTombstone = (container: any, key: any, index: an
     Porffor.IR.storeJv(valPtr, 0, undefined);
   }
 
-  // compacted on the next grow so live iterators keep their indices
+  // compacted on the next grow
   Porffor.IR.storeI32(container, 16, Porffor.IR.loadI32(container, 16) + 1);
 };
 
@@ -357,7 +421,7 @@ export const __Porffor_hashtableNew = (withVals: boolean): any => {
   let vals: any = 0;
   if (withVals) vals = Porffor.array.new(4);
 
-  // 20: weakmap index below which every entry is old
+  // 20: a weakmap's index below which every entry is old
   const out: any = Porffor.malloc(24);
   Porffor.IR.storeI32(out, 0, keys);
   Porffor.IR.storeI32(out, 4, vals);
@@ -369,8 +433,19 @@ export const __Porffor_hashtableNew = (withVals: boolean): any => {
   return out;
 };
 
-// emptied, a small bucket table is zeroed and kept: a set cleared and refilled every frame does not regrow from 8
-export const __Porffor_hashtableClearBuckets = (container: any): void => {
+export const __Porffor_hashtableClear = (container: any): void => {
+  const keys: any[] = Porffor.IR.loadI32(container, 0);
+  if (keys.length == 0) return;
+  if (Porffor.IR.loadI32(container, 20) != 0) __Porffor_hashtableNewOrder(container, 0);
+  keys.length = 0;
+
+  const vals: i32 = Porffor.IR.loadI32(container, 4);
+  if (vals != 0) {
+    const valsArr: any[] = vals;
+    valsArr.length = 0;
+  }
+
+  // a small bucket table is zeroed and kept: a set cleared and refilled every frame does not regrow from 8
   const buckets: i32 = Porffor.IR.loadI32(container, 8);
   const capacity: i32 = Porffor.IR.loadI32(container, 12);
   if (Porffor.fastAnd(buckets != 0, capacity <= 8192)) {

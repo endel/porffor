@@ -4967,6 +4967,26 @@ const generateForOf = (scope, decl) => {
   assign(scope, pointer, JvPtr(root));
   assign(scope, length, LenGet(pointer));
 
+  // a set's or map's order: told that it is walked, it takes another when its entries move
+  let order = null;
+  const setOrMap = [ TYPES.set, TYPES.map ];
+  if (setOrMap.includes(rootKnown) || (rootKnown == null && !shared)) {
+    order = tmp(scope, T.i32);
+    const begin = () => {
+      assign(scope, order, Load('i32', pointer, 20));
+      emitIf(scope, Bin('==', T.i32, order, Const(T.i32, 0)), () => {
+        assign(scope, order, Const(T.i32, 1));
+        stmt(scope, Store('i32', pointer, 20, order));
+      });
+    };
+    if (rootKnown != null) begin();
+      else emitIf(scope, setOrMap.map(t => Bin('==', T.i32, JvType(root), Const(T.i32, t))).reduce((a, b) => Bin('||', T.i32, a, b)), begin);
+  }
+  const followOrder = () => emitIf(scope, Bin('!=', T.i32, Load('i32', pointer, 20), order), () => {
+    assign(scope, counter, builtinCall(scope, '__Porffor_hashtableWalk', [ root, order, counter ], T.i32));
+    assign(scope, order, Load('i32', pointer, 20));
+  });
+
   const L = fresh(scope);
   const d = { type: 'forof', brk: L, cont: L, contViaBreak: false };
   consumePendingLabels(scope, d);
@@ -5061,6 +5081,7 @@ const generateForOf = (scope, decl) => {
       } ] ] : TYPED_ARRAY_TYPES.map(t => [ t, taNext(t) ])),
 
       [ TYPES.set, () => {
+        followOrder();
         const count = reuse(scope, Load('u32', length, 0));
         const entries = reuse(scope, Load('u32', length, 4));
         skipTombstones(count, entries);
@@ -5071,6 +5092,7 @@ const generateForOf = (scope, decl) => {
       } ],
 
       [ TYPES.map, () => {
+        followOrder();
         const count = reuse(scope, Load('u32', length, 0));
         const keysEnt = reuse(scope, Load('u32', length, 4));
         const valsEnt = reuse(scope, Load('u32', Load('u32', pointer, 4), 4));
