@@ -1531,11 +1531,18 @@ const generateBinaryExp = (scope, decl) => {
         else if (checkType === TYPES.string) checkType = TYPES.stringobject;
 
         const value = reuse(scope, coerceValue(generate(scope, decl.left), T.jsval));
-        const isType = Box(Bin('==', T.i32, JvType(value), Const(T.i32, checkType)), Const(T.i32, TYPES.boolean));
-        if (!definedKeys.has('Proxy')) return isType;
-
-        // proxies have their own type but their target's prototype
-        return Select(Bin('==', T.i32, JvType(value), Const(T.i32, TYPES.proxy)), builtinCall(scope, '__Porffor_object_instanceof', [ value, generate(scope, decl.right) ]), isType);
+        const isType = Bin('==', T.i32, JvType(value), Const(T.i32, checkType));
+        // whose prototypes have to be asked: proxies have their own type but their target's prototype, an object can have
+        // the class's (#proto), and a value with own state another than its class's (#setProto)
+        const asked = [];
+        if (definedKeys.has('Proxy')) asked.push(Bin('==', T.i32, JvType(value), Const(T.i32, TYPES.proxy)));
+        if (definedKeys.has('#proto ' + rightName)) asked.push(Bin('==', T.i32, JvType(value), Const(T.i32, TYPES.object)));
+        if (definedKeys.has('#setProto') && !globalThis.precompile) asked.push(Bin('&&', T.i32, isType, checkType === TYPES.array ?
+          Bin('!=', T.i32, Bin('&', T.i32, Load('i32', JvPtr(value), 12), Const(T.i32, -8)), Const(T.i32, 0)) :
+          Un('!', T.i32, nullish(scope, builtinCall(scope, '__Porffor_object_underlyingIfAny', [ value ]), null))));
+        const byType = Box(isType, Const(T.i32, TYPES.boolean));
+        if (asked.length === 0) return byType;
+        return Select(asked.reduce((a, b) => Bin('||', T.i32, a, b)), builtinCall(scope, '__Porffor_object_instanceof', [ value, generate(scope, decl.right) ]), byType);
       }
     }
 
@@ -7193,6 +7200,7 @@ const collectDefinedKeys = program => {
     return !supers || supers.some(x => fromBuiltin(x, seen));
   };
   const isIterator = key => key?.name === '__Symbol_iterator';
+  const notGiven = new Set();
   const walk = (node, called = false) => {
     if (!node || typeof node !== 'object') return;
     if (Array.isArray(node)) {
@@ -7228,6 +7236,21 @@ const collectDefinedKeys = program => {
       if (node.superClass && node.body.body.some(x => !x.static && x.computed && isIterator(x.key))) iterated.push(node);
     }
     if (node.name === '__Symbol_hasInstance') out.add('#hasInstance');
+    // builtin prototypes an object may be given, and prototypes replaced (instanceof): not one whose member is read,
+    // that is compared, or that Object.keys and its like take
+    if (node.type === 'MemberExpression') notGiven.add(node.object);
+    if (node.type === 'BinaryExpression') notGiven.add(node.left).add(node.right);
+    if (node.type === 'CallExpression' && /^__(Object|Reflect)_(?!create$|setPrototypeOf$|construct$)/.test(node.callee.name)) for (const x of node.arguments) notGiven.add(x);
+    if (node.type === 'Identifier' && !notGiven.has(node)) {
+      const proto = /^__([A-Za-z0-9]+)_prototype$/.exec(node.name);
+      if (proto) out.add('#proto ' + proto[1]);
+      if (node.name === '__Object_setPrototypeOf' || node.name === '__Reflect_setPrototypeOf') out.add('#setProto');
+    }
+    const given = node.type === 'AssignmentExpression' && [ 'prototype', '__proto__' ].includes(node.left.property?.name) ? node.right :
+      node.type === 'Property' && (node.key.name ?? node.key.value) === '__proto__' ? node.value : null;
+    if (given?.type === 'ArrayExpression') out.add('#proto Array');
+    if (given?.type === 'NewExpression' && given.callee.name) out.add('#proto ' + given.callee.name);
+    if (node.type === 'AssignmentExpression' && node.left.property?.name === '__proto__') out.add('#setProto');
     if (node.name === 'Proxy' || node.name === '__Proxy_revocable' || node.value === 'Proxy') out.add('Proxy');
     if (node._evalParsed) walk(node._evalParsed);
     for (const k in node) if (k[0] !== '_' && k !== 'start' && k !== 'end') walk(node[k], node.type === 'CallExpression' && k === 'callee');
