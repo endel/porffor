@@ -752,6 +752,7 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
         if (t === T.i64) { exprPrec = v < 0 ? P_UNARY : P_PRIM; return `${v}ll`; }
         if (t === T.u64) { exprPrec = P_PRIM; return `${v}ull`; }
         if (t === T.u32 || t === T.ptr) { exprPrec = P_PRIM; return `${v >>> 0}u`; }
+        if ((v | 0) === -2147483648) { exprPrec = P_PRIM; return '(-2147483647 - 1)'; } // C reads -2147483648 as a long
         exprPrec = v < 0 ? P_UNARY : P_PRIM;
         return String(v | 0);
       }
