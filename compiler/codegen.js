@@ -10,6 +10,7 @@ import {
 } from './ir.js';
 import { BuiltinFuncs, BuiltinVars, InlineCalls, fullPrototypes } from './builtins.js';
 import { TYPES, TYPE_FLAGS, TYPE_NAMES, TYPED_ARRAY_TYPES, ITERATOR_TYPES } from './types.js';
+import { markRead, markStore, markStores, shareReads } from './rereads.js';
 import semantic, { knownValue, unknownValue, storageInt, storageWide, numberMathName } from './semantic.js';
 import parse from './parse.js';
 import { patternNames } from './modules.js';
@@ -6084,7 +6085,7 @@ const icGet = (scope, obj, key, site, inline, method = false, node = null, lack 
     exprStmt(scope, builtinCall(scope, '__Porffor_typeProfile', [ node ? Const(T.i32, typeSiteId(scope, node)) : s, res ]));
     return res;
   }
-  return read;
+  return method || globalThis.precompile ? read : markRead(read, o, JvPtr(key));
 };
 const icSet = (scope, obj, key, value, site, inline) => {
   const { slot, fast } = site;
@@ -6118,6 +6119,7 @@ const icSet = (scope, obj, key, value, site, inline) => {
       stmt(scope, If(canReferenceCheck(scope, v), [ GcBarrier(JvPtr(o), Const(T.i32, TYPES.object)) ]));
     }, miss);
   });
+  if (!globalThis.precompile) markStore(curBlock(scope).at(-1), o, JvPtr(key), v);
   return v;
 };
 // obj[k] through the site's keyed cache (__Porffor_object_get_keyed): its hit read in place, an object of a shape
@@ -7994,9 +7996,11 @@ const genThisAdds = (scope, run) => {
   const epoch = builtinGlobal('icEpoch', T.i32);
   const teach = Bin('&&', T.i32, Bin('!=', T.u32, ptr, Const(T.u32, 0)),
     Bin('||', T.i32, Bin('!=', T.i32, Load('i32', tries, 4), epoch), Bin('<', T.u32, Load('u32', tries, 0), Const(T.u32, 4))));
-  stmt(scope, If(ok, fused, [ If(teach, [
+  const made = If(ok, fused, [ If(teach, [
     If(Bin('!=', T.i32, Load('i32', tries, 4), epoch), [ Store('i32', tries, 4, epoch), Store('u32', tries, 0, Const(T.u32, 0)) ]),
-    Store('u32', tries, 0, Bin('+', T.u32, Load('u32', tries, 0), Const(T.u32, 1))), ...taught ], each) ]));
+    Store('u32', tries, 0, Bin('+', T.u32, Load('u32', tries, 0), Const(T.u32, 1))), ...taught ], each) ]);
+  if (!globalThis.precompile) markStores(made);
+  stmt(scope, made);
 };
 
 // a const made by an array literal, or by a call found to return arrays (inferDirectCallParamTypes): an array wherever
@@ -8386,6 +8390,8 @@ export default (program, opts = {}) => {
     if (pass === 63) throw new Error('IR finalizers did not converge');
   }
   irFinalizers.length = 0;
+  // every arm of every type switch is there now
+  if (!globalThis.precompile) for (const f of funcs) if (f.generate && f.body) shareReads(f, f.body);
 
   // (a chunk keeps its 256 sites' room whatever it uses: its inline entries are found past them, and zeros are not stored)
 

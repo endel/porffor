@@ -5191,7 +5191,15 @@ static inline i32 porf_jv_type(jsval v) { return v.type; }
 static inline f64 porf_jv_val(jsval v) { return v.val; }
 static inline u32 porf_jv_ptr(jsval v) { return (u32)v.val; }
 static inline jsval porf_box_num(f64 d) { return (jsval){d, ${TYPES.number}}; }
-static inline jsval porf_box(f64 payload, i32 type) {
+// rereads.js: a call that may change what was read before it; a value kept for the reads after it
+#define PORF_DROP(sure, ...) (sure = 0, __VA_ARGS__)
+#define PORF_KEEP(seen, ...) (seen = __VA_ARGS__)
+#define PORF_THEN(to, value, ...) (to = value, __VA_ARGS__)
+${process.env.PORF_REREADS_CHECK ? `static jsval porf_reread_same(i32 sure, jsval seen, jsval now) {
+  if (sure && (seen.type != now.type || memcmp(&seen.val, &now.val, 8) != 0)) { fprintf(stderr, "porffor: a property read again is another\\n"); abort(); }
+  return now;
+}
+` : ''}static inline jsval porf_box(f64 payload, i32 type) {
   return type == ${TYPES.number} ? porf_box_num(payload) : (jsval){payload, type};
 }
 static jsbits porf_pack_bigint(f64 d);
