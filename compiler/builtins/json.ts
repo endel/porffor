@@ -227,7 +227,8 @@ export const __Porffor_json_serialize = (_buffer: i32, value: any, depth: i32, s
       const x: any = __Porffor_json_toJSON(item, i);
       if (hasSpace) {
         buffer = __Porffor_bytestring_bufferChar(buffer, 10); // \n
-        for (let i: i32 = 0; i < depth; i++) buffer = __Porffor_bytestring_bufferStr(buffer, space as bytestring);
+        // not i again: both loops would get the same variable
+        for (let d: i32 = 0; d < depth; d++) buffer = __Porffor_bytestring_bufferStr(buffer, space as bytestring);
       }
 
       if (__Porffor_json_canSerialize(x)) {
