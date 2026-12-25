@@ -5707,10 +5707,11 @@ const typedArraySet = (scope, obj, prop, t, v, isT = false) => {
 };
 
 // the statement just made reads element k of o into res, or stores v there
-const markIndexed = (scope, o, k, res, v = null, twoWays = false) => {
+const markIndexed = (scope, o, k, res, v = null, twoWays = false, prefetch = false) => {
   if (globalThis.precompile || runsOnce(scope) || !(isRawNum(k) || k[N_KIND] === K.Const || (k[N_KIND] === K.Box && k[N_B][N_KIND] === K.Const && k[N_B][N_A] === TYPES.number))) return;
   const int = exactInt(numValue(k), true);
-  if (int) markElement(curBlock(scope).at(-1), o, int[0], res, v, twoWays);
+  if (int) markElement(curBlock(scope).at(-1), o, int[0], res, v, twoWays,
+    prefetch ? collect(scope, () => prefetchAhead(scope, res, JvPtr(o), Bin('+', T.u32, Convert(T.u32, int[0], 0), Const(T.u32, PREFETCH_AHEAD)))) : null);
 };
 
 // a store into a typed array of numbers, its type not known: what they do alike is made once, not in ten cases
@@ -6570,7 +6571,7 @@ const generateMember = (scope, decl, objValue = null) => {
           if (decl._prefetch) prefetchAhead(scope, res, ptr, Bin('+', T.u32, idx, Const(T.u32, PREFETCH_AHEAD)));
         },
         () => assign(scope, res, genericMemberGet()));
-      if (known === TYPES.array) markIndexed(scope, obj, prop, res);
+      if (known === TYPES.array) markIndexed(scope, obj, prop, res, null, false, decl._prefetch);
       return res;
     } ],
     [ [ TYPES.string, TYPES.bytestring ], () => builtinCall(scope, '__Porffor_string_get', [ obj, prop ]) ],
@@ -6597,7 +6598,6 @@ const generateMember = (scope, decl, objValue = null) => {
     const site = reuse(scope, icSlot(scope));
     const shared = () => assign(scope, res, Call(func.index, [ o, k, site ], func.retType));
     const t = reuse(scope, JvType(o));
-    // a Float32Array (a game's vertices, its matrices) inline after an array: anything else is a call
     const rest = !scope.loops ? shared : () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, Bin('|', T.i32, t, Const(T.i32, 0b10000000)), Const(T.i32, TYPES.bytestring)), JvIsNum(k)),
       () => assign(scope, res, builtinCall(scope, '__Porffor_string_get', [ o, k ])), shared);
     emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, t, Const(T.i32, TYPES.array)), JvIsNum(k)), () => {
@@ -6609,7 +6609,7 @@ const generateMember = (scope, decl, objValue = null) => {
       }, shared);
     }, () => emitIf(scope, Bin('&&', T.i32, Bin('==', T.i32, t, Const(T.i32, TYPES.float32array)), JvIsNum(k)),
       () => assign(scope, res, typedArrayGet(scope, o, k, TYPES.float32array)), rest));
-    markIndexed(scope, o, k, res, null, true);
+    markIndexed(scope, o, k, res, null, true, decl._prefetch);
     return res;
   }
   if (decl.computed) return typeSwitch(scope, prop, propertyKnown, {

@@ -20,9 +20,9 @@ export const markStores = node => { if (!off && node != null) stores.set(node, {
 
 const pure = x => (x[N_FX] & (FX.call | FX.writeLocal)) === 0;
 // node: the statement that reads element index (an i64) of o into res, or stores v there (and in res, when there is one).
-// twoWays: it is an if whose else does it for any o, only slower for an array
-export const markElement = (node, o, index, res, v = null, twoWays = false) => {
-  if (!noRooms && node != null && named(o) && pure(index) && (v == null || pure(v))) elements.set(node, { o, index, res, v, kind: '', twoWays });
+// twoWays: it is an if whose else does it for any o, only slower for an array. after: what follows an element read here
+export const markElement = (node, o, index, res, v = null, twoWays = false, after = null) => {
+  if (!noRooms && node != null && named(o) && pure(index) && (v == null || pure(v))) elements.set(node, { o, index, res, v, kind: '', twoWays, after });
 };
 // o: a typed array of that type; inRange(where its data is): the statements that do it for an index in range
 export const markTyped = (node, o, index, type, inRange) => {
@@ -205,7 +205,7 @@ export const shareReads = (func, body, ownCall) => {
         // what the quick way leaves of an array's is for the runtime: a hole, or an index out of range
         if (el.twoWays && was[was.length - 1][N_KIND] === K.If) was.splice(-1, 1, ...was[was.length - 1][N_C]);
         const quick = Call(el.v ? 'PORF_PUT' : 'PORF_GET', [ el.v ?? el.res, e.seen, e.room, el.index ], T.i32);
-        list.splice(i, 1, ...before, el.v && el.res ? If(quick, [ Assign(el.res, el.v) ], was) : If(Un('!', T.i32, quick), was));
+        list.splice(i, 1, ...before, el.v && el.res ? If(quick, [ Assign(el.res, el.v) ], was) : If(Un('!', T.i32, quick), was, el.after));
         i += before.length;
         continue;
       }

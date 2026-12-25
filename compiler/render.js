@@ -5823,7 +5823,8 @@ ${st}void porf_idle_sleep(f64 ms) {
 #define PORF_GET(v, at, n, i) ({ i32 q_ = 0; if (__builtin_expect(!!((u64)(i) < (u64)(n)), 1)) { \\
     const jsbits b_ = *(jsbits*)(MEM + (at) + ((u64)(i) << 3)); \\
     if (__builtin_expect(!!(b_ - 1 < JV_PATTERN - 1), 1)) { v = porf_box_num(porf_bits_to_f64(b_)); q_ = 1; } \\
-    else if (b_ != 0 && (b_ & JV_TYPE_MASK) != 0) { v = porf_unpack(b_); q_ = 1; } } q_; })
+    else if ((b_ & JV_TYPE_MASK) != 0) { q_ = 1; \\
+      if (b_ & (1ull << 42)) v = porf_unpack_bigint(b_); else v = (jsval){(f64)(u32)b_, (i32)((b_ >> 43) & 0xFF)}; } } q_; })
 #define PORF_PUT(v, at, n, i) ({ i32 q_ = 0; if (__builtin_expect(!!((u64)(i) < (u64)(n)), 1)) { const jsval w_ = (v); \\
     if (__builtin_expect(!!(porf_jv_is_num(w_) || !porf_gc_type_can_reference((i32)porf_jv_type(w_))), 1)) { \\
       *(jsbits*)(MEM + (at) + ((u64)(i) << 3)) = porf_arr_pack(w_); q_ = 1; } } q_; })
