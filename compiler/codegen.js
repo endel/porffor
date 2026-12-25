@@ -2345,7 +2345,7 @@ const buildDirectArgs = (scope, decl, func, userArgs, newTargetVal, thisVal, env
   let ui = 0;
   for (const p of func.params) {
     switch (p.name) {
-      case '#callee': out.push(materializeFunctionValue(scope, func, false)); break;
+      case '#callee': out.push(func === scope && scope.selfAware ? Local('#callee', T.jsval) : materializeFunctionValue(scope, func, false)); break;
       case '#env': out.push(JvPtr(envVal ?? currentClosureEnv(scope))); break;
       case '#newtarget': out.push(newTargetVal ?? valUndefined()); break;
       case '#this': out.push(coerceValue(thisVal ?? createThisArg(scope, decl), p.type)); break;
