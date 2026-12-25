@@ -2835,7 +2835,6 @@ static inline __attribute__((always_inline)) jsval porf_new_site(i32 cap, jsval 
     *(u16*)(MEM + o + 6) = (u16)c[2];
     *(u32*)(MEM + o + 8) = c[1];
     *(u32*)(MEM + o + 12) = o + 16u;
-    porf_gc_barrier(o, ${TYPES.object});
     const u32 at = porf_new_recent + ((o >> 4) & 127u) * 8u;
     *(u32*)(MEM + at) = o;
     *(u32*)(MEM + at + 4) = (u32)hint;
@@ -5693,6 +5692,7 @@ static inline u32 porf_jv_ptr(jsval v) { return (u32)v.val; }
 static inline jsval porf_box_num(f64 d) { return (jsval){d, ${TYPES.number}}; }
 // rereads.js: a call that may change what was read before it; a value kept for the reads after it
 #define PORF_DROP(sure, ...) (sure = 0, __VA_ARGS__)
+#define PORF_LIKELY(x) __builtin_expect(!!(x), 1)
 #define PORF_KEEP(seen, ...) (seen = __VA_ARGS__)
 #define PORF_THEN(to, value, ...) (to = value, __VA_ARGS__)
 ${process.env.PORF_REREADS_CHECK ? `static jsval porf_reread_same(i32 sure, jsval seen, jsval now) {

@@ -7131,7 +7131,7 @@ const generateClass = (scope, decl) => {
 
   // the constructor must be invoked via `new`; field initialisers run after super() in a
   // subclass (at the marker generateCall left), else at the top of the body
-  const guard = collect(func, () => emitIf(func, Un('!', T.i32, JvTruthy(Local('#newtarget', T.jsval))),
+  const guard = collect(func, () => emitIf(func, Bin('==', T.i32, JvType(Local('#newtarget', T.jsval)), Const(T.i32, TYPES.undefined)),
     () => internalThrow(func, 'TypeError', `Class constructor ${unhackName(name)} requires 'new'`)));
   const inits = fieldInits.flatMap(x => collect(func, x));
   if (!spliceClassFieldInits(func.body, inits)) func.body.unshift(...inits);
@@ -8184,80 +8184,69 @@ const generateBlock = (scope, decl) => {
   return scope.inEval ? completion(scope) : valUndefined();
 };
 
-// this.a = x; this.b = 1; ...: a constructor's run of field adds of params and literals (no side effects, so all
-// values can be read first), as many as 16
+// this.a = x; this.b = []; ...: a constructor's run of field adds whose values run no code and read nothing the adds
+// change, so that all can be made first. As many as fill a group of eight slots, for one that begins a group
 const thisAddRun = (scope, body, i) => {
   if (globalThis.precompile || process.env.PORF_NO_ADD_RUN || process.env.PORF_NO_ADD_INLINE) return 0;
   // a method's run stores keys its object has (Vector3's set): not adds
   if (!Prefs.ic || runsOnce(scope) || !scope.constr) return 0;
+  const quiet = r => {
+    if (r === null) return false;
+    if (r.type === 'Identifier') {
+      const v = r._resolvedVariable;
+      return v ? !!v.node?._param && !r._tdz && !r._withs && !v.loopBody : r.name === 'undefined' && !r._withs;
+    }
+    if (r.type === 'Literal') return !r.regex;
+    if (r.type === 'UnaryExpression') return r.operator === '-' && r.argument.type === 'Literal' && typeof r.argument.value === 'number';
+    return r.type === 'ArrayExpression' && r.elements.every(quiet);
+  };
   const keys = new Set();
   let n = 0;
-  for (; i + n < body.length && n < 16; n++) {
+  for (; i + n < body.length && n < 8; n++) {
     const e = body[i + n].type === 'ExpressionStatement' ? body[i + n].expression : null;
     if (e?.type !== 'AssignmentExpression' || e.operator !== '=') break;
-    const l = e.left, r = e.right;
+    const l = e.left;
     if (l.type !== 'MemberExpression' || l.computed || l.optional || l.object.type !== 'ThisExpression' || l.property.type !== 'Identifier') break;
-    if (keys.has(l.property.name) || l.property.name === '__proto__') break;
-    const v = r.type === 'Identifier' ? r._resolvedVariable : null;
-    const simple = (r.type === 'Literal' && !r.regex && r.bigint == null) ||
-      (v && v.node?._param && !r._tdz && !r._withs && !v.loopBody);
-    if (!simple) break;
+    if (keys.has(l.property.name) || l.property.name === '__proto__' || !quiet(e.right)) break;
     keys.add(l.property.name);
   }
   return n;
 };
 
-// the run in one go, through sites of its own whose adds (slot + 16: the shape before, after, the epoch) chain from
-// the object's shape: one check, the stores, the size and the last shape. A miss on an object stores each through
-// set_ic, which teaches the sites (the first few times); anything else runs the statements as they are
 const genThisAdds = (scope, run) => {
   const o = reuse(scope, coerceValue(generate(scope, { type: 'ThisExpression' }), T.jsval));
   const vals = run.map(x => reuse(scope, coerceValue(generate(scope, x.expression.right), T.jsval)));
-  const sites = run.map(() => icSite(scope, 0).slot);
-  const ptr = reuse(scope, Select(Bin('==', T.i32, JvType(o), Const(T.i32, TYPES.object)), JvPtr(o), Const(T.u32, 0)));
-  const shape = reuse(scope, Select(Bin('!=', T.u32, ptr, Const(T.u32, 0)), Load('u16', ptr, 6), Const(T.u32, 0)));
-  const size = reuse(scope, Select(Bin('!=', T.u32, ptr, Const(T.u32, 0)), Load('u16', ptr, 0), Const(T.u32, 0)));
-  const and = (a, b) => Bin('&&', T.i32, a, b);
-  const proto = Load('u32', ptr, 8);
-  // the first site's shape first: a run that does not chain leaves at once
-  let ok = and(and(Bin('!=', T.u32, ptr, Const(T.u32, 0)), Bin('!=', T.u32, shape, Const(T.u32, 0))), Bin('==', T.u32, Load('u32', sites[0], 16), shape));
-  let prev = Load('u32', sites[0], 20);
-  for (let k = 1; k < sites.length; k++) {
-    ok = and(ok, Bin('==', T.u32, Load('u32', sites[k], 16), prev));
-    prev = Load('u32', sites[k], 20);
-  }
-  for (const s of sites) ok = and(ok, Bin('==', T.i32, Load('i32', s, 24), builtinGlobal('icEpoch', T.i32)));
-  ok = and(ok, and(and(Bin('==', T.i32, Load('u8', ptr, 4), Const(T.i32, 0)), Bin('<=', T.u32, Bin('+', T.u32, size, Const(T.u32, run.length)), Load('u16', ptr, 2))),
-    Bin('||', T.i32, Bin('==', T.u32, proto, Const(T.u32, 0)), Bin('!=', T.i32, Bin('&', T.i32, Load('u8', proto, 4), Const(T.i32, 16)), Const(T.i32, 0)))));
+  const n = run.length, u32 = x => Const(T.u32, x), keys = run.map(x => x.expression.left.property.name);
+  // see __Porffor_object_addsLearn
+  const table = reuse(scope, DataRef(dataSeg(unitOf(scope), null, [ ...new Array(64).fill(0xff), ...new Array(8).fill(0) ])));
+  const ptr = reuse(scope, Select(Bin('==', T.i32, JvType(o), Const(T.i32, TYPES.object)), JvPtr(o), u32(0)));
+  const epoch = builtinGlobal('icEpoch', T.i32);
+  const head = reuse(scope, Load('u32', ptr, 4));
+  const e = reuse(scope, Bin('+', T.u32, table, Bin('&', T.u32, Bin('>>', T.u32, head, u32(12)), u32(48))));
+  const known = Bin('&&', T.i32, Bin('&&', T.i32, Bin('==', T.u32, Load('u32', e, 0), head), Bin('==', T.i32, Load('i32', e, 4), epoch)),
+    Bin('<=', T.u32, Load('u16', e, 10), Load('u16', ptr, 2)));
   const fused = collect(scope, () => {
     const values = reuse(scope, Load('u32', ptr, 12));
-    for (let k = 0; k < vals.length; k++) {
-      const at = Bin('+', T.u32, size, Const(T.u32, k));
-      const at8 = Bin('<<', T.u32, Bin('>>', T.u32, at, Const(T.u32, 3)), Const(T.u32, 3));
-      stmt(scope, Store('f64', Bin('+', T.u32, Bin('+', T.u32, values, Bin('*', T.u32, at, Const(T.u32, 8))), at8), 8, JvNum(vals[k])));
-      stmt(scope, Store('u8', Bin('+', T.u32, Bin('+', T.u32, values, at), Bin('<<', T.u32, at8, Const(T.u32, 3))), 0, JvType(vals[k])));
-    }
-    stmt(scope, Store('u16', ptr, 0, Bin('+', T.u32, size, Const(T.u32, run.length))));
-    stmt(scope, Store('u16', ptr, 6, Load('u32', sites.at(-1), 20)));
-    for (const v of vals) stmt(scope, If(canReferenceCheck(scope, v), [ GcBarrier(JvPtr(o), Const(T.i32, TYPES.object)) ]));
+    const at = reuse(scope, Bin('+', T.u32, values, Load('u16', e, 12))), types = reuse(scope, Bin('+', T.u32, values, Load('u16', e, 14)));
+    for (let k = 0; k < n; k++) stmt(scope, Store('f64', at, k * 8, JvNum(vals[k])));
+    // the types in one store, or two
+    for (let k = 0; k < n; k += 4) stmt(scope, Store(n === 2 ? 'u16' : 'u32', types, k, vals.slice(k, k + 4)
+      .map((v, j) => Bin('<<', T.u32, Convert(T.u32, JvType(v), 0), u32(j * 8))).reduce((a, b) => Bin('|', T.u32, a, b))));
+    stmt(scope, Store('u16', ptr, 0, Load('u16', e, 10)));
+    stmt(scope, Store('u16', ptr, 6, Load('u16', e, 8)));
+    const refs = vals.map(v => Bin('>', T.u32, Convert(T.u32, JvType(v), 0), u32(TYPES.boolean))).reduce((a, b) => Bin('||', T.i32, a, b));
+    stmt(scope, If(refs, [ GcBarrier(JvPtr(o), Const(T.i32, TYPES.object), 1) ]));
   });
-  const taught = collect(scope, () => {
-    for (let k = 0; k < run.length; k++) {
-      const key = generate(scope, { type: 'Literal', value: run[k].expression.left.property.name });
-      exprStmt(scope, builtinCall(scope, '__Porffor_object_set_ic', [ o, JvPtr(key), vals[k], sites[k], Const(T.i32, scope.strict ? 1 : 0) ]));
-    }
+  const other = collect(scope, () => {
+    // a few times an epoch only: a run storing keys the object has is never learnt
+    stmt(scope, If(Bin('||', T.i32, Bin('!=', T.i32, Load('i32', table, 68), epoch), Bin('<', T.u32, Load('u32', table, 64), u32(8))),
+      collect(scope, () => exprStmt(scope, builtinCall(scope, '__Porffor_object_addsLearn', [ o,
+        generate(scope, { type: 'ArrayExpression', elements: keys.map(k => ({ type: 'Literal', value: k })) }), table ])))));
+    const func = sharedFunc(`((o, ${keys.map((_, k) => 'v' + k)}) => { ${keys.map((k, i) => `o.${k} = v${i};`).join(' ')} })`, !!scope.strict);
+    exprStmt(scope, Call(func.index, [ o, ...vals ], func.retType));
   });
-  const each = collect(scope, () => { for (const x of run) genStmt(scope, x); });
-  // taught a few times an epoch only: a run storing keys the object has (Vector3's set) never chains, and each
-  // store's own cache holds them. A new epoch (a prototype changed) makes the sites' adds stale: taught again
-  const tries = icSite(scope, 0).slot;
-  const epoch = builtinGlobal('icEpoch', T.i32);
-  const teach = Bin('&&', T.i32, Bin('!=', T.u32, ptr, Const(T.u32, 0)),
-    Bin('||', T.i32, Bin('!=', T.i32, Load('i32', tries, 4), epoch), Bin('<', T.u32, Load('u32', tries, 0), Const(T.u32, 4))));
-  const made = If(ok, fused, [ If(teach, [
-    If(Bin('!=', T.i32, Load('i32', tries, 4), epoch), [ Store('i32', tries, 4, epoch), Store('u32', tries, 0, Const(T.u32, 0)) ]),
-    Store('u32', tries, 0, Bin('+', T.u32, Load('u32', tries, 0), Const(T.u32, 1))), ...taught ], each) ]);
-  if (!globalThis.precompile) markStores(made);
+  const made = If(Call('PORF_LIKELY', [ known ], T.i32), fused, other);
+  markStores(made);
   stmt(scope, made);
 };
 

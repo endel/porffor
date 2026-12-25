@@ -3033,6 +3033,49 @@ export const __Porffor_object_set_ic = (_obj: any, key: i32, value: any, slot: i
   return __Porffor_object_set_icMiss(_obj, k, value, __Porffor_object_icHash(k, slot), slot, strict);
 };
 
+// A constructor's run of field adds as one step: what adding keys to an object like _obj does, learnt before they are
+// stored. table: four entries [flags (none), prototype's type and shape it begins with, epoch, shape and size after,
+// where the first value and type go], picked by the shape, then the tries in an epoch, and that epoch. In one group of
+// eight slots only, and only when no prototype has any of the keys
+export const __Porffor_object_addsLearn = (_obj: any, keys: any[], table: i32): void => {
+  if (Porffor.type(_obj) != Porffor.TYPES.object) return;
+  if (Porffor.IR.ptr(_obj) == 0) return;
+  if (Porffor.IR.loadI32(table, 68) != icEpoch) {
+    Porffor.IR.storeI32(table, 68, icEpoch);
+    Porffor.IR.storeI32(table, 64, 0);
+  }
+  Porffor.IR.storeI32(table, 64, Porffor.IR.loadI32(table, 64) + 1);
+
+  const n: i32 = keys.length;
+  const size: i32 = Porffor.IR.loadU16(_obj, 0);
+  let shape: i32 = Porffor.IR.loadU16(_obj, 6);
+  // the types are stored four at a time
+  let room: i32 = 2;
+  if (n > 2) room = 4;
+  if (n > 4) room = 8;
+  if (Porffor.fastOr(shape == 0, Porffor.IR.loadU8(_obj, 4) != 0, (size & 7) + room > 8, size > 200)) return;
+
+  for (let i: i32 = 0; i < n; i++) {
+    const key: any = keys[i];
+    const hash: i32 = __Porffor_object_hash(key);
+    if (__Porffor_object_shapeFind(shape, hash) != 0) return;
+    if (__Porffor_object_chainHasKey(_obj, key, hash)) return;
+    shape = __Porffor_object_shapeTransition(shape, key, hash, 0b1110);
+    if (shape == 0) return;
+  }
+  if (!__Porffor_object_icFlagChain(_obj)) return;
+
+  const head: i32 = Porffor.IR.loadI32(_obj, 4);
+  const group: i32 = size & ~7;
+  const e: i32 = table + ((head >> 12) & 48);
+  Porffor.IR.storeI32(e, 0, head);
+  Porffor.IR.storeI32(e, 4, icEpoch);
+  Porffor.IR.storeU16(e, 8, shape);
+  Porffor.IR.storeU16(e, 10, size + n);
+  Porffor.IR.storeU16(e, 12, 8 + size * 8 + group);
+  Porffor.IR.storeU16(e, 14, size + group * 8);
+};
+
 // site's key hash, cached past its entries (0: not yet)
 export const __Porffor_object_icHash = (key: any, slot: i32): i32 => {
   let hash: i32 = Porffor.IR.loadI32(slot, 80);
