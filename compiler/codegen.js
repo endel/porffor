@@ -699,7 +699,7 @@ const generate = (scope, decl, name = undefined, valueUnused = false) => {
       return generateIf(scope, decl);
 
     case 'ForStatement':
-      return inLoop(scope, () => genLoop(scope, decl, 'for'), inductionOf(decl));
+      return inLoop(scope, () => genFloatLoop(scope, decl) ?? genLoop(scope, decl, 'for'), inductionOf(decl));
 
     case 'WhileStatement':
       return inLoop(scope, () => genLoop(scope, decl, 'while'));
@@ -1910,6 +1910,7 @@ const generateLogicExp = (scope, decl, valueUnused = false) => {
 };
 
 const getInferred = (scope, name, global = false) => {
+  if (!global && scope.loopTypes?.has(name)) return scope.loopTypes.get(name);
   const isConst = getVarMetadata(scope, name, global)?.kind === 'const';
   if (global) {
     if (name in globalInfer && (isConst || inferLoopPrev.length === 0)) return globalInfer[name];
@@ -4950,6 +4951,67 @@ const genLoop = (scope, decl, type) => {
   inferLoopEnd(scope);
   depth.pop();
   stmt(scope, Loop(testInBody ? null : cond, updateInClause ? (updateStmts[0] ?? null) : null, body, L));
+  return valUndefined();
+};
+
+// A small loop that counts through values of unknown type, all of them only used as lists of numbers and none assigned
+// there, is made twice: for Float32Arrays (a game's particles), whose data and length it then holds, and for anything
+// else (PORF_NO_FLOAT_LOOPS)
+let namesFloat32 = false;
+const FLOAT_LOOP_NOT = new Set([ 'ForStatement', 'WhileStatement', 'DoWhileStatement', 'ForOfStatement', 'ForInStatement', 'ClassDeclaration', 'ClassExpression', 'TryStatement', 'WithStatement', 'LabeledStatement', 'SwitchStatement',
+  'YieldExpression', 'AwaitExpression', 'TaggedTemplateExpression', 'ImportExpression' ]);
+const NUMBER_OPERATORS = new Set([ '+', '-', '*', '/', '%', '**', '<', '<=', '>', '>=', '&', '|', '^', '<<', '>>', '>>>' ]);
+const float32Names = (scope, decl) => {
+  const lists = new Map(), objects = new Set(), taken = new Map();
+  let left = 200;
+  const isNumber = x => x.type === 'Literal' ? typeof x.value === 'number' : x.type === 'UnaryExpression' ? x.operator === '-' || x.operator === '+' || x.operator === '~'
+    : x.type === 'BinaryExpression' ? NUMBER_OPERATORS.has(x.operator) && x.operator[0] !== '<' && x.operator[0] !== '>' || x.operator === '<<' || x.operator.startsWith('>>')
+    : getNodeType(scope, x) === TYPES.number;
+  const walk = (x, up, key) => {
+    if (x == null || typeof x !== 'object') return true;
+    if (Array.isArray(x)) return x.every(y => walk(y, up, key));
+    if (--left < 0 || FLOAT_LOOP_NOT.has(x.type) || isFuncType(x.type)) return false;
+    if (x.type === 'MemberExpression' && x.object.type === 'Identifier') {
+      if (!x.computed) objects.add(x.object.name);
+      else {
+        const o = x.object;
+        // read or stored as a number, or not known to be
+        const number = up.type === 'BinaryExpression' ? NUMBER_OPERATORS.has(up.operator) : up.type === 'UnaryExpression' || up.type === 'UpdateExpression' ? true
+          : up.type === 'AssignmentExpression' && key === 'left' ? up.operator !== '=' && NUMBER_OPERATORS.has(up.operator.slice(0, -1)) || up.operator === '=' && isNumber(up.right) : false;
+        if (up.type === 'VariableDeclarator' && up.id.type === 'Identifier') taken.set(up.id.name, o.name);
+        if (up.type === 'MemberExpression' && key === 'object' || up.type === 'CallExpression' && key === 'callee') objects.add('[' + o.name);
+        const e = lists.get(o.name) ?? { o, numbers: 0 };
+        if (number) e.numbers++;
+        lists.set(o.name, e);
+        return walk(x.property, x, 'property');
+      }
+      return true;
+    }
+    for (const k in x) if (k[0] !== '_' && !walk(x[k], x, k)) return false;
+    return true;
+  };
+  if (!walk(decl.test, decl, 'test') || !walk(decl.update, decl, 'update') || !walk(decl.body, decl, 'body')) return null;
+  const written = [ writtenVars(decl.test), writtenVars(decl.update), writtenVars(decl.body) ];
+  const names = [];
+  for (const [ name, { o, numbers } ] of lists) {
+    if (getNodeType(scope, o) != null) continue;
+    // an element that is no number: no Float32Array either
+    if (objects.has('[' + name) || [ ...taken ].some(([ x, from ]) => from === name && objects.has(x))) return null;
+    const plain = scope.locals[name]?.type === T.jsval && !o._closureFunc && !scope.closureOwnLocals?.[name] && !o._tdz && !o._tdzCheck && !o._withs && !written.some(x => x?.has(name));
+    if (plain && numbers > 0) names.push(name);
+  }
+  return names.length > 0 && names.length <= 6 ? names : null;
+};
+const genFloatLoop = (scope, decl) => {
+  if (globalThis.precompile || !namesFloat32 || Prefs.d || !decl.test || pendingLabels.length > 0 || scope.loopTypes || process.env.PORF_NO_FLOAT_LOOPS) return null;
+  if (decl.init) genStmt(scope, decl.init);
+  const loop = { ...decl, init: null }, names = float32Names(scope, loop);
+  if (names === null) return genLoop(scope, loop, 'for');
+  typeUsed(scope, TYPES.float32array);
+  emitIf(scope, names.map(x => Bin('==', T.i32, JvType(local(scope, x, T.jsval)), Const(T.i32, TYPES.float32array))).reduce((a, b) => Bin('&&', T.i32, a, b)), () => {
+    scope.loopTypes = new Map(names.map(x => [ x, TYPES.float32array ]));
+    try { genLoop(scope, loop, 'for'); } finally { scope.loopTypes = null; }
+  }, () => genLoop(scope, loop, 'for'));
   return valUndefined();
 };
 
@@ -8544,6 +8606,7 @@ export default (program, opts = {}) => {
     const unit = x => x._unit ?? x._hoistedUnit ?? '', units = new Set(program.body.filter(usesBigInt).map(unit));
     for (const x of program.body) x._numbersOnly = Prefs.bigintByUnit && !units.has(unit(x)) || Prefs.bigintByFunction && x.type === 'FunctionDeclaration' && !usesBigInt(x);
   }
+  namesFloat32 = !globalThis.precompile && find(program, x => x.type === 'Identifier' && x.name === 'Float32Array').length > 0;
   if (Prefs.closures) program = semantic(program);
   // module classes are declared before their unit runs, their hidden bindings with them
   for (const x of program.body) if (x._unit != null && x._home && x.type === 'ClassDeclaration') {
