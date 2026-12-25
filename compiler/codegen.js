@@ -2598,7 +2598,7 @@ const generateCall = (scope, decl, valueUnused = false) => {
             () => assign(scope, res, coerceValue(generate(scope, builtinCallNode), T.jsval)));
           return res;
         };
-        let call = (owner === 'RegExp' || owner === 'TypedArray' || owner === 'Map' || owner === 'Set' || owner === 'Function' || owner === 'Porffor_Generator' || owner === 'Porffor_AsyncGenerator') && shadowable ? shadowed : () => generate(scope, builtinCallNode);
+        let call = (owner === 'RegExp' || owner === 'TypedArray' || owner === 'Map' || owner === 'Set' || owner === 'WeakMap' || owner === 'WeakSet' || owner === 'Function' || owner === 'Porffor_Generator' || owner === 'Porffor_AsyncGenerator') && shadowable ? shadowed : () => generate(scope, builtinCallNode);
         // arr.push(x), arr.pop() on an array with no own properties: in place (PORF_NO_PUSH_INLINE)
         const inPlace = !globalThis.precompile && !process.env.PORF_NO_PUSH_INLINE && !decl.optional && !args.some(a => a?.type === 'SpreadElement') &&
           ((x === '__Array_prototype_push' && args.length === 1) || (x === '__Array_prototype_pop' && args.length === 0)) ? (slow => () => {
