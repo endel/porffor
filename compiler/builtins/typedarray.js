@@ -237,7 +237,14 @@ export const __Porffor_typedArray_init = (ta: any, arg: any, byteOffset: any, le
     }
   } else if (Porffor.type(src) != Porffor.TYPES.undefined) {
     const big: boolean = __Porffor_typedArray_isBig(t);
-    for (let i: i32 = 0; i < len; i++) {
+    // an array's leading numbers, without asking each one's type and ta's
+    let from: i32 = 0;
+    if (Porffor.type(src) == Porffor.TYPES.array) {
+      const sp: i32 = Porffor.IR.ptr(src);
+      const dp: i32 = bufferPtr + 8;
+      Porffor.c\`\${from} = porf_ta_numbers(\${dp}, \${t}, \${sp}, \${len});\`;
+    }
+    for (let i: i32 = from; i < len; i++) {
       const v: any = (src as any[])[i];
       ta[i] = Porffor.fastAnd(Porffor.type(v) == Porffor.TYPES.number, !big) ? v : __Porffor_typedArray_coerce(t, v);
     }

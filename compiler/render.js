@@ -5215,6 +5215,33 @@ static inline jsval porf_unpack(jsbits b) {
   if (b & (1ull << 42)) return porf_unpack_bigint(b);
   return (jsval){(f64)(u32)b, (i32)((b >> 43) & 0xFF)};
 }
+// a typed array's data (at dp) from an array's elements, up to the first that is no number, or for the integer kinds is
+// past an int32; how many were copied
+static i32 porf_ta_numbers(i32 dp, i32 type, i32 arr, i32 len) {
+  const u32 cap = *(u32*)(MEM + (u32)arr + 8);
+  const jsbits* s = (const jsbits*)(MEM + *(u32*)(MEM + (u32)arr + 4));
+  const i32 n = (u32)len < cap ? len : (i32)cap;
+  i32 i = 0;
+#define PORF_TA_NUMBERS(CT, FITS, V) { \\
+    CT* d = (CT*)(MEM + (u32)dp); \\
+    for (; i < n; i++) { \\
+      if (s[i] == 0) break; \\
+      const jsval v = porf_unpack(s[i]); \\
+      if (v.type != ${TYPES.number} || !(FITS)) break; \\
+      d[i] = (CT)(V); \\
+    } \\
+    break; \\
+  }
+#define PORF_TA_INTS(CT) PORF_TA_NUMBERS(CT, v.val > -2147483649.0 && v.val < 2147483648.0, (i32)v.val)
+  switch (type) {
+    case ${TYPES.float32array}: PORF_TA_NUMBERS(float, 1, v.val)
+    case ${TYPES.float64array}: PORF_TA_NUMBERS(f64, 1, v.val)
+    case ${TYPES.uint8array}: case ${TYPES.int8array}: PORF_TA_INTS(uint8_t)
+    case ${TYPES.uint16array}: case ${TYPES.int16array}: PORF_TA_INTS(u16)
+    case ${TYPES.uint32array}: case ${TYPES.int32array}: PORF_TA_INTS(u32)
+  }
+  return i;
+}
 
 static u32* porf_promise_job_queue = NULL;
 // async context (AsyncLocalStorage) a promise job runs with, captured when its reaction is made
