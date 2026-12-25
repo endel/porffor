@@ -1,5 +1,8 @@
 import parse from './parse.js';
 import { TYPES } from './types.js';
+import { literalObject } from './modules.js';
+
+const BOOL_BINOPS = new Set([ '==', '===', '!=', '!==', '>', '>=', '<', '<=', 'instanceof', 'in' ]);
 
 const varId = name => {
   const lastFunc = scopes[scopes.lastFuncs.at(-1)];
@@ -83,8 +86,28 @@ const resolveVariable = (name, below = scopes.length) => {
   }
 };
 
+// const x = { k: literal, ... }: keys to literals
+const constObjectKeys = variable => {
+  const node = variable.node;
+  if (node._constObj !== undefined) return node._constObj;
+  const init = variable.kind === 'const' && node._declarator?.id === node ? node._declarator.init : null;
+  if (!literalObject(init)) return node._constObj = null;
+  const out = new Map();
+  for (const p of init.properties) out.set(p.key.name ?? p.key.value, p.value);
+  return node._constObj = out;
+};
+
 const markWrite = node => {
   if (!node || typeof node !== 'object') return;
+
+  // written keys cannot fold
+  if (node.type === 'MemberExpression') {
+    if (node.object.type === 'Identifier') {
+      const variable = node.object._resolvedVariable ?? resolveVariable(node.object.name);
+      if (variable) variable.node._objEscapes = true;
+    }
+    return;
+  }
 
   if (node.type === 'Identifier') {
     const variable = node._resolvedVariable ?? node._variable ?? resolveVariable(node.name);
@@ -244,7 +267,7 @@ const storageExpressionType = node => {
   if (node.type === 'UpdateExpression') return TYPES.number;
 
   if (node.type === 'BinaryExpression' || node.type === 'LogicalExpression') {
-    if (['==', '===', '!=', '!==', '>', '>=', '<', '<=', 'instanceof', 'in'].includes(node.operator)) return TYPES.boolean;
+    if (BOOL_BINOPS.has(node.operator)) return TYPES.boolean;
     if (node.type === 'LogicalExpression') return null;
 
     const l = storageExpressionType(node.left), r = storageExpressionType(node.right);
@@ -259,7 +282,7 @@ const storageExpressionType = node => {
   if (node.type === 'AssignmentExpression') {
     const op = node.operator.slice(0, -1) || '=';
     return op === '=' ? storageExpressionType(node.right) : storageExpressionType({
-      type: ['||', '&&', '??'].includes(op) ? 'LogicalExpression' : 'BinaryExpression',
+      type: op === '||' || op === '&&' || op === '??' ? 'LogicalExpression' : 'BinaryExpression',
       left: node.left,
       right: node.right,
       operator: op
@@ -864,17 +887,23 @@ const annotate = (node, parent = null, key = null) => {
       }
       break;
 
+    case 'UnaryExpression':
+      if (node.operator === 'delete' && node.argument.type === 'MemberExpression') markWrite(node.argument);
+      break;
+
     case 'UpdateExpression':
       markWrite(node.argument);
       recordStorageWrite(node.argument, node);
       break;
 
-    case 'BinaryExpression':
-      if (['==', '===', '!=', '!=='].includes(node.operator)) {
+    case 'BinaryExpression': {
+      const op = node.operator;
+      if (op === '==' || op === '===' || op === '!=' || op === '!==') {
         const target = undefinedCheckTarget(node.left, node.right);
         if (target) markMaybeUndefinedStorage(target);
       }
       break;
+    }
 
     case 'Identifier':
       if (node._binding) break;
@@ -883,7 +912,7 @@ const annotate = (node, parent = null, key = null) => {
       const currentFunc = scopes[scopes.lastFuncs.at(-1)];
       let variable = resolveVariable(name);
       // unbound builtin namespaces (Math, Map) are the object hack's
-      if (!variable && semantic.objectHackers.includes(name)) break;
+      if (!variable && (semantic.objectHackersSet ? semantic.objectHackersSet.has(name) : semantic.objectHackers.includes(name))) break;
       // params do not see the body's vars
       if (variable?.kind === 'var' && !variable.inParams && variable.scope === paramTdz?.func) variable = resolveVariable(name, scopes.indexOf(variable.scope));
       // objectHack's __Object_member names are builtin member reads, not with lookups
@@ -904,6 +933,10 @@ const annotate = (node, parent = null, key = null) => {
             (beforeInit || scopes[scopes.lastFuncs[1]].type === 'FunctionDeclaration')) node._tdzCheck = variable.node._tdzCheck = true;
         }
         variable.node._refs = (variable.node._refs ?? 0) + 1;
+        // anything but a plain read of an own key stops folding
+        if (!variable.node._objEscapes && variable.kind === 'const' && !(parent?.type === 'VariableDeclarator' && key === 'id') && constObjectKeys(variable) &&
+          !(parent?.type === 'MemberExpression' && key === 'object' && !parent.computed && parent.property.type === 'Identifier' && !node._withs && variable.node._constObj.has(parent.property.name)))
+          variable.node._objEscapes = true;
         if (boxRefs !== null && (variable.loopBody ??= variable.kind !== 'var' && !!(variable.node._declarator || variable.node.decorators?.length) && !isLoopScope(variable.scope) && bindingHasLoopScope(variable)))
           (variable.refs ??= []).push([ node, parent, key ]);
         // reads from other funcs or before the dominating init can see undefined
@@ -1211,7 +1244,7 @@ const annotate = (node, parent = null, key = null) => {
 
 const evalVarNames = (node, out = [], top = true) => {
   if (!node || typeof node !== 'object') return out;
-  if (Array.isArray(node)) { for (const x of node) evalVarNames(x, out, top); return out; }
+  if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) evalVarNames(node[i], out, top); return out; }
   if (node.type === 'FunctionDeclaration') { if (top && node.id) out.push(node.id.name); return out; }
   if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' || node.type === 'ClassDeclaration' || node.type === 'ClassExpression') return out;
   if (node.type === 'VariableDeclaration' && node.kind === 'var') {
@@ -1262,7 +1295,7 @@ const isStrictBlock = body => {
 };
 const refsName = (node, name) => {
   if (!node || typeof node !== 'object') return false;
-  if (Array.isArray(node)) return node.some(x => refsName(x, name));
+  if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) if (refsName(node[i], name)) return true; return false; }
   if (node.type === 'Identifier') return node.name === name;
   for (const key in node) {
     if (key === 'start' || key === 'end' || key[0] === '_') continue;
@@ -1274,14 +1307,14 @@ const refsName = (node, name) => {
 // the inner name of a class expression is immutable, a declaration's is not
 const writesName = (node, name) => {
   if (!node || typeof node !== 'object') return false;
-  if (Array.isArray(node)) return node.some(x => writesName(x, name));
+  if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) if (writesName(node[i], name)) return true; return false; }
   if ((node.type === 'AssignmentExpression' ? node.left : node.type === 'UpdateExpression' ? node.argument : null)?.name === name) return true;
   for (const key in node) if (key !== 'start' && key !== 'end' && key[0] !== '_' && writesName(node[key], name)) return true;
   return false;
 };
 const suspends = node => {
   if (!node || typeof node !== 'object') return false;
-  if (Array.isArray(node)) return node.some(suspends);
+  if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) if (suspends(node[i])) return true; return false; }
   if (node.type === 'AwaitExpression' || node.type === 'YieldExpression') return true;
   if (node.type?.includes('Function')) return false;
   for (const key in node) if (key !== 'start' && key !== 'end' && key[0] !== '_' && suspends(node[key])) return true;
@@ -1289,7 +1322,7 @@ const suspends = node => {
 };
 const renameRefs = (node, from, to) => {
   if (!node || typeof node !== 'object') return;
-  if (Array.isArray(node)) return node.forEach(x => renameRefs(x, from, to));
+  if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) renameRefs(node[i], from, to); return; }
   if (node.type === 'Identifier' && node.name === from) node.name = to;
   for (const key in node) {
     if (key === 'start' || key === 'end' || key[0] === '_') continue;
@@ -1300,8 +1333,18 @@ const renameRefs = (node, from, to) => {
 // a self-referencing class expression becomes a class declaration in an arrow, so its name is an ordinary binding
 const declareSelfNamedClasses = node => {
   if (!node || typeof node !== 'object') return node;
-  if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) node[i] = declareSelfNamedClasses(node[i]); return node; }
-  for (const key in node) if (key !== 'start' && key !== 'end' && key[0] !== '_') node[key] = declareSelfNamedClasses(node[key]);
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) {
+      const v = node[i], out = declareSelfNamedClasses(v);
+      if (out !== v) node[i] = out;
+    }
+    return node;
+  }
+  for (const key in node) {
+    if (key[0] === '_' || key === 'start' || key === 'end') continue;
+    const v = node[key], out = declareSelfNamedClasses(v);
+    if (out !== v) node[key] = out;
+  }
   if (node.type !== 'ClassExpression' || !node.id || !refsName(node.body, node.id.name) || writesName([ node.superClass, node.body ], node.id.name) ||
     suspends(node.superClass) || suspends(node.body.body.filter(x => x.computed).map(x => x.key))) return node;
   // linked module bindings (X#m...) name the outer binding too, so the inner one gets its own

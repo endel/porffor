@@ -77,7 +77,7 @@ export const __Function_prototype_bind = function (this: Function, thisArg: any,
     return Porffor.call(target, args.concat(callArgs), null, new.target === bound ? target : new.target);
   } : args.length == 0 && (__Porffor_funcLut_flags(target) & 0b100000) != 0
     // a fixed-arity target: a register call, no argument array
-    ? (a0: any, a1: any, a2: any, a3: any, a4: any, a5: any) => Porffor.callThis(target, thisArg, a0, a1, a2, a3, a4, a5)
+    ? (a0: any, a1: any, a2: any, a3: any) => Porffor.callThis(target, thisArg, a0, a1, a2, a3)
     : args.length == 0 ? (...callArgs: any[]) => Porffor.call(target, callArgs, thisArg, undefined)
     // (nothing bound but `this`, as `callback.bind(this)`: the call's own arguments, not a copy)
     : (...callArgs: any[]) => Porffor.call(target, args.concat(callArgs), thisArg, undefined);

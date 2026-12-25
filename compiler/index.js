@@ -1,11 +1,12 @@
 import parse from './parse.js';
 import codegen from './codegen.js';
-import render from './render.js';
+import render, { STREAM_FUNCS } from './render.js';
 import { hashId } from './modules.js';
 import './prefs.js';
 
 const fs = (typeof process?.version !== 'undefined' ? (await import('node:fs')) : undefined);
-const { execSync, spawnSync } = (typeof process?.version !== 'undefined' ? (await import('node:child_process')) : {});
+const path = (typeof process?.version !== 'undefined' ? (await import('node:path')).default : undefined);
+const { execSync, spawnSync, spawn } = (typeof process?.version !== 'undefined' ? (await import('node:child_process')) : {});
 const uwebsockets = (typeof process?.version !== 'undefined' ? (await import('./uwebsockets.js')) : undefined);
 const ada = (typeof process?.version !== 'undefined' ? (await import('./ada.js')) : undefined);
 
@@ -89,7 +90,8 @@ export default (code, module = Prefs.module, opts = {}) => {
 
   if (logProgress) progressStart('parsing...');
   const t0 = performance.now();
-  const program = parse(code, opts);
+  let program = parse(code, opts);
+  code = null;
   if (logProgress) progressDone('parsed', t0);
 
   // --parse-only: stop after parsing
@@ -97,7 +99,8 @@ export default (code, module = Prefs.module, opts = {}) => {
 
   if (logProgress) progressStart('generating IR...');
   const t1 = performance.now();
-  const cg = codegen(program);
+  let cg = codegen(program);
+  program = null;
 
   if (logProgress) progressDone('generated IR', t1);
 
@@ -110,24 +113,92 @@ export default (code, module = Prefs.module, opts = {}) => {
   const cFileOut = !!outFile && /\.(c|cc|cpp|cxx|h|hpp|mm)$/i.test(outFile);
   const outDir = !!outFile && !cFileOut && (target === 'c' || outFile.endsWith('/') || (fs.existsSync(outFile) && fs.statSync(outFile).isDirectory()));
   const split = !!cg.units && (target === 'native' || outDir);
+  const linkLibs = cg.linkLibs;
+  const big = cg.funcs.length >= STREAM_FUNCS;
 
-  if (logProgress) progressStart('rendering C...');
-  const t4 = performance.now();
-  const cOut = render({ ...cg, prefs: { ...cg.prefs, split } });
-  const c = typeof cOut === 'string' ? cOut : cOut.c;
-  // stop the render spinner on every target, or the native path's setInterval spins forever
-  if (logProgress) progressDone('rendered C', t4);
+  const bufferedWriter = sink => {
+    const parts = [];
+    let bytes = 0;
+    const flush = () => {
+      if (parts.length === 0) return;
+      sink(parts.length === 1 ? parts[0] : parts.join(''));
+      parts.length = 0;
+      bytes = 0;
+    };
+    const write = s => {
+      if (!s) return;
+      if (s.length >= 262144) {
+        flush();
+        sink(s);
+        return;
+      }
+      parts.push(s);
+      bytes += s.length;
+      if (bytes >= 262144) flush();
+    };
+    return { write, flush };
+  };
+
+  // split native builds render inside the compile step
+  let cOut = null, tmpDir = null;
+  const renderC = sink => {
+    if (logProgress) progressStart('rendering C...');
+    const t4 = performance.now();
+    cOut = render({ ...cg, prefs: { ...cg.prefs, split }, ...sink });
+    cg = null;
+    // stop the render spinner on every target, or the native path's setInterval spins forever
+    if (logProgress) progressDone('rendered C', t4);
+    return cOut;
+  };
+  const renderTo = sink => {
+    const out = bufferedWriter(sink);
+    renderC({ onWrite: out.write });
+    return out;
+  };
+  const renderFile = file => {
+    const fd = fs.openSync(file, 'w');
+    let ok = false;
+    try {
+      renderTo(chunk => fs.writeSync(fd, chunk)).flush();
+      ok = true;
+    } finally {
+      fs.closeSync(fd);
+      if (!ok && fs.statSync(file).isFile()) fs.rmSync(file);
+    }
+  };
+
+  if (split) {
+    if (target === 'c') {
+      fs.mkdirSync(outFile, { recursive: true });
+      renderC({ onFile: x => {
+        fs.writeFileSync(`${outFile}/${x.name}`, x.c);
+        x.c = null;
+      } });
+    }
+  } else if (target === 'native') {
+    tmpDir = fs.mkdtempSync(`${(process.env.TMPDIR ?? '/tmp').replace(/\/$/, '')}/porf-`);
+    renderFile(`${tmpDir}/porf.c`);
+  } else {
+    if (outFile) {
+      // replace files once complete, devices cannot be renamed over
+      const direct = fs.existsSync(outFile) && !fs.statSync(outFile).isFile();
+      const file = direct ? outFile : `${outFile}.${process.pid}`;
+      renderFile(file);
+      if (!direct) fs.renameSync(file, outFile);
+    } else {
+      const out = renderTo(chunk => process.stdout.write(chunk));
+      out.write('\n');
+      out.flush();
+    }
+  }
 
   if (target === 'c') {
     if (split) {
-      fs.mkdirSync(outFile, { recursive: true });
-      for (const x of cOut.files) fs.writeFileSync(`${outFile}/${x.name}`, x.c);
       // the uws server shim builds with the units
-      if (cg.linkLibs.includes('uws')) fs.writeFileSync(`${outFile}/porf_uws.cpp`, uwebsockets.uwsShim);
+      if (linkLibs.includes('uws')) fs.writeFileSync(`${outFile}/porf_uws.cpp`, uwebsockets.uwsShim);
     } else if (outFile) {
-      fs.writeFileSync(outFile, c);
-      if (cg.linkLibs.includes('uws')) fs.writeFileSync(outFile.slice(0, outFile.lastIndexOf('/') + 1) + 'porf_uws.cpp', uwebsockets.uwsShim);
-    } else console.log(c);
+      if (linkLibs.includes('uws')) fs.writeFileSync(outFile.slice(0, outFile.lastIndexOf('/') + 1) + 'porf_uws.cpp', uwebsockets.uwsShim);
+    }
 
     if (logProgress) {
       const total = performance.now();
@@ -149,12 +220,13 @@ export default (code, module = Prefs.module, opts = {}) => {
       const [ defaultCc, defaultCxx ] = clang ? [ 'clang', 'clang++' ] : [ 'cc', 'c++' ];
       let compiler = (Prefs.compiler ?? process.env.CC ?? defaultCc).split(' ');
       // c++ libs (uws shim, ada) link with c++, tcc objects can't join them
-      const usesAda = cg.linkLibs.includes('ada') || cg.linkLibs.includes('headers ada');
-      if ((cg.linkLibs.includes('uws') || usesAda) && compiler[0].endsWith('tcc')) compiler = [ defaultCc ];
+      const usesAda = linkLibs.includes('ada') || linkLibs.includes('headers ada');
+      if ((linkLibs.includes('uws') || usesAda) && compiler[0].endsWith('tcc')) compiler = [ defaultCc ];
       let cxx = (Prefs.cxx ?? process.env.CXX ?? defaultCxx).split(' ');
       if (Prefs.musl) compiler = [ 'zig', 'cc', '-target', 'x86_64-linux-musl' ];
       if (Prefs.musl) cxx = [ 'zig', 'c++', '-target', 'x86_64-linux-musl' ];
       const isTinyCC = compiler[0].endsWith('tcc');
+      const isClang = !isTinyCC && /clang|porfcc/.test(spawnSync(compiler[0], [ ...compiler.slice(1), '--version' ], { encoding: 'utf8' }).stdout ?? '');
       // split builds skip lto by default: it costs seconds at every link for ~1% throughput
       if (!Prefs.d && Prefs.flto == null) Prefs.flto = !Prefs.musl && !isTinyCC && !split;
 
@@ -187,7 +259,7 @@ export default (code, module = Prefs.module, opts = {}) => {
         [ '-Wl,-stack_size,0x4000000', ...(Prefs.d ? [] : [ '-Wl,-dead_strip', '-Wl,-dead_strip_dylibs', '-Wl,-x', '-Wl,-exported_symbol,_main', '-Wl,-no_compact_unwind' ]) ] :
         [ '-Wl,--gc-sections' ];
       const darwinReleaseCompileArgs = process.platform === 'darwin' && !Prefs.d ? [ '-fvisibility=hidden' ] : [];
-      const libs = linkFlags(cg.linkLibs);
+      const libs = linkFlags(linkLibs);
       // headers-only uses too: unused helpers kept at -O0 still reference it, and the archive links only what is used
       const adaLib = usesAda ? ada.adaBuild(cxx.join(' ')) : null;
       if (adaLib) libs.cflags.push(...adaLib.cflags);
@@ -198,6 +270,8 @@ export default (code, module = Prefs.module, opts = {}) => {
         '-fno-exceptions',
         '-fno-unwind-tables', '-fno-asynchronous-unwind-tables',
         '-fno-ident', '-ffunction-sections', '-fdata-sections',
+        // c99 inline copies in split units inline as they would in one unit, gcc warns about each
+        ...(isClang ? [ '-mllvm', '-inlinehint-threshold=225' ] : [ '-w' ]),
         // js arithmetic rounds every op, no fused multiply-add
         '-ffp-contract=off',
         ...darwinReleaseCompileArgs,
@@ -208,34 +282,111 @@ export default (code, module = Prefs.module, opts = {}) => {
       ];
 
       // content-cached units: only changed ones recompile, all of them when porf.h or flags change
-      const compileUnits = (files, cc, cxx) => {
-        const entry = globalThis.file[0] === '/' ? globalThis.file : process.cwd() + '/' + globalThis.file;
-        const buildDir = `${process.env.HOME}/.cache/porffor/build/${hashId(entry)}`;
+      const buildDirOf = () => `${process.env.HOME}/.cache/porffor/build/${hashId(globalThis.file[0] === '/' ? globalThis.file : process.cwd() + '/' + globalThis.file)}`;
+      const compileUnits = (files, cc, cxx, first = []) => {
+        const buildDir = buildDirOf();
         fs.mkdirSync(buildDir, { recursive: true });
         // polyfill units (Temporal, its tz data, Intl) are rarely hot: size over speed
-        const job = 'case "$0" in *.cpp) exec ' + cxx + ' "$0" -o "${0%.cpp}.o";; */porf_temporal.c|*/porf_tz.c|*/porf_intl.c) exec ' + cc + ' -Oz "$0" -o "${0%.c}.o";; *) exec ' + cc + ' "$0" -o "${0%.c}.o";; esac';
+        const job = 'case "$0" in *.cpp) exec ' + cxx + ' "$0" -o "${0%.cpp}.o";; */porf_temporal.c|*/porf_temporal.*.c|*/porf_tz.c|*/porf_tz.*.c|*/porf_intl.c|*/porf_intl.*.c) exec ' + cc + ' -Oz "$0" -o "${0%.c}.o";; *) exec ' + cc + ' "$0" -o "${0%.c}.o";; esac';
+        const xargs = 'xargs -0 -P ' + (Prefs.j ?? '$(getconf _NPROCESSORS_ONLN)') + ' -n 1 sh -c ';
+        const changed = [], added = new Set(), queued = new Set();
+        let queue = null;
+        // flags or a header changed: drop old objects first, an interrupted build must not leave any
+        const update = (path, text) => {
+          for (const x of fs.readdirSync(buildDir)) if (x.endsWith('.o') && !queued.has(x)) fs.rmSync(`${buildDir}/${x}`);
+          fs.writeFileSync(path, text);
+        };
         const stampFile = `${buildDir}/flags`;
-        let stale = !fs.existsSync(stampFile) || fs.readFileSync(stampFile, 'utf8') !== job;
-        const changed = [], objects = [];
-        for (const { name, c } of files) {
+        if (!fs.existsSync(stampFile) || fs.readFileSync(stampFile, 'utf8') !== job) update(stampFile, job);
+        const add = ({ name, c }) => {
           const path = `${buildDir}/${name}`;
-          const same = !stale && fs.existsSync(path) && fs.readFileSync(path, 'utf8') === c;
-          if (!same) fs.writeFileSync(path, c);
-          if (name.endsWith('.h')) { stale ||= !same; continue; }
+          const same = fs.existsSync(path) && fs.readFileSync(path, 'utf8') === c;
+          added.add(name);
+          if (name.endsWith('.h')) {
+            if (!same) update(path, c);
+            return;
+          }
           const object = path.replace(/\.c(pp)?$/, '.o');
-          objects.push(object);
+          queued.add(object.slice(buildDir.length + 1));
           if (!same || !fs.existsSync(object)) {
             fs.rmSync(object, { force: true });
-            changed.push(path);
+            if (!same) fs.writeFileSync(path, c);
+            changed.push({ path, size: c.length });
+            queue?.push(path);
+          }
+        };
+
+        // one fifo feeds xargs without blocking the render, the other returns its exit status
+        if (typeof files === 'function' && spawn && process.platform !== 'win32') {
+          const { O_RDONLY, O_WRONLY, O_NONBLOCK } = fs.constants;
+          const paths = [ `${buildDir}/.queue-${process.pid}`, `${buildDir}/.status-${process.pid}` ];
+          const [ queuePath, statusPath ] = paths;
+          const removeFifos = () => { for (const x of paths) fs.rmSync(x, { force: true }); };
+          removeFifos();
+          if (spawnSync('mkfifo', paths).status === 0) {
+            const early = fs.openSync(statusPath, O_RDONLY | O_NONBLOCK);
+            // queued jobs do nothing once the queue is removed
+            spawn('sh', [ '-c', `exec 3> "$1"; ${xargs}'[ -e "$PORF_QUEUE" ] || exit 0; ${job}' < "$0" 3>&-; echo $? >&3`, queuePath, statusPath ],
+              { stdio: [ 'ignore', 'inherit', 'inherit' ], env: { ...process.env, PORF_QUEUE: queuePath } });
+            // blocks until sh opens both
+            const blocking = fs.openSync(queuePath, 'w'), fd = fs.openSync(queuePath, O_WRONLY | O_NONBLOCK), status = fs.openSync(statusPath, 'r');
+            fs.closeSync(early);
+
+            const pending = [];
+            // EPIPE: xargs exited early
+            const send = fd => {
+              try {
+                for (; pending.length > 0; pending.shift()) fs.writeSync(fd, pending[0]);
+              } catch (e) {
+                if (e.code !== 'EPIPE' && e.code !== 'EAGAIN') throw e;
+              }
+            };
+            const closeQueue = () => { for (const x of [ fd, blocking ]) fs.closeSync(x); };
+            queue = {
+              push: path => {
+                pending.push(path + '\0');
+                send(fd);
+              },
+              finish: () => {
+                send(blocking);
+                closeQueue();
+                const code = fs.readFileSync(status, 'utf8').trim();
+                fs.closeSync(status);
+                removeFifos();
+                if (code !== '0') throw new Error(`compiling units failed (xargs exit ${code})`);
+              },
+              abort: () => {
+                removeFifos();
+                closeQueue();
+                fs.closeSync(status);
+              }
+            };
           }
         }
-        fs.writeFileSync(stampFile, job);
 
+        let all;
+        try {
+          for (const x of first) add(x);
+          // headers first (they drop objects), then biggest first
+          all = typeof files === 'function' ? files(queue ? add : undefined) : files;
+          const rest = all.filter(x => !added.has(x.name));
+          for (const x of rest) if (x.name.endsWith('.h')) add(x);
+          for (const x of rest.filter(x => !x.name.endsWith('.h')).sort((a, b) => b.c.length - a.c.length)) add(x);
+        } catch (e) {
+          queue?.abort();
+          throw e;
+        }
+
+        // link in file order, not compile order
+        const objects = [ ...first, ...all ].filter(x => !x.name.endsWith('.h')).map(x => `${buildDir}/${x.name}`.replace(/\.c(pp)?$/, '.o'));
         if (logProgress) progressStart(`compiling ${changed.length}/${objects.length} units (using ${cc.split(' ')[0]})...`);
         const t5 = performance.now();
-        if (changed.length > 0) {
-          execSync('xargs -0 -P ' + (Prefs.j ?? '$(getconf _NPROCESSORS_ONLN)') + " -n 1 sh -c '" + job + "'", { input: changed.join('\0'), stdio: [ 'pipe', 'inherit', 'inherit' ] });
-        }
+        if (queue) queue.finish();
+          else if (changed.length > 0) {
+            // biggest first, so no long unit starts last
+            changed.sort((a, b) => b.size - a.size);
+            execSync(`${xargs}'${job}'`, { input: changed.map(x => x.path).join('\0'), stdio: [ 'pipe', 'inherit', 'inherit' ] });
+          }
         if (logProgress) progressDone(`compiled ${changed.length}/${objects.length} units (using ${cc.split(' ')[0]})`, t5);
         // thousands of object paths overflow the linker's arguments
         fs.writeFileSync(`${buildDir}/objects`, objects.map(x => JSON.stringify(x)).join('\n'));
@@ -244,14 +395,34 @@ export default (code, module = Prefs.module, opts = {}) => {
       const ccUnits = [ ...compiler, '-c', ...compileOnlyArgs ].join(' ');
 
       // uws shim is c++: compiled with the units, linked with c++
-      const uws = cg.linkLibs.includes('uws') ? uwebsockets.uwsBuild(compiler.join(' '), cxx.join(' '), libs.cflags, cg.linkLibs.includes('uws-ssl')) : null;
+      const uws = linkLibs.includes('uws') ? uwebsockets.uwsBuild(compiler.join(' '), cxx.join(' '), libs.cflags, linkLibs.includes('uws-ssl')) : null;
       const linker = uws || adaLib ? cxx : compiler;
       const cxxUnits = uws ? [ ...cxx, '-c', ...uws.cxxflags, ...compileOnlyArgs ].join(' ') : ccUnits;
-      const objects = split ? compileUnits(uws ? [ uws.unit, ...cOut.files ] : cOut.files, ccUnits, cxxUnits) : null;
+      // the shim is the same for every program, cached per compiler and flags
+      const shimObj = uws ? path.join(path.dirname(uws.archive), `porf_uws-${hashId(cxxUnits + '\n' + uws.unit.c)}.o`) : null;
+      const shimCached = !!shimObj && fs.existsSync(shimObj);
+      const objects = split ? compileUnits(cOut ? cOut.files : add => renderC(add && big && { onFile: x => {
+        add(x);
+        // only pgo's second build reads it back
+        const file = `${buildDirOf()}/${x.name}`;
+        Object.defineProperty(x, 'c', { get: () => fs.readFileSync(file, 'utf8') });
+      } }).files, ccUnits, cxxUnits, uws && !shimCached ? [ uws.unit ] : []) : null;
+      if (objects && uws) {
+        const buildDir = objects[0].slice(1, objects[0].lastIndexOf('/'));
+        if (!shimCached) {
+          const tmp = `${shimObj}.${process.pid}`;
+          fs.copyFileSync(`${buildDir}/porf_uws.o`, tmp);
+          fs.renameSync(tmp, shimObj);
+        } else {
+          const list = fs.readFileSync(`${buildDir}/objects`, 'utf8').split('\n').filter(x => !x.includes('/porf_uws.o'));
+          list.push(JSON.stringify(shimObj));
+          fs.writeFileSync(`${buildDir}/objects`, list.join('\n'));
+        }
+      }
       const args = [
         ...linker,
         ...(Prefs.musl ? [ '-static' ] : []),
-        ...(objects ?? [ '-xc', '-', ...compileOnlyArgs ]),
+        ...(objects ?? [ `${tmpDir}/porf.c`, ...compileOnlyArgs ]),
         '-o', outFile, // set path for output
         ...(uws ? [ uws.archive ] : []),
         ...(adaLib ? [ adaLib.archive ] : []),
@@ -262,13 +433,15 @@ export default (code, module = Prefs.module, opts = {}) => {
       ];
 
       if (Prefs.s) args.push('-s');
+      // bfd takes seconds on big apps
+      if (Prefs.lld !== false && process.platform === 'linux' && !Prefs.musl && !isTinyCC && !args.some(x => x.startsWith('-fuse-ld')) &&
+        spawnSync(linker[0], [ '-fuse-ld=lld', '-Wl,--version', '-o', '/dev/null' ], { stdio: 'ignore' }).status === 0) args.push('-fuse-ld=lld');
 
       if (logProgress) progressStart(`${objects ? 'linking' : 'compiling C to'} native (using ${linker[0]})...`);
       const t5 = performance.now();
 
       const link = spawnSync(args[0], args.slice(1), {
-        stdio: [ 'pipe', 'inherit', 'inherit' ],
-        input: objects ? '' : c
+        stdio: [ 'ignore', 'inherit', 'inherit' ]
       });
       if (link.error) throw link.error;
       if (link.status !== 0) throw new Error(`${linker[0]} failed (${link.signal ?? `exit ${link.status}`})`);
@@ -282,20 +455,24 @@ export default (code, module = Prefs.module, opts = {}) => {
       }
     };
 
-    // --pgo: instrumented build, train on a run (servers load / or given paths), rebuild with its profile
-    if (Prefs.pgo) {
-      const dir = fs.mkdtempSync(`${(process.env.TMPDIR ?? '/tmp').replace(/\/$/, '')}/porf-pgo-`);
-      Prefs.pgoGen = dir;
-      native();
-      if (logProgress) progressStart('training (pgo)...');
-      const t6 = performance.now();
-      pgoTrain(fs.realpathSync(outFile), `${dir}/port`, Prefs.pgo === true ? '/' : Prefs.pgo);
-      if (logProgress) progressDone('trained (pgo)', t6);
-      Prefs.pgoGen = null;
-      Prefs.pgoUse = dir;
-      native();
-      fs.rmSync(dir, { recursive: true, force: true });
-    } else native();
+    try {
+      // --pgo: instrumented build, train on a run (servers load / or given paths), rebuild with its profile
+      if (Prefs.pgo) {
+        const dir = fs.mkdtempSync(`${(process.env.TMPDIR ?? '/tmp').replace(/\/$/, '')}/porf-pgo-`);
+        Prefs.pgoGen = dir;
+        native();
+        if (logProgress) progressStart('training (pgo)...');
+        const t6 = performance.now();
+        pgoTrain(fs.realpathSync(outFile), `${dir}/port`, Prefs.pgo === true ? '/' : Prefs.pgo);
+        if (logProgress) progressDone('trained (pgo)', t6);
+        Prefs.pgoGen = null;
+        Prefs.pgoUse = dir;
+        native();
+        fs.rmSync(dir, { recursive: true, force: true });
+      } else native();
+    } finally {
+      if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
 
     return;
   }

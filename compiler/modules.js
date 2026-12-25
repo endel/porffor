@@ -41,7 +41,7 @@ export const hashId = str => {
 export const usedNames = (node, names, out = new Set()) => {
   if (node == null || typeof node !== 'object') return out;
   if (Array.isArray(node)) {
-    for (const x of node) usedNames(x, names, out);
+    for (let i = 0; i < node.length; i++) usedNames(node[i], names, out);
     return out;
   }
 
@@ -531,15 +531,15 @@ const pure = (node, src) => {
   }
   return false;
 };
+// { k: literal, ... } with plain keys: no effects, known values
+export const literalObject = o => o?.type === 'ObjectExpression' && o.properties.every(p => {
+  const v = p.value?.type === 'UnaryExpression' && p.value.operator === '-' && typeof p.value.argument.value === 'number' ? p.value.argument : p.value;
+  return p.type === 'Property' && p.kind === 'init' && !p.computed && !p.method && !p.shorthand && p.key.name !== '__proto__' && p.key.value !== '__proto__' &&
+    (p.key.type === 'Identifier' || typeof p.key.value === 'string') && v.type === 'Literal' && v.value != null && !v.regex && v.bigint == null;
+});
 // the binding a droppable top-level declaration defines
 const declName = (x, src) => x.type === 'FunctionDeclaration' || (x.type === 'ClassDeclaration' && pureClass(x, src)) ? x.id.name :
   x.type === 'VariableDeclaration' && x.declarations.length === 1 && x.declarations[0].id.type === 'Identifier' && (!x.declarations[0].init || pure(x.declarations[0].init, src)) ? x.declarations[0].id.name : null;
-const countRefs = (node, refs) => {
-  if (!node || typeof node !== 'object') return;
-  if (Array.isArray(node)) { for (const x of node) countRefs(x, refs); return; }
-  if (node.type === 'Identifier') { if (node.name.includes('#m')) refs[node.name] = (refs[node.name] ?? 0) + 1; return; }
-  for (const key in node) if (key !== 'start' && key !== 'end') countRefs(node[key], refs);
-};
 
 // names builtins read off objects themselves
 const IMPLICIT_NAMES = new Set([ 'then', 'next', 'return', 'throw', 'get', 'set', 'has', 'apply', 'call', 'construct', 'deleteProperty', 'defineProperty',
@@ -1598,18 +1598,22 @@ export default (entrySource, entryFile, opts = {}) => {
   // files a runtime require() may reach: literals naming files near the module or in dirs its literals name
   const literalsOf = mod => mod.literals ??= [ ...new Set(Array.from(mod.src.matchAll(/(['"`])([^'"`\n\\]{1,200})\1/g), m => m[2])) ];
   const plainPath = x => /^[\w@+-][\w@.+/-]*$/.test(x) && !x.split('/').some(s => s === '..' || s === '.');
+  const candidatePath = (dir, name) => name.includes('//') || name.endsWith('/') ? joinPath(dir, name) : (dir.endsWith('/') ? dir : dir + '/') + name;
   const badCandidates = new Set();
-  // a directory's entries, read once, rule out most candidates without a stat each
+  // a directory's entries (and stems), read once, rule out most candidates without a stat each
   const dirEntries = new Map();
   const mayExist = p => {
-    const dir = dirname(p), base = p.slice(p.lastIndexOf('/') + 1), stem = base.replace(/\.[cm]?js$/, '');
+    const dir = dirname(p), base = p.slice(p.lastIndexOf('/') + 1);
     if (!base) return true;
-    let entries = dirEntries.get(dir);
-    if (!entries) {
+    let names = dirEntries.get(dir);
+    if (!names) {
+      let entries;
       try { entries = fs.readdirSync(dir); } catch { entries = []; }
-      dirEntries.set(dir, entries);
+      names = new Set(entries);
+      for (const e of entries) for (let i = e.indexOf('.'); i !== -1; i = e.indexOf('.', i + 1)) names.add(e.slice(0, i));
+      dirEntries.set(dir, names);
     }
-    return entries.some(e => e === base || e.startsWith(base + '.') || e.startsWith(stem + '.'));
+    return names.has(base) || names.has(base.replace(/\.[cm]?js$/, ''));
   };
   const requireCandidates = mod => {
     // the module and what it depends on, in its package when it is a dependency
@@ -1619,10 +1623,16 @@ export default (entrySource, entryFile, opts = {}) => {
       if (inPackage ? nearestPackage(dirname(d.file)) === inPackage : !d.file.includes('/node_modules/')) scope.push(d);
     }
     const dirs = new Set(scope.flatMap(m => [ dirname(m.file), dirname(dirname(m.file)) ]));
-    const names = scope.flatMap(literalsOf).filter(plainPath);
+    const names = [ ...new Set(scope.flatMap(literalsOf).filter(plainPath)) ];
+    // joinPath is slow, most names just concatenate
+    const simple = names.map(x => !x.includes('//') && !x.endsWith('/'));
     for (const dir of dirs) {
       if (dirs.size > 256) break;
-      for (const x of names) if (mayExist(joinPath(dir, x)) && isDir(joinPath(dir, x))) dirs.add(joinPath(dir, x));
+      const nd = joinPath(dir, ''), pre = nd.endsWith('/') ? nd : nd + '/';
+      for (let i = 0; i < names.length; i++) {
+        const p = simple[i] ? pre + names[i] : joinPath(dir, names[i]);
+        if (mayExist(p) && isDir(p)) dirs.add(p);
+      }
     }
 
     for (const x of literalsOf(mod)) {
@@ -1635,7 +1645,7 @@ export default (entrySource, entryFile, opts = {}) => {
       }
       // '/x' is joined onto a directory, a builtin's name means the builtin
       const name = x.replace(/^\//, '');
-      if (plainPath(name) && !(runtime && (RUNTIME_ROOT + '/node/' + name + '.js') in runtime)) for (const dir of dirs) paths.push(joinPath(dir, name));
+      if (plainPath(name) && !(runtime && (RUNTIME_ROOT + '/node/' + name + '.js') in runtime)) for (const dir of dirs) paths.push(candidatePath(dir, name));
       for (const p of paths) {
         const file = mayExist(p) && resolveFile(p);
         if (!file || file.endsWith('.json') || /\.d\.[cm]?ts$/.test(file) || modules.has(file) || badCandidates.has(file)) continue;
@@ -1913,9 +1923,9 @@ export default (entrySource, entryFile, opts = {}) => {
     for (const k in node) if (k[0] !== '_' && k !== 'loc' && lexicalThis(node[k])) return true;
     return false;
   };
-  // const functions have no effects, so stay top-level consts outside the lazy body
+  // const functions and objects of literals have no effects, so stay top-level consts outside the lazy body
   const constFunc = x => x.type === 'VariableDeclaration' && x.kind === 'const' && x.declarations.every(d => d.id.type === 'Identifier' &&
-    (d.init?.type === 'FunctionExpression' || (d.init?.type === 'ArrowFunctionExpression' && !lexicalThis(d.init.body) && !lexicalThis(d.init.params))));
+    (d.init?.type === 'FunctionExpression' || literalObject(d.init) || (d.init?.type === 'ArrowFunctionExpression' && !lexicalThis(d.init.body) && !lexicalThis(d.init.params))));
   const lazyBody = mod => {
     const names = [], hoisted = [], consts = [], stmts = [];
     for (const x of mod.body) {
@@ -2038,11 +2048,49 @@ export default (entrySource, entryFile, opts = {}) => {
   const cjsIds = new Set(order.filter(mod => !mod.esm).map(mod => mod.id));
   const moduleOf = name => name.startsWith('module#m') && cjsIds.has(name.slice(8)) ? name.slice(8) : null;
   const baseRef = node => node._required ? baseRef(node.expressions.at(-1)) : node.type === 'MemberExpression' && !node.computed && node.property.name === 'exports' && node.object.type === 'Identifier' ? moduleOf(node.object.name) : null;
+  // shaking drops whole statements, so paths to module bindings are indexed once
+  const refs = Object.create(null);
+  const statements = new Map();
+  const indexRefs = (node, targets) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.type === 'Identifier') {
+      if (!node.name.includes('#m')) return;
+      refs[node.name] = (refs[node.name] ?? 0) + 1;
+      return { node };
+    }
+    const assign = node.type === 'AssignmentExpression' && node.operator === '=';
+    if ((node.type === 'VariableDeclarator' && node.id.name?.includes('#m')) ||
+        (assign && (node.left.name?.includes('#m') || baseRef(node.left)))) targets.push(node);
+
+    let list;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        const child = indexRefs(node[i], targets);
+        if (child) (list ??= []).push(child);
+      }
+    } else for (const key in node) if (key !== 'start' && key !== 'end') {
+      const child = indexRefs(node[key], targets);
+      if (child) (list ??= []).push(child);
+    }
+    if (list) return { node, list };
+  };
+  for (const x of body) {
+    const targets = [];
+    const tree = indexRefs(x, targets);
+    if (tree) statements.set(x, { targets, tree });
+  }
+  const unref = ({ node, list }) => {
+    if (node.type === 'Identifier') refs[node.name]--;
+    else for (const x of list) unref(x);
+  };
+  const remove = x => {
+    const item = statements.get(x);
+    if (item) unref(item.tree);
+  };
   const shakeExports = () => {
+    if (cjsIds.size === 0) return false;
     const alias = Object.create(null), forward = Object.create(null), rebound = [];
     const collect = node => {
-      if (!node || typeof node !== 'object') return;
-      if (Array.isArray(node)) { for (const x of node) collect(x); return; }
       const assign = node.type === 'AssignmentExpression' && node.operator === '=';
       const name = node.type === 'VariableDeclarator' ? node.id.name : assign ? node.left.name : null;
       const value = node.type === 'VariableDeclarator' ? node.init : assign ? node.right : null;
@@ -2053,9 +2101,11 @@ export default (entrySource, entryFile, opts = {}) => {
       const from = assign && baseRef(node.left);
       const to = from && baseRef(node.right);
       if (to) forward[from] = forward[from] == null || forward[from] === to ? to : false;
-      for (const key in node) if (key !== 'start' && key !== 'end') collect(node[key]);
     };
-    collect(body);
+    for (const x of body) {
+      const item = statements.get(x);
+      if (item) for (const target of item.targets) collect(target);
+    }
     const follow = x => forward[x] ? follow(forward[x]) : x;
     const rawRef = node => node.type === 'Identifier' ? alias[node.name] || null : baseRef(node);
     const refOf = node => {
@@ -2066,9 +2116,8 @@ export default (entrySource, entryFile, opts = {}) => {
 
     const used = Object.create(null), escaped = Object.create(null);
     for (const name of rebound) if (alias[name]) escaped[alias[name]] = escaped[follow(alias[name])] = true;
-    const visit = (node, parent) => {
-      if (!node || typeof node !== 'object') return;
-      if (Array.isArray(node)) { for (const x of node) visit(x, parent); return; }
+    const visit = ({ node, list }, parent) => {
+      if (Array.isArray(node)) { if (list) for (const x of list) visit(x, parent); return; }
       const x = refOf(node);
       if (x) {
         if (parent.type === 'MemberExpression' && parent.object === node && !parent.computed) {
@@ -2088,11 +2137,17 @@ export default (entrySource, entryFile, opts = {}) => {
       // method calls expose exports as this
       const callee = node.type === 'CallExpression' ? node.callee : node.tag;
       if (callee?.type === 'MemberExpression' && refOf(callee.object)) escaped[refOf(callee.object)] = true;
-      if (node.type === 'AssignmentExpression' && node.operator === '=' && node.left.type === 'MemberExpression' && !node.left.computed && refOf(node.left.object)) return visit(node.right, node);
+      if (node.type === 'AssignmentExpression' && node.operator === '=' && node.left.type === 'MemberExpression' && !node.left.computed && refOf(node.left.object)) {
+        if (list) for (const child of list) if (child.node === node.right) visit(child, node);
+        return;
+      }
       if (node.type === 'AssignmentExpression' && node.operator === '=' && forward[baseRef(node.left)] && parent.type === 'ExpressionStatement') return;
-      for (const key in node) if (key !== 'start' && key !== 'end') visit(node[key], node);
+      if (list) for (const x of list) visit(x, node);
     };
-    visit(body, null);
+    for (const x of body) {
+      const item = statements.get(x);
+      if (item) visit(item.tree, null);
+    }
 
     let dropped = false;
     for (let i = body.length - 1; i >= 0; i--) {
@@ -2102,6 +2157,7 @@ export default (entrySource, entryFile, opts = {}) => {
       if (!x || escaped[x] || used[x]?.has(e.left.property.name)) continue;
       const readsExport = e.right.type === 'MemberExpression' && !e.right.computed && refOf(e.right.object) && !escaped[refOf(e.right.object)];
       if (!readsExport && !pure(e.right, srcs[body[i]._unit] ?? '')) continue;
+      remove(body[i]);
       body.splice(i, 1);
       dropped = true;
     }
@@ -2115,14 +2171,17 @@ export default (entrySource, entryFile, opts = {}) => {
   const globalsUnit = order.find(mod => mod.file === RUNTIME_ROOT + '/node/internal/globals.js')?.id;
   for (let dropped = true; dropped;) {
     dropped = shakeExports();
-    const refs = Object.create(null);
-    countRefs(body, refs);
-    for (let i = body.length - 1; i >= 0; i--) {
-      const x = body[i], name = declName(x, srcs[x._unit] ?? '');
-      const self = x.declarations?.[0].init?.id?.name === name ? 2 : 1;
-      if (!name?.includes('#m') || refs[name] > self) continue;
-      body.splice(i, 1);
-      dropped = true;
+    for (let again = true; again;) {
+      again = false;
+      let w = 0;
+      for (let i = 0; i < body.length; i++) {
+        const x = body[i], name = declName(x, srcs[x._unit] ?? '');
+        const self = x.declarations?.[0].init?.id?.name === name ? 2 : 1;
+        if (!name?.includes('#m') || refs[name] > self) { body[w++] = x; continue; }
+        remove(x);
+        again = dropped = true;
+      }
+      body.length = w;
     }
   }
 
@@ -2205,7 +2264,7 @@ export default (entrySource, entryFile, opts = {}) => {
   };
   const scan = (node, unit) => {
     if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) { for (const x of node) scan(x, unit); return; }
+    if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) scan(node[i], unit); return; }
     switch (node.type) {
       case 'Identifier':
         classUse(node, unit);
@@ -2348,7 +2407,7 @@ export default (entrySource, entryFile, opts = {}) => {
 
   const prune = node => {
     if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) { for (const x of node) prune(x); return; }
+    if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) prune(node[i]); return; }
     if (node.type === 'ObjectExpression') node.properties = node.properties.filter(x => !x._dead);
     if (node.type === 'ClassBody') node.body = node.body.filter(x => !x._dead);
     if (node.type === 'IfStatement' && node.consequent._dead) node.consequent = { type: 'EmptyStatement' };
