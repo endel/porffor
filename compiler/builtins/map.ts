@@ -32,15 +32,7 @@ export const __Map_prototype_delete = function (this: Map, key: any) {
 };
 
 export const __Map_prototype_clear = function (this: Map) {
-  const keys: any[] = Porffor.IR.loadI32(this, 0);
-  __Porffor_array_ensure(keys, 0);
-  keys.length = 0;
-
-  const vals: any[] = Porffor.IR.loadI32(this, 4);
-  __Porffor_array_ensure(vals, 0);
-  vals.length = 0;
-
-  __Porffor_hashtableClearBuckets(this);
+  __Porffor_hashtableClear(this);
 };
 
 export const __Map_prototype_forEach = function (this: Map, callbackFn: any, thisArg: any = undefined) {
@@ -48,11 +40,20 @@ export const __Map_prototype_forEach = function (this: Map, callbackFn: any, thi
 
   const keys: any[] = Porffor.IR.loadI32(this, 0);
   const vals: any[] = Porffor.IR.loadI32(this, 4);
+  let order: i32 = Porffor.IR.loadI32(this, 20);
+  if (order == 0) {
+    order = 1;
+    Porffor.IR.storeI32(this, 20, 1);
+  }
 
   // callbackFn can add entries, which must be visited and can move the entries buffer
   for (let i: i32 = 0; i < keys.length; i++) {
     if (Porffor.IR.loadU64(Porffor.IR.loadI32(keys, 4) + i * 8, 0) == -1) continue;
     Porffor.callThis(callbackFn, thisArg, vals[i], keys[i], this);
+    if (Porffor.IR.loadI32(this, 20) != order) {
+      i = __Porffor_hashtableWalk(this, order, i + 1) - 1;
+      order = Porffor.IR.loadI32(this, 20);
+    }
   }
 };
 
@@ -68,6 +69,7 @@ export const Map = function (iterable: any): Map {
     const adder: any = __Porffor_object_get(out, 'set');
     if (Porffor.type(adder) != Porffor.TYPES.function) throw new TypeError('Map.prototype.set is not a function');
 
+    if (Porffor.comptime.flag`hasFunc.__Porffor_iterator_ownUsed`) iterable = __Porffor_iterator_ownValues(iterable);
     for (const x of iterable) {
       if (!Porffor.object.isObject(x)) throw new TypeError('Iterator contains non-object');
       if (adder === __Map_prototype_set) Porffor.callThis(__Map_prototype_set, out, x[0], x[1]);

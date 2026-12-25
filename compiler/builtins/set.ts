@@ -31,11 +31,7 @@ export const __Set_prototype_delete = function (this: Set, value: any) {
 };
 
 export const __Set_prototype_clear = function (this: Set) {
-  const keys: any[] = Porffor.IR.loadI32(this, 0);
-  __Porffor_array_ensure(keys, 0);
-  keys.length = 0;
-
-  __Porffor_hashtableClearBuckets(this);
+  __Porffor_hashtableClear(this);
 };
 
 export const __Set_prototype_forEach = function (this: Set, callbackFn: any, thisArg: any = undefined) {
@@ -58,6 +54,7 @@ export const Set = function (iterable: any): Set {
     const adder: any = __Porffor_object_get(out, 'add');
     if (Porffor.type(adder) != Porffor.TYPES.function) throw new TypeError('Set.prototype.add is not a function');
 
+    if (Porffor.comptime.flag`hasFunc.__Porffor_iterator_ownUsed`) iterable = __Porffor_iterator_ownValues(iterable);
     for (const x of iterable) {
       if (adder === __Set_prototype_add) Porffor.callThis(__Set_prototype_add, out, x);
         else adder.call(out, x);
@@ -170,7 +167,8 @@ export const __Set_prototype_difference = function (this: Set, other: any) {
 
   const out: Set = __Porffor_set_copy(this);
   if (Porffor.callThis(__Set_prototype_size$get, this) <= rec[1]) {
-    for (const x of this) {
+    // what this has now, whatever other.has makes of it
+    for (const x of out) {
       if (__Porffor_set_has(rec, x)) Porffor.callThis(__Set_prototype_delete, out, x);
     }
   } else {

@@ -148,6 +148,8 @@ const notNumberStorage = node => {
 };
 // the bindings whose numbers storageExpressionType relied on
 let storageReads = null;
+// the for whose update is being read
+let stepLoop = null;
 
 const recordStorageWrite = (target, value, entry = false) => {
   if (!target || typeof target !== 'object') return;
@@ -167,6 +169,8 @@ const recordStorageWrite = (target, value, entry = false) => {
       } else notNumberStorage(variable.node);
       storageReads = null;
       if (variable.node._storageInt !== false) {
+        if (value && stepLoop) value._stepLoop = stepLoop;
+        (variable.node._storageWrites ??= []).push(value);
         const deps = variable.node._storageIntDeps ??= [];
         variable.node._storageInt = variable.node._storageType != null && storageExpressionInt(value, deps);
       }
@@ -352,6 +356,43 @@ export const storageWide = (node, seen = new Set()) => {
   if (seen.has(node)) return false;
   seen.add(node);
   return !!node._storageIntDeps?.wide || !!node._storageIntDeps?.some(x => storageWide(x, seen));
+};
+
+// how many bits hold what a local of storageInt's can be. A for's test bounds what its update steps: i < 1000 in the
+// loop's body, and a step more after it (one for every loop around that steps it too). Else a counter may go as far as
+// smallStep says, and so may two that are copied to each other: each round can add a step
+export const WIDE_BITS = 47;
+const bitsOf = x => Math.ceil(Math.log2(Math.abs(x) + 1));
+const int32Local = node => { const x = node.type === 'Identifier' ? node._resolvedVariable?.node : null; return x != null && storageInt(x) && !storageWide(x); };
+const testBits = (test, node, up) => {
+  if (test?.type === 'LogicalExpression' && test.operator === '&&') return Math.min(testBits(test.left, node, up), testBits(test.right, node, up));
+  if (test?.type !== 'BinaryExpression') return WIDE_BITS;
+  const is = x => x.type === 'Identifier' && x._resolvedVariable?.node === node;
+  const less = test.operator === '<' || test.operator === '<=', more = test.operator === '>' || test.operator === '>=';
+  const limit = is(test.left) && (up ? less : more) ? test.right : is(test.right) && (up ? more : less) ? test.left : null;
+  if (limit == null) return WIDE_BITS;
+  const known = knownValue(limit);
+  return typeof known === 'number' && Number.isFinite(known) ? bitsOf(Math.ceil(Math.abs(known))) : int32Local(limit) ? 32 : WIDE_BITS;
+};
+const writeBits = (value, node) => {
+  if (value == null) return WIDE_BITS;
+  if (value.type === 'Literal') return bitsOf(value.value);
+  if (value.type === 'UnaryExpression' && value.operator === '-') return bitsOf(value.argument.value);
+  if (value.type === 'Identifier') { const x = value._resolvedVariable?.node; return x == null ? WIDE_BITS : storageWide(x) ? storageBits(x) : 32; }
+  if (value.type === 'AssignmentExpression' && value.operator === '=') return writeBits(value.right, node);
+  if (value.type === 'SequenceExpression') return writeBits(value.expressions.at(-1), node);
+  const stepped = value.type === 'UpdateExpression' ? value.argument
+    : value.type === 'BinaryExpression' && (value.operator === '+' || value.operator === '-') ? (smallStep(value.right) ? value.left : value.right) : null;
+  if (stepped == null) return 32;
+  return value._stepLoop && stepped._resolvedVariable?.node === node ? testBits(value._stepLoop.test, node, value.operator[0] === '+') : WIDE_BITS;
+};
+export const storageBits = node => {
+  if (node._storageBits) return node._storageBits;
+  node._storageBits = WIDE_BITS; // what a copy of itself finds
+  const writes = node._storageWrites ?? [ null ];
+  let bits = 4 + Math.ceil(Math.log2(writes.length)); // room for a step of 16 at each
+  for (const value of writes) bits = Math.max(bits, writeBits(value, node));
+  return node._storageBits = Math.min(bits + 1, WIDE_BITS);
 };
 
 const nearestEvalScope = () => {
@@ -784,9 +825,26 @@ const markWiths = (node, variable) => {
   }
 };
 
+// the lists of statements being read: a var's initializer dominates what comes after it in the list it stands in, and
+// nothing outside it (the list may be skipped, or left before the var)
+const openLists = new Set();
+const isStmtList = node => node.type === 'BlockStatement' || node.type === 'Program' || node.type === 'SwitchCase' || node.type === 'StaticBlock';
+const isFunctionOrClass = node => /^(Function(Declaration|Expression)|ArrowFunctionExpression|Class(Declaration|Expression))$/.test(node.type);
 const annotate = (node, parent = null, key = null) => {
   if (!node) return;
+  if ((node.type === 'VariableDeclaration' && node.kind === 'var') || node.type === 'ForStatement' || node.type === 'LabeledStatement')
+    node._stmtList = parent && isStmtList(parent) ? parent : parent?.type === 'LabeledStatement' || (parent?.type === 'ForStatement' && key === 'init') ? parent._stmtList : node;
+  const opens = isStmtList(node) || node._stmtList === node;
+  if (opens) openLists.add(node);
+  const loop = stepLoop;
+  if (parent?.type === 'ForStatement' && key === 'update') stepLoop = parent;
+  else if (isFunctionOrClass(node)) stepLoop = null; // runs whenever it is called, not once a round
+  annotateNode(node, parent, key);
+  stepLoop = loop;
+  if (opens) openLists.delete(node);
+};
 
+const annotateNode = (node, parent, key) => {
   let openedScope = false;
   let openedFunc = false;
   // loops too, so bindings in their bodies are known to be per iteration
@@ -840,9 +898,12 @@ const annotate = (node, parent = null, key = null) => {
       annotate(node.init, node, 'init');
       if (node.init) recordStorageWrite(node.id, node.init);
         else if (node.id.type === 'Identifier') node.id._uninitialized = true;
-      if (node.init && node.id._storageTopDecl) {
+      if (node.init && node.id.type === 'Identifier' && (parent?._stmtList || node.id._storageTopDecl)) {
         const variable = node.id._variable ?? resolveVariable(node.id.name);
-        if (variable) variable.node._storageInitSeen = true;
+        if (variable) {
+          if (parent?._stmtList) (variable.node._storageInitIn ??= []).push(parent._stmtList);
+            else variable.node._storageInitSeen = true;
+        }
       }
       return;
 
@@ -940,7 +1001,7 @@ const annotate = (node, parent = null, key = null) => {
         if (boxRefs !== null && (variable.loopBody ??= variable.kind !== 'var' && !!(variable.node._declarator || variable.node.decorators?.length) && !isLoopScope(variable.scope) && bindingHasLoopScope(variable)))
           (variable.refs ??= []).push([ node, parent, key ]);
         // reads from other funcs or before the dominating init can see undefined
-        if (variable.func !== currentFunc || !variable.node._storageInitSeen) {
+        if (variable.func !== currentFunc || !(variable.node._storageInitSeen || variable.node._storageInitIn?.some(x => openLists.has(x)))) {
           node._noStorageInfer = true;
           variable.node._storageHazardRef = true;
         }

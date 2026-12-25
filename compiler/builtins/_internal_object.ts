@@ -170,7 +170,8 @@ export const __Porffor_object_newProtoCached = (fn: any, site: i32): any => {
 export const __Porffor_object_newFromProto = (capacity: i32, proto: any): object => {
   const obj: object = __Porffor_object_new(capacity);
   if (Porffor.fastOr(Porffor.type(proto) != Porffor.TYPES.object, Porffor.IR.ptr(proto) == 0)) {
-    __Porffor_object_setPrototype(obj, proto);
+    // F.prototype = null: new F() has Object.prototype, as a fresh object does
+    if (proto !== null) __Porffor_object_setPrototype(obj, proto);
     return obj;
   }
   let shape: i32 = newProtoShape;
@@ -1252,8 +1253,10 @@ export const __Porffor_object_preventExtensions = (obj: any): void => {
     }
   }
   if (Porffor.type(obj) != Porffor.TYPES.object) {
+    const of: any = obj;
     obj = __Porffor_object_underlying(obj);
     if (Porffor.type(obj) != Porffor.TYPES.object) return;
+    if (Porffor.type(of) == Porffor.TYPES.array) __Porffor_array_guard(of, 0);
   }
 
   Porffor.IR.storeU8(obj, 4, Porffor.IR.loadU8(obj, 4) | 0b0001);
@@ -2275,6 +2278,62 @@ export const __Porffor_object_get_withHash = (_obj: any, key: any, hash: i32): a
   return __Porffor_object_slotRead(obj, slot - 1, _obj);
 };
 
+// arr[index] = value, where arr's own object u has no property of that index
+export const __Porffor_array_storeIndex = (arr: any, u: any, index: i32, key: any, hash: i32, value: any, strict: boolean): void => {
+  const asks: i32 = Porffor.IR.loadI32(arr, 8);
+  if (__Porffor_array_has(arr as any[], index)) {
+    // frozen
+    if (asks < 0) if (asks & 0x20000000) {
+      if (strict) throw new TypeError('Cannot assign to read only property of array');
+      return;
+    }
+  } else {
+    // a new index may hit setters or read-only props on the prototype chain
+    if (Porffor.fastOr(indexKeysUsed != 0, Porffor.IR.loadU8(u, 5) != 0)) if (__Porffor_object_setIndexProto(arr, key, hash, value, strict)) return;
+
+    if (__Porffor_object_isInextensible(u)) {
+      if (strict) throw new TypeError('Cannot add property to inextensible object');
+      return;
+    }
+    if (asks < 0) if (index >= (arr as any[]).length) if ((Porffor.IR.loadU8(__Porffor_array_lengthEntry(arr as any[]), 16) & 0b1000) == 0) {
+      if (strict) throw new TypeError('Cannot add property past a read only length');
+      return;
+    }
+
+    let far: i32 = 0;
+    Porffor.c`${far} = porf_arr_far((u32)${arr}.val, (u32)${index});`;
+    if (far != 0) if (Porffor.IR.loadU16(u, 0) < 60000) {
+      __Porffor_object_slotWrite(u, __Porffor_object_add(u, key, hash, 0b1110), value);
+      if (index >= (arr as any[]).length) __Porffor_array_setLength(arr as any[], index + 1);
+      return;
+    }
+  }
+
+  const at: i32 = Porffor.IR.ptr(arr);
+  const entries: i32 = __Porffor_array_ensure(at, index + 1);
+  if (index >= (arr as any[]).length) Porffor.IR.storeI32(at, 0, index + 1);
+
+  const entry: i32 = entries + index * 8;
+  // 1 / an object would run its valueOf
+  if (Porffor.type(value) == Porffor.TYPES.number && Porffor.fastAnd(value === 0, 1 / value == Infinity)) {
+    Porffor.IR.storeU64(entry, 0, -2243003720663040);
+  } else {
+    Porffor.IR.storeJv(entry, 0, value);
+  }
+  Porffor.IR.gcBarrierValue(at, Porffor.TYPES.array, value);
+};
+
+// a store the array's room can't take as it is (porf_arr_set_slow)
+export const __Porffor_array_askedSet = (arr: any, i: any, value: any, strict: any): any => {
+  if (strict) return __Porffor_object_setStrict(arr, i, value);
+  return __Porffor_object_set(arr, i, value);
+};
+
+// from here on stores into arr ask first; how: 0x40000000 its elements are sealed, 0x20000000 frozen
+export const __Porffor_array_guard = (arr: any, how: i32): void => {
+  Porffor.c`porf_arr_guard((u32)${arr}.val, (u32)${how});`;
+};
+
 export const __Porffor_object_set = (_obj: any, key: any, value: any): any => {
   let obj: any = _obj;
   const trueType: i32 = Porffor.type(obj);
@@ -2307,23 +2366,7 @@ export const __Porffor_object_set = (_obj: any, key: any, value: any): any => {
 
     const index: i32 = __Porffor_array_propertyKeyIndex(key);
     if (Porffor.fastAnd(index != -1, __Porffor_object_find(obj, key, hash) == 0)) {
-      // a new index may hit setters or read-only props on the prototype chain
-      if (Porffor.fastOr(indexKeysUsed != 0, Porffor.IR.loadU8(obj, 5) != 0)) if (!__Porffor_array_has(_obj as any[], index)) if (__Porffor_object_setIndexProto(_obj, key, hash, value, false)) return value;
-
-      if (!__Porffor_array_has(_obj as any[], index)) if (__Porffor_object_isInextensible(obj)) return value;
-      let arr: i32 = Porffor.IR.ptr(_obj);
-      const needed: i32 = index + 1;
-      const entries: i32 = __Porffor_array_ensure(arr, needed);
-      if (needed > Porffor.IR.loadI32(arr, 0)) Porffor.IR.storeI32(arr, 0, needed);
-
-      const entry: i32 = entries + index * 8;
-      // 1 / an object would run its valueOf
-      if (Porffor.type(value) == Porffor.TYPES.number && Porffor.fastAnd(value === 0, 1 / value == Infinity)) {
-        Porffor.IR.storeU64(entry, 0, -2243003720663040);
-      } else {
-        Porffor.IR.storeJv(entry, 0, value);
-      }
-      Porffor.IR.gcBarrierValue(arr, Porffor.TYPES.array, value);
+      __Porffor_array_storeIndex(_obj, obj, index, key, hash, value, false);
       return value;
     }
   }
@@ -2593,23 +2636,7 @@ export const __Porffor_object_setStrict = (_obj: any, key: any, value: any): any
 
     const index: i32 = __Porffor_array_propertyKeyIndex(key);
     if (Porffor.fastAnd(index != -1, __Porffor_object_find(obj, key, hash) == 0)) {
-      // a new index may hit setters or read-only props on the prototype chain
-      if (Porffor.fastOr(indexKeysUsed != 0, Porffor.IR.loadU8(obj, 5) != 0)) if (!__Porffor_array_has(_obj as any[], index)) if (__Porffor_object_setIndexProto(_obj, key, hash, value, true)) return value;
-
-      if (!__Porffor_array_has(_obj as any[], index)) if (__Porffor_object_isInextensible(obj)) throw new TypeError('Cannot add property to inextensible object');
-      let arr: i32 = Porffor.IR.ptr(_obj);
-      const needed: i32 = index + 1;
-      const entries: i32 = __Porffor_array_ensure(arr, needed);
-      if (needed > Porffor.IR.loadI32(arr, 0)) Porffor.IR.storeI32(arr, 0, needed);
-
-      const entry: i32 = entries + index * 8;
-      // 1 / an object would run its valueOf
-      if (Porffor.type(value) == Porffor.TYPES.number && Porffor.fastAnd(value === 0, 1 / value == Infinity)) {
-        Porffor.IR.storeU64(entry, 0, -2243003720663040);
-      } else {
-        Porffor.IR.storeJv(entry, 0, value);
-      }
-      Porffor.IR.gcBarrierValue(arr, Porffor.TYPES.array, value);
+      __Porffor_array_storeIndex(_obj, obj, index, key, hash, value, true);
       return value;
     }
   }
@@ -3010,6 +3037,46 @@ export const __Porffor_object_set_icMiss = (_obj: any, key: any, value: any, has
   return out;
 };
 
+// Object.defineProperty(obj, 'key', { value, … }), its descriptor a literal: how is its flags, and << 4 those it gave.
+// The site keeps [from shape, to shape, epoch] of a key added there, for the next object of that shape: no descriptor
+// made (one inherits from Object.prototype, where a change moves icEpoch)
+export const __Porffor_object_defineAt = (obj: any, key: i32, value: any, how: i32, slot: i32): void => {
+  let from: i32 = 0;
+  let size: i32 = 0;
+  if (Porffor.type(obj) == Porffor.TYPES.object) if (Porffor.IR.ptr(obj) != 0) {
+    from = Porffor.IR.loadU16(obj, 6);
+    size = Porffor.IR.loadU16(obj, 0);
+    if (from != 0) if (Porffor.fastAnd(
+      Porffor.IR.loadI32(slot, 0) == from, Porffor.IR.loadI32(slot, 8) == icEpoch,
+      Porffor.IR.loadU8(obj, 4) == 0, size < Porffor.IR.loadU16(obj, 2)
+    )) {
+      const values: i32 = Porffor.IR.loadI32(obj, 12);
+      Porffor.IR.storeF64(__Porffor_object_valueAt(values, size), 0, value);
+      Porffor.IR.storeU8(__Porffor_object_typeAt(values, size), 0, Porffor.type(value));
+      Porffor.IR.storeU16(obj, 0, size + 1);
+      Porffor.IR.storeU16(obj, 6, Porffor.IR.loadI32(slot, 4));
+      Porffor.IR.gcBarrierValue(obj, Porffor.TYPES.object, value);
+      return;
+    }
+  }
+
+  const desc: object = {};
+  desc.value = value;
+  if (how & 0b00100000) desc.configurable = (how & 0b0010) != 0;
+  if (how & 0b01000000) desc.enumerable = (how & 0b0100) != 0;
+  if (how & 0b10000000) desc.writable = (how & 0b1000) != 0;
+  __Object_defineProperty(obj, Porffor.as(key, Porffor.TYPES.bytestring), desc);
+
+  if (from != 0) {
+    const after: i32 = Porffor.IR.loadU16(obj, 6);
+    if (Porffor.fastAnd(after != 0, after != from, Porffor.IR.loadU16(obj, 0) == size + 1)) if (__Porffor_object_icFlagChain(desc)) {
+      Porffor.IR.storeI32(slot, 0, from);
+      Porffor.IR.storeI32(slot, 4, after);
+      Porffor.IR.storeI32(slot, 8, icEpoch);
+    }
+  }
+};
+
 export const __Porffor_object_define = (obj: any, key: any, value: any, flags: i32): void => {
   if (Porffor.type(obj) != Porffor.TYPES.object) {
     obj = __Porffor_object_underlying(obj);
@@ -3121,8 +3188,10 @@ export const __Porffor_object_delete = (obj: any, key: any): boolean => {
     const index: i32 = __Porffor_array_propertyKeyIndex(key);
     if (index != -1) {
       if (__Porffor_array_has(obj as any[], index)) {
+        if (Porffor.IR.loadI32(obj, 8) & 0x40000000) return false;
         __Porffor_array_delete(obj as any[], index);
-        return true;
+        // one stored far past the end before there was room for it
+        if (__Porffor_object_underlyingPtr(obj) == 0) return true;
       }
 
       if (__Porffor_object_underlyingPtr(obj) == 0) return true;
@@ -3173,8 +3242,10 @@ export const __Porffor_object_deleteStrict = (obj: any, key: any): boolean => {
     const index: i32 = __Porffor_array_propertyKeyIndex(key);
     if (index != -1) {
       if (__Porffor_array_has(obj as any[], index)) {
+        if (Porffor.IR.loadI32(obj, 8) & 0x40000000) throw new TypeError('Cannot delete non-configurable property of array');
         __Porffor_array_delete(obj as any[], index);
-        return true;
+        // one stored far past the end before there was room for it
+        if (__Porffor_object_underlyingPtr(obj) == 0) return true;
       }
 
       if (__Porffor_object_underlyingPtr(obj) == 0) return true;

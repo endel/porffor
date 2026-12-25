@@ -525,6 +525,10 @@ export const __Porffor_bigint_shrMag = (m: number[], n: number): number[] => {
 
 // op: 0 + 1 - 2 * 3 / 4 % 5 ** 6 & 7 | 8 ^ 9 << 10 >> 11 >>>
 export const __Porffor_bigint_arith = (op: i32, a: f64, b: f64): bigint => {
+  let small: f64 = 0;
+  Porffor.c`${small} = porf_bigint_small(${op}, ${a}, ${b});`;
+  if (small == small) return small as bigint;
+
   const an: boolean = __Porffor_bigint_isNegative(a);
   const bn: boolean = __Porffor_bigint_isNegative(b);
   const am: number[] = __Porffor_bigint_mag(a);
