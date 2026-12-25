@@ -198,7 +198,9 @@ const reuse = (scope, expr) => {
   // back with no conversion and no range check, where a double temp hid what it held (a hash's rounds)
   if (k === K.Convert && expr[N_TYPE] === T.f64 && (expr[N_B][N_TYPE] === T.i32 || expr[N_B][N_TYPE] === T.u32) && !globalThis.precompile)
     return Convert(T.f64, reuse(scope, expr[N_B]), expr[N_C]);
-  if (k === K.Box && expr[N_A][N_KIND] === K.Convert && !globalThis.precompile && expr[N_B][N_KIND] === K.Const && expr[N_B][N_A] === TYPES.number) {
+  if (k === K.Box && !globalThis.precompile && expr[N_B][N_KIND] === K.Const && expr[N_B][N_A] === TYPES.number && (expr[N_A][N_TYPE] === T.i32 || (expr[N_A][N_KIND] === K.Convert && expr[N_A][N_TYPE] === T.f64))) {
+    // `x | 0` of an integer is an i32 made from a u32: that one's sign
+    if (expr[N_A][N_TYPE] === T.i32) return valNumber(tmp(scope, T.i32, expr[N_A]));
     const from = expr[N_A][N_B][N_TYPE];
     // copied even when a local: the caller may assign it before using this
     if (from === T.i32 || from === T.u32 || from === T.i64) return valNumber(Convert(T.f64, tmp(scope, from, expr[N_A][N_B]), expr[N_A][N_C]));
