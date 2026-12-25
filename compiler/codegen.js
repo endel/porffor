@@ -6960,7 +6960,10 @@ let mayHaveBigInt = true;
 // BigInt another unit hands such code throws the TypeError of +1n where JS would compute. What is known to be a BigInt
 // (a literal, what BigInt() gave) computes as one in any unit, and + and the comparisons take one everywhere.
 let bigIntUnits = null;
-const numbersOnly = scope => bigIntUnits != null && !scope.name?.startsWith?.('#shared_') && !bigIntUnits.has(scope.unit ?? '');
+// --bigint-by-function: the same said of each top-level function that names none, in a unit that does name one
+let bigIntFreeFuncs = null;
+const numbersOnly = scope => !scope.name?.startsWith?.('#shared_') &&
+  ((bigIntUnits != null && !bigIntUnits.has(scope.unit ?? '')) || (bigIntFreeFuncs != null && bigIntFreeFuncs.has(scope.name)));
 const unknownMayBeBigInt = scope => mayHaveBigInt && !numbersOnly(scope);
 const BIGINT_NAMES = new Set([ 'BigInt', 'BigInt64Array', 'BigUint64Array', 'getBigInt64', 'getBigUint64' ]);
 const usesBigInt = node => {
@@ -8138,6 +8141,11 @@ export default (program, opts = {}) => {
   }
   mayHaveBigInt = globalThis.precompile || usesBigInt(program);
   bigIntUnits = null;
+  bigIntFreeFuncs = null;
+  if (Prefs.bigintByFunction && mayHaveBigInt && !globalThis.precompile) {
+    bigIntFreeFuncs = new Set();
+    for (const x of program.body) if (x.type === 'FunctionDeclaration' && x.id && !usesBigInt(x)) bigIntFreeFuncs.add(x.id.name);
+  }
   if (Prefs.bigintByUnit && mayHaveBigInt && !globalThis.precompile) {
     bigIntUnits = new Set();
     const units = new Set();
