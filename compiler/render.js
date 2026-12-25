@@ -5894,6 +5894,8 @@ ${st}void porf_arr_delete(u32 a, u32 i) {
 
 ${st}void porf_arr_set_len(u32 a, u32 new_len) {
   const u32 old_len = (u32)PORF_ARR_LEN(a);
+  // past that, a = []; a.length = 1e9 stays without
+  if (new_len > old_len && new_len <= (1u << 24)) porf_arr_grow(a, (i32)new_len);
   if (new_len < old_len) {
     const u32 cap = (u32)PORF_ARR_CAP(a);
     const u32 clear = old_len < cap ? old_len : cap;
