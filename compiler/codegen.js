@@ -62,6 +62,11 @@ const rawIntType = (left, right) => {
   if (rightLiteral !== undefined && !intLiteralFits(type, rightLiteral)) return null;
   return type;
 };
+// whether two integers compare as words of that type: a signed and an unsigned one compare by value in a program
+const comparesRaw = (type, ...sides) => type != null && (globalThis.precompile || type === T.i64 || sides.every(v => {
+  const lit = intLiteralValue(v);
+  return lit === undefined ? v[N_TYPE] === type || (type === T.u32 && v[N_TYPE] === T.ptr) : type === T.i32 ? lit <= 2147483647 : lit >= 0;
+}));
 const rawIntValue = (type, v) => v[N_TYPE] === type ? v
   : isIntLiteral(v) ? Const(type, intLiteralValue(v))
   : Convert(type, v, type === T.i32 || type === T.i64 ? CONVERT_SIGNED : 0);
@@ -1275,10 +1280,11 @@ const rawIntOp = (op, left, right) => {
   if (type == null) return null;
   const l = rawIntValue(T.u32, left);
   const r = rawIntValue(T.u32, right);
-  // wrapping math in u32, i32 operands get their result back signed
-  const signed = v => type === T.i32 ? Convert(T.i32, v, CONVERT_RANGE_KNOWN | CONVERT_SIGNED) : v;
+  // wrapping math in u32, the result back signed: a builtin's when its operands are, a program's always (but for >>>)
+  const isSigned = type === T.i32 || !globalThis.precompile;
+  const signed = v => isSigned ? Convert(T.i32, v, CONVERT_RANGE_KNOWN | CONVERT_SIGNED) : v;
   if (op === '>>>') return Bin('>>', T.u32, l, Bin('&', T.u32, r, Const(T.u32, 31)));
-  if (op === '>>' && type === T.i32) return Bin('>>', T.i32, signed(l), signed(Bin('&', T.u32, r, Const(T.u32, 31))));
+  if (op === '>>' && isSigned) return Bin('>>', T.i32, signed(l), signed(Bin('&', T.u32, r, Const(T.u32, 31))));
   if (op === '<<' || op === '>>') return signed(Bin(op, T.u32, l, Bin('&', T.u32, r, Const(T.u32, 31))));
   if (op === '&' || op === '|' || op === '^') return signed(Bin(op, T.u32, l, r));
   // only builtins wrap * and -, js arithmetic does not
@@ -1321,7 +1327,7 @@ const performOp = (scope, op, left, right, leftType, rightType, noBigint = false
   if (eqEq) {
     let r;
     const rawInt = rawIntType(left, right);
-    if (rawInt != null) r = Bin(neg ? '!=' : '==', rawInt, rawIntValue(rawInt, left), rawIntValue(rawInt, right));
+    if (comparesRaw(rawInt, left, right)) r = Bin(neg ? '!=' : '==', rawInt, rawIntValue(rawInt, left), rawIntValue(rawInt, right));
     else if ((knownLeft === TYPES.number || isRawNum(left)) && (knownRight === TYPES.number || isRawNum(right))) r = intCompare(neg ? '!=' : '==');
     else if (globalThis.precompile && !strict) {
       // builtins keep raw == (x == 0 pointer checks), see porf_loose_eq_raw
@@ -1345,7 +1351,7 @@ const performOp = (scope, op, left, right, leftType, rightType, noBigint = false
   // relational: porf_cmp gives -1/0/1, 2 = unordered/NaN so every compare is false
   if (relOp) {
     const rawInt = rawIntType(left, right);
-    if (rawInt != null) return boolBox(Bin(op, rawInt, rawIntValue(rawInt, left), rawIntValue(rawInt, right)));
+    if (comparesRaw(rawInt, left, right)) return boolBox(Bin(op, rawInt, rawIntValue(rawInt, left), rawIntValue(rawInt, right)));
     if ((knownLeft === TYPES.number || isRawNum(left)) && (knownRight === TYPES.number || isRawNum(right))) return boolBox(intCompare(op));
     const numish = ty => ty === TYPES.number || ty === TYPES.boolean || ty === TYPES.undefined;
     const strish = ty => ty === TYPES.string || ty === TYPES.bytestring;
