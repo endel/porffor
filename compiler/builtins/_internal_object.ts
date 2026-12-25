@@ -170,7 +170,8 @@ export const __Porffor_object_newProtoCached = (fn: any, site: i32): any => {
 export const __Porffor_object_newFromProto = (capacity: i32, proto: any): object => {
   const obj: object = __Porffor_object_new(capacity);
   if (Porffor.fastOr(Porffor.type(proto) != Porffor.TYPES.object, Porffor.IR.ptr(proto) == 0)) {
-    __Porffor_object_setPrototype(obj, proto);
+    // F.prototype = null: new F() has Object.prototype, as a fresh object does
+    if (proto !== null) __Porffor_object_setPrototype(obj, proto);
     return obj;
   }
   let shape: i32 = newProtoShape;
