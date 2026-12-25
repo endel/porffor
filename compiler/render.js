@@ -3529,7 +3529,16 @@ static void porf_gc_mark_native_roots(void) {
 }
 
 static void porf_gc_mark_array_entries(i32 entries, u32 len) {
+  const jsbits* e = (const jsbits*)(MEM + (u32)entries);
   for (u32 i = 0; i < len; i++) {
+    // eight at a time while none is boxed as more than undefined, a number or a boolean
+    while (i + 8u <= len) {
+      jsbits any = 0;
+      for (u32 k = 0; k < 8u; k++) any |= (jsbits)(e[i + k] >= (JV_PATTERN | (3ull << 43)));
+      if (any) break;
+      i += 8u;
+    }
+    if (i >= len) break;
     const jsbits b = *(jsbits*)(MEM + entries + ((u64)i << 3));
     if (b == 0) continue;
     const jsval v = porf_unpack(b);
