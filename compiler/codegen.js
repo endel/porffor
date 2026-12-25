@@ -6471,12 +6471,18 @@ const generateMember = (scope, decl, objValue = null) => {
     // every length-flagged type (arrays, strings, typed arrays) keeps its length in its first word: -1 for a typed
     // array that works it out (PORF_NO_LENGTH_FLAG)
     const flagged = shared && !process.env.PORF_NO_LENGTH_FLAG;
+    const readShared = () => {
+      const other = () => assign(scope, res, Call(shared.index, [ coerceValue(obj, T.jsval) ], shared.retType));
+      // v.length(): a method of the object's class, through the site's own cache as any other name
+      if (!decl._methodRead) return other();
+      emitIf(scope, Bin('==', T.i32, JvType(obj), Const(T.i32, TYPES.object)), () => assign(scope, res, genericMemberGet()), other);
+    };
     emitIf(scope, flagged
       ? Bin('&&', T.i32, Bin('!=', T.i32, Bin('&', T.i32, JvType(obj), Const(T.i32, TYPE_FLAGS.length)), Const(T.i32, 0)),
         Bin('!=', T.i32, Load('i32', JvPtr(obj), 0), Const(T.i32, -1)))
       : Bin('==', T.i32, JvType(obj), Const(T.i32, TYPES.array)),
       () => assign(scope, res, flagged ? Box(Convert(T.f64, Load('u32', JvPtr(obj), 0)), Const(T.i32, TYPES.number)) : arrayLengthVal()),
-      () => shared ? assign(scope, res, Call(shared.index, [ coerceValue(obj, T.jsval) ], shared.retType))
+      () => shared ? readShared()
         : emitIf(scope, Bin('!=', T.i32, Bin('&', T.i32, JvType(obj), Const(T.i32, TYPE_FLAGS.length)), Const(T.i32, 0)),
           () => assign(scope, res, lengthVal()),
           () => assign(scope, res, genericMemberGet())));
