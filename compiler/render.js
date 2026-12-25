@@ -2068,7 +2068,7 @@ ${st}PORF_CC jsval porf_thkw_bad(${dynWideThunkParams}) {
 }
 `);
     // split, every unit inlines them from the header
-    if (split) linkProtos.push(`extern ${tableDecl};\n${wideTableDecl ? `extern ${wideTableDecl};\n` : ''}PORF_CC jsval porf_call_notfn(${notFnParams});\n`, ...callDefs);
+    if (split) linkProtos.push(`PORF_SHARED ${tableDecl};\n${wideTableDecl ? `PORF_SHARED ${wideTableDecl};\n` : ''}PORF_CC jsval porf_call_notfn(${notFnParams});\n`, ...callDefs);
       else emit(callDefs.join(''));
   }
 
@@ -2366,8 +2366,8 @@ ${st}jsval porf_call_dynamic_arr(jsval fn, jsval thisv, jsval newtv, jsval arr) 
       const protos = parts.protos.filter(Boolean).sort((a, b) => linkIdx[a.index] - linkIdx[b.index]);
       cur = parts;
       const tests = protos.map(guard);
-      for (const x of Object.keys(parts.fnbases).sort()) text.push(`extern const u32 porf_fnbase_${x};\n`);
-      for (const x of Object.keys(parts.globals).sort()) text.push(`extern ${CT[globalTypes[x]]} ${globalNames[x]};\n`);
+      for (const x of Object.keys(parts.fnbases).sort()) text.push(`PORF_SHARED const u32 porf_fnbase_${x};\n`);
+      for (const x of Object.keys(parts.globals).sort()) text.push(`PORF_SHARED ${CT[globalTypes[x]]} ${globalNames[x]};\n`);
       for (const f of protos) text.push(proto(f));
       for (const x of tests) text.push(x);
       text.push('\n');
@@ -2384,7 +2384,7 @@ ${st}jsval porf_call_dynamic_arr(jsval fn, jsval thisv, jsval newtv, jsval arr) 
 
   const rt = splitRuntime(prelude.join('') + rawHead);
   const header = rt.header +
-    `extern const u16 porf_fnflags[];\n${usesSyncAsync ? 'extern const u8 porf_fnneeds_coro[];\n' : ''}extern const u16 porf_fnlen[];\nextern const u32 porf_fnname[];\n` +
+    `PORF_SHARED const u16 porf_fnflags[];\n${usesSyncAsync ? 'PORF_SHARED const u8 porf_fnneeds_coro[];\n' : ''}PORF_SHARED const u16 porf_fnlen[];\nPORF_SHARED const u32 porf_fnname[];\n` +
     linkProtos.join('');
   const unitName = u => {
     const name = units?.find(x => x.id === u)?.name;
@@ -2506,7 +2506,7 @@ const splitRuntime = text => {
       impl.push(unstatic(chunk));
     } else if (isProto) header.push(unstatic(chunk));
     else {
-      header.push('extern ' + unstatic(eqAt === -1 ? chunk.slice(0, -1) : chunk.slice(0, eqAt - start)).trim() + ';');
+      header.push('PORF_SHARED ' + unstatic(eqAt === -1 ? chunk.slice(0, -1) : chunk.slice(0, eqAt - start)).trim() + ';');
       impl.push(unstatic(chunk));
     }
   }
@@ -5009,6 +5009,13 @@ typedef struct jsval { f64 val; u64 type; } jsval;
 typedef u64 jsbits;
 
 
+// what the units share is in this image: said where it is declared (-fvisibility covers only definitions), or each
+// access goes through the global offset table first
+#if defined(_WIN32)
+#define PORF_SHARED extern
+#else
+#define PORF_SHARED extern __attribute__((visibility("hidden")))
+#endif
 // arena base: reserved once at init, NEVER moves. a fixed constant VA is
 // not reliably free on macOS (per-process dyld/malloc randomization), and
 // x86-64 has no [imm64+reg] addressing so a constant folds to a register
