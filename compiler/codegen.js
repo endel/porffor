@@ -2155,6 +2155,7 @@ const setObjProp = (obj, prop, value) => objectHack({
 });
 
 const protoOwnerOf = name => name.slice(2, name.indexOf('_prototype'));
+const primitiveOwners = new Set([ 'String', 'ByteString', 'Number', 'Boolean', 'Symbol', 'BigInt', 'Object' ]);
 const ERROR_TYPES = Object.values(TYPES).filter(x => x >= TYPES.error && x <= TYPES.suppressederror);
 const iteratorProtoTypes = [ TYPES.object, TYPES.__porffor_generator, ...ITERATOR_TYPES ];
 const inheritedProtoTypes = { Iterator: iteratorProtoTypes, Porffor_AsyncIterator: [ TYPES.object, TYPES.__porffor_asyncgenerator ] };
@@ -2632,20 +2633,20 @@ const generateCall = (scope, decl, valueUnused = false) => {
           _thisArg: targetIdent,
           _protoInternalCall: true
         };
-        // receivers with own state (regexps, typed arrays, maps/sets, functions, generators, wrappers) can shadow their methods
+        // every receiver but a primitive can shadow its methods: by a subclass's or by one set on itself
         const shadowable = calleeMember && !globalThis.precompile && definedKeys.has(protoName);
         // an own property is in the receiver's underlying object: asked for only when some value of its type has one
         // (a bit a type, read in place), where the call that looks the receiver up was 0.8% of birds' frame, for
         // map.get(k) and set.has(x) in a program whose classes have a get or a has
         const shadowed = () => {
           const res = tmp(scope, T.jsval);
-          emitIf(scope, Bin('&&', T.i32, Call('porf_type_has_underlying', [ JvType(targetTmp) ], T.i32),
+          emitIf(scope, owner === 'Array' ? Bin('!=', T.i32, Bin('&', T.i32, Load('i32', JvPtr(targetTmp), 12), Const(T.i32, -8)), Const(T.i32, 0)) : Bin('&&', T.i32, Call('porf_type_has_underlying', [ JvType(targetTmp) ], T.i32),
             JvTruthy(builtinCall(scope, '__Porffor_object_underlyingIfAny', [ targetTmp ]))),
             () => assign(scope, res, coerceValue(generate(scope, fallbackCall), T.jsval)),
             () => assign(scope, res, coerceValue(generate(scope, builtinCallNode), T.jsval)));
           return res;
         };
-        let call = (owner === 'RegExp' || owner === 'TypedArray' || owner === 'Map' || owner === 'Set' || owner === 'WeakMap' || owner === 'WeakSet' || owner === 'Function' || owner === 'Porffor_Generator' || owner === 'Porffor_AsyncGenerator') && shadowable ? shadowed : () => generate(scope, builtinCallNode);
+        let call = shadowable && !primitiveOwners.has(owner) ? shadowed : () => generate(scope, builtinCallNode);
         // arr.push(x), arr.pop() on an array with no own properties: in place (PORF_NO_PUSH_INLINE)
         const inPlace = !globalThis.precompile && !process.env.PORF_NO_PUSH_INLINE && !decl.optional && !args.some(a => a?.type === 'SpreadElement') &&
           ((x === '__Array_prototype_push' && args.length === 1) || (x === '__Array_prototype_pop' && args.length === 0)) ? (slow => () => {
@@ -2656,7 +2657,7 @@ const generateCall = (scope, decl, valueUnused = false) => {
             const v = reuseNamed(scope, coerceValue(generate(scope, args[0]), T.jsval));
             emitIf(scope, Bin('&&', T.i32, plain, Un('!', T.i32, builtinCall(scope, '__Porffor_object_indexKeysUsed', []))),
               () => assign(scope, res, Call('porf_arr_push', [ arr, v ], T.jsval)),
-              () => assign(scope, res, coerceValue(generate(scope, { ...builtinCallNode, arguments: [ identNode(v[N_A]) ] }), T.jsval)));
+              () => assign(scope, res, coerceValue(generate(scope, { ...shadowable ? fallbackCall : builtinCallNode, arguments: [ identNode(v[N_A]) ] }), T.jsval)));
           } else {
             emitIf(scope, Bin('&&', T.i32, plain, Call('porf_arr_pop_ok', [ arr ], T.i32)),
               () => assign(scope, res, Call('porf_arr_pop_in', [ arr ], T.jsval)),
