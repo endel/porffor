@@ -18,7 +18,8 @@ export const Array = function (...args: any[]): any[] {
         !Number.isInteger(n) // non-integer/non-finite
       )) throw new RangeError('Invalid array length');
 
-      const out: any[] = Porffor.array.new(n);
+      // a longer one gets room as it is filled
+      const out: any[] = Porffor.array.new(n > 33554432 ? 4 : n);
       out.length = n;
       return out;
     }
@@ -107,17 +108,21 @@ export const __Array_from = function (this: any, items: any, mapper: any = undef
   const mapping: boolean = Porffor.type(mapper) != Porffor.TYPES.undefined;
   if (mapping) if (Porffor.type(mapper) != Porffor.TYPES.function) throw new TypeError('Called Array.from with a non-function mapper');
   if (items == null) throw new TypeError('Argument cannot be nullish');
+  if (Porffor.comptime.flag`hasFunc.__Porffor_iterator_ownUsed`) items = __Porffor_iterator_ownValues(items);
 
   if (!custom) if (__Porffor_iterator_inPlace(Porffor.type(items))) {
     const out: any[] = Porffor.array.new(4);
     let i: i32 = 0;
     if (mapping) {
       for (const x of items) {
-        out[i] = mapper.call(thisArg, x, i);
+        out[i] = mapper.call(thisArg, Porffor.fastAnd(Porffor.type(x) == Porffor.TYPES.undefined, Porffor.type(items) == Porffor.TYPES.array) ? __Porffor_array_undefinedGet(items as any[], i) : x, i);
         i++;
       }
     } else {
-      for (const x of items) out[i++] = x;
+      for (const x of items) {
+        out[i] = Porffor.fastAnd(Porffor.type(x) == Porffor.TYPES.undefined, Porffor.type(items) == Porffor.TYPES.array) ? __Porffor_array_undefinedGet(items as any[], i) : x;
+        i++;
+      }
     }
 
     out.length = i;
@@ -398,6 +403,7 @@ export const __Porffor_array_set = (O: any, k: number, V: any): void => {
 export const __Porffor_array_deleteProperty = (O: any, k: number): void => {
   if (Porffor.type(O) == Porffor.TYPES.array) {
     if (__Porffor_array_has(O as any[], k)) {
+      if (Porffor.IR.loadI32(O, 8) & 0x40000000) throw new TypeError('Cannot delete non-configurable property of array');
       __Porffor_array_delete(O as any[], k);
       return;
     }
@@ -438,6 +444,12 @@ export const __Porffor_array_truncate = (arr: any[], newLen: number): number => 
 
       if (__Porffor_array_propertyKeyIndex(key) >= finalLen) __Porffor_object_delete(u, key);
     }
+  }
+
+  // sealed: down to the last element there
+  if (Porffor.IR.loadI32(arr, 8) & 0x40000000) for (let i: i32 = (arr.length as i32) - 1; i >= finalLen; i--) if (__Porffor_array_has(arr, i)) {
+    finalLen = i + 1;
+    break;
   }
 
   __Porffor_array_setLength(arr, finalLen);
@@ -514,7 +526,10 @@ export const __Porffor_array_defineLength = (A: any[], desc: any): void => {
       }
   }
 
-  if (!newWritable) Porffor.IR.storeU8(__Porffor_array_lengthEntry(A), 16, flags & 0b0111);
+  if (!newWritable) {
+    Porffor.IR.storeU8(__Porffor_array_lengthEntry(A), 16, flags & 0b0111);
+    __Porffor_array_guard(A, 0);
+  }
 };
 
 export const __Porffor_array_setLengthOf = (O: any, len: number): void => {
@@ -692,8 +707,27 @@ export const __Array_prototype_push = function (this: any, ...items: any[]) {
   return len;
 };
 
+export const __Porffor_array_copy = (dst: any[], at: i32, src: any[], from: i32, n: i32): i32 => {
+  let done: i32 = 0;
+  Porffor.c`${done} = porf_arr_copy((u32)${dst}.val, (u32)${at}, (u32)${src}.val, (u32)${from}, (u32)${n});`;
+  return done;
+};
+
+// [ ...src ]: made with room for what src has
+export const __Porffor_array_ofSpread = (src: any): any[] => {
+  let n: i32 = 4;
+  if (Porffor.type(src) == Porffor.TYPES.array) {
+    n = src.length;
+    if (Porffor.fastOr(n < 4, n > 65536)) n = 4;
+  }
+  const out: any[] = Porffor.array.new(n);
+  __Porffor_array_spread(out, src);
+  return out;
+};
+
 export const __Porffor_array_spread = (arr: any[], src: any) => {
   let len: i32 = arr.length;
+  if (Porffor.comptime.flag`hasFunc.__Porffor_iterator_ownUsed`) src = __Porffor_iterator_ownValues(src);
 
   if (Porffor.type(src) != Porffor.TYPES.array) switch (Porffor.type(src)) {
     case Porffor.TYPES.set:
@@ -740,7 +774,13 @@ export const __Porffor_array_spread = (arr: any[], src: any) => {
 
   const srcLen: i32 = src.length;
   const newLen: i32 = len + srcLen;
+  if (Porffor.type(src) == Porffor.TYPES.array) if (__Porffor_array_copy(arr, len, src, 0, srcLen)) return newLen;
   arr.length = newLen;
+
+  if (Porffor.type(src) == Porffor.TYPES.array) {
+    for (let i: i32 = 0; i < srcLen; i++) arr[i + len] = __Porffor_array_has(src, i) ? src[i] : __Porffor_object_get(src, i);
+    return newLen;
+  }
 
   for (let i: i32 = 0; i < srcLen; i++) {
     arr[i + len] = src[i];
@@ -991,6 +1031,11 @@ export const __Array_prototype_slice = function (this: any, start: any, end: any
   if (Porffor.fastAnd(Porffor.type(O) == Porffor.TYPES.array, Porffor.type(A) == Porffor.TYPES.array)) if (__Porffor_object_underlyingPtr(A) == 0) {
     const src: any[] = O;
     const out: any[] = A;
+    if (count > 0) if (count < 16777216) if (__Porffor_array_copy(out, 0, src, k, count)) {
+      __Porffor_array_setLength(out, count);
+      return out;
+    }
+
     for (; k < final; k++) {
       if (__Porffor_array_has(src, k)) out[n] = src[k];
         else if (__Porffor_array_hasProperty(src, k)) out[n] = __Porffor_object_get(src, k);
@@ -1242,6 +1287,11 @@ export const __Array_prototype_fill = function (this: any, value: any, start: an
   // 9. Repeat, while k < final,
   if (Porffor.type(O) == Porffor.TYPES.array) if (__Porffor_array_fastMutable(O as any[])) {
     const arr: any[] = O;
+    if (final <= 16777216) {
+      Porffor.c`porf_arr_fill((u32)${arr}.val, (u32)${k}, (u32)${final}, ${value});`;
+      return O;
+    }
+
     for (; k < final; k++) arr[k] = value;
     return O;
   }
@@ -1565,9 +1615,9 @@ export const __Array_prototype_concat = function (this: any, ...items: any[]) {
       if (Porffor.fastAnd(fresh, Porffor.type(E) == Porffor.TYPES.array, Porffor.fastOr(len <= 2147483647, __Porffor_object_indexKeysUsed() == 0))) {
         const src: any[] = E;
         const out: any[] = A;
-        // past its storage an array is only holes, unless index keys are used
+        // past its storage an array is only holes, unless index keys are used, or it may have some of its own
         let stop: i32 = Porffor.IR.loadI32(src, 8);
-        if (Porffor.fastOr(len < stop, __Porffor_object_indexKeysUsed() != 0)) stop = len;
+        if (Porffor.fastOr(len < stop, __Porffor_object_indexKeysUsed() != 0, __Porffor_object_underlyingPtr(src) != 0)) stop = len;
         for (let j: i32 = 0; j < stop; j++) {
           if (__Porffor_array_has(src, j)) out[n] = src[j];
             else if (__Porffor_array_hasProperty(src, j)) out[n] = __Porffor_object_get(src, j);

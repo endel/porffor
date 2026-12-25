@@ -215,6 +215,7 @@ export const __Porffor_typedArray_init = (ta: any, arg: any, byteOffset: any, le
   } else {
     if (argType == Porffor.TYPES.array) src = arg;
       else src = __Array_from(arg, undefined, undefined);
+    if (Porffor.comptime.flag\`hasFunc.__Porffor_iterator_ownUsed\`) src = __Porffor_iterator_ownValues(src);
     len = (src as any[]).length;
   }
 
@@ -237,8 +238,29 @@ export const __Porffor_typedArray_init = (ta: any, arg: any, byteOffset: any, le
     }
   } else if (Porffor.type(src) != Porffor.TYPES.undefined) {
     const big: boolean = __Porffor_typedArray_isBig(t);
-    for (let i: i32 = 0; i < len; i++) {
-      const v: any = (src as any[])[i];
+    // an array's leading numbers, without asking each one's type and ta's
+    let from: i32 = 0;
+    if (Porffor.type(src) == Porffor.TYPES.array) {
+      const sp: i32 = Porffor.IR.ptr(src);
+      const dp: i32 = bufferPtr + 8;
+      Porffor.c\`\${from} = porf_ta_numbers(\${dp}, \${t}, \${sp}, \${len});\`;
+    }
+    // where the values yet to convert start in src, once they were read ahead of an object, whose valueOf may change the array
+    let at: i32 = -1;
+    for (let i: i32 = from; i < len; i++) {
+      let v: any = (src as any[])[at == -1 ? i : i - at];
+      if (at == -1) {
+        if (Porffor.type(v) == Porffor.TYPES.undefined) v = __Porffor_array_undefinedGet(src as any[], i);
+        if (Porffor.object.isObject(v)) {
+          const rest: any[] = Porffor.array.new(len - i);
+          for (let j: i32 = i; j < len; j++) {
+            const w: any = (src as any[])[j];
+            rest[j - i] = Porffor.type(w) == Porffor.TYPES.undefined ? __Porffor_array_undefinedGet(src as any[], j) : w;
+          }
+          src = rest;
+          at = i;
+        }
+      }
       ta[i] = Porffor.fastAnd(Porffor.type(v) == Porffor.TYPES.number, !big) ? v : __Porffor_typedArray_coerce(t, v);
     }
   }
@@ -750,7 +772,8 @@ export const __TypedArray_prototype_set = function (this: any, source: any, offs
     }
   }
   for (; k < len; k++) {
-    const v: any = source[k];
+    let v: any = source[k];
+    if (Porffor.fastAnd(srcType == Porffor.TYPES.array, Porffor.type(v) == Porffor.TYPES.undefined)) v = __Porffor_array_undefinedGet(source as any[], k);
     this[targetOffset + k] = Porffor.fastAnd(Porffor.type(v) == Porffor.TYPES.number, !big) ? v : __Porffor_typedArray_coerce(t, v);
   }
 };

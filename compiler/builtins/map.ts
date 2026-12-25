@@ -68,6 +68,7 @@ export const Map = function (iterable: any): Map {
     const adder: any = __Porffor_object_get(out, 'set');
     if (Porffor.type(adder) != Porffor.TYPES.function) throw new TypeError('Map.prototype.set is not a function');
 
+    if (Porffor.comptime.flag`hasFunc.__Porffor_iterator_ownUsed`) iterable = __Porffor_iterator_ownValues(iterable);
     for (const x of iterable) {
       if (!Porffor.object.isObject(x)) throw new TypeError('Iterator contains non-object');
       if (adder === __Map_prototype_set) Porffor.callThis(__Map_prototype_set, out, x[0], x[1]);

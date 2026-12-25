@@ -120,7 +120,8 @@ export const K = {
   FuncRec: k++,  // a: func ref -> ptr to its static record
   StrJoin: k++,  // a: jsvals[] -> one string of them all
   ArrInit: k++,  // a: arr ptr (inline young), b: index (u32), c: jsval (no grow/barrier)
-  ArrPrefetch: k++ // a: arr ptr, b: index: the object that element is, asked for from memory before a loop reaches it
+  ArrPrefetch: k++, // a: arr ptr, b: index: the object that element is, asked for from memory before a loop reaches it
+  ArrSetSloppy: k++ // as ArrSet: a store that can't be is ignored, not thrown for
 };
 
 export const KNames = [];
@@ -182,6 +183,9 @@ export const Local = (name, type) => {
   }
   return node;
 };
+
+// an i64 local whose size in bits is known: a node of its own, as those by name are one for the whole program
+export const BoundedLocal = (name, bits) => [irHdr(K.Local, T.i64, FX.none), name, bits];
 
 export const Global = (name, type) => {
   const map = globalCaches[type];
@@ -451,8 +455,8 @@ export const StrJoin = parts => {
   return [irHdr(K.StrJoin, T.jsval, fx), parts];
 };
 export const ArrPrefetch = (arr, idx) => [irHdr(K.ArrPrefetch, T.none, fxOf(arr) | fxOf(idx) | FX.writeMem), arr, idx];
-export const ArrSet = (arr, idx, value, grows = 1) => grows
-  ? [irHdr(K.ArrSet, T.none, fxOf(arr) | fxOf(idx) | fxOf(value) | FX.writeMem | FX.call), arr, idx, value]
+export const ArrSet = (arr, idx, value, grows = 1, sloppy = 0) => grows
+  ? [irHdr(sloppy ? K.ArrSetSloppy : K.ArrSet, T.none, fxOf(arr) | fxOf(idx) | fxOf(value) | FX.writeMem | FX.call), arr, idx, value]
   : [irHdr(K.ArrInit, T.none, fxOf(arr) | fxOf(idx) | fxOf(value) | FX.writeMem), arr, idx, value];
 export const ArrLenSet = (arr, len) => [irHdr(K.ArrLenSet, T.none, fxOf(arr) | fxOf(len) | FX.writeMem), arr, len];
 export const LenGet = ptr => [irHdr(K.LenGet, T.i32, fxOf(ptr) | FX.readMem), ptr];

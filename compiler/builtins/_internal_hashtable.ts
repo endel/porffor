@@ -13,12 +13,12 @@ export const __Porffor_hashIdentity = (key: any): i32 => {
   return hash;
 };
 
-// a bucket's tag: an object's pointer, which lookupId matches alone; a string's hash, negative and odd so it is never
-// a pointer, which findSlot compares before the strings
+// a bucket's tag: an object's pointer, which lookupId matches alone; a string's or number's hash, moved up
+// and odd so it is never a pointer, which findSlot compares before the strings and grow places them by
 export const __Porffor_hashtableTag = (key: any, hash: i32): i32 => {
   const t: i32 = Porffor.type(key);
-  if (Porffor.fastOr(t == Porffor.TYPES.string, t == Porffor.TYPES.bytestring)) return hash | -2147483647;
-  if (Porffor.fastOr(t == Porffor.TYPES.number, t == Porffor.TYPES.boolean, t == Porffor.TYPES.undefined, t == Porffor.TYPES.bigint)) return 0;
+  if (Porffor.fastOr(t == Porffor.TYPES.string, t == Porffor.TYPES.bytestring, t == Porffor.TYPES.number)) return (hash << 1) | 1;
+  if (Porffor.fastOr(t == Porffor.TYPES.boolean, t == Porffor.TYPES.undefined, t == Porffor.TYPES.bigint)) return 0;
   return Porffor.IR.ptr(key);
 };
 
@@ -59,14 +59,14 @@ export const __Porffor_hashtableFindSlot = (container: any, key: any, hash: i32)
   const capacity: i32 = Porffor.IR.loadI32(container, 12);
 
   const tk0: i32 = Porffor.type(key);
-  const strTag: i32 = Porffor.fastOr(tk0 == Porffor.TYPES.string, tk0 == Porffor.TYPES.bytestring) ? hash | -2147483647 : 0;
+  const hashTag: i32 = Porffor.fastOr(tk0 == Porffor.TYPES.string, tk0 == Porffor.TYPES.bytestring, tk0 == Porffor.TYPES.number) ? (hash << 1) | 1 : 0;
   let slot: i32 = hash & (capacity - 1);
   while (true) {
     const entry: i32 = Porffor.IR.loadI32(buckets + slot * 8, 0);
     if (entry == 0) return -1;
 
-    // a string key: entries tagged with another hash are other keys
-    if (Porffor.fastAnd(entry != -1, Porffor.fastOr(strTag == 0, Porffor.IR.loadI32(buckets + slot * 8, 4) == strTag))) {
+    // a string or number: entries tagged with another hash are other keys
+    if (Porffor.fastAnd(entry != -1, Porffor.fastOr(hashTag == 0, Porffor.IR.loadI32(buckets + slot * 8, 4) == hashTag))) {
       const keyPtr: i32 = keysEntries + (entry - 1) * 8;
       let existing: any = Porffor.IR.loadJv(keyPtr, 0);
 
@@ -126,6 +126,46 @@ export const __Porffor_hashtableRebuild = (container: any, newCapacity: any): vo
 
     const h: i32 = __Porffor_hashSvz(key);
     __Porffor_hashtableInsert(container, h, i, __Porffor_hashtableTag(key, h));
+  }
+};
+
+// more buckets, the same entries: a string or number goes by its tag, not read again
+export const __Porffor_hashtableGrow = (container: any, newCapacity: i32): void => {
+  // room for the keys and values these buckets take, plus the one that makes them grow again
+  const room: i32 = (newCapacity >> 1) + 1;
+  const keys: any[] = Porffor.IR.loadI32(container, 0);
+  __Porffor_array_ensure(keys, room);
+  const vals: i32 = Porffor.IR.loadI32(container, 4);
+  if (vals != 0) {
+    const valsArr: any[] = vals;
+    __Porffor_array_ensure(valsArr, room);
+  }
+
+  const buckets: i32 = Porffor.malloc(newCapacity * 8);
+  Porffor.IR.fill(buckets, 0, newCapacity * 8);
+  const old: i32 = Porffor.IR.loadI32(container, 8);
+  const oldCapacity: i32 = Porffor.IR.loadI32(container, 12);
+  Porffor.IR.storeI32(container, 8, buckets);
+  Porffor.IR.storeI32(container, 12, newCapacity);
+  Porffor.IR.gcBarrier(container, Porffor.type(container));
+
+  const keysEntries: i32 = Porffor.IR.loadI32(keys, 4);
+  const mask: i32 = newCapacity - 1;
+  for (let i: i32 = 0; i < oldCapacity; i++) {
+    const entry: i32 = Porffor.IR.loadI32(old + i * 8, 0);
+    if (Porffor.fastOr(entry == 0, entry == -1)) continue;
+
+    const tag: i32 = Porffor.IR.loadI32(old + i * 8, 4);
+    let hash: i32 = tag >>> 1;
+    if ((tag & 1) == 0) {
+      const key: any = Porffor.IR.loadJv(keysEntries + (entry - 1) * 8, 0);
+      hash = __Porffor_hashSvz(key);
+    }
+
+    let slot: i32 = hash & mask;
+    while (Porffor.IR.loadI32(buckets + slot * 8, 0) != 0) slot = (slot + 1) & mask;
+    Porffor.IR.storeI32(buckets + slot * 8, 0, entry);
+    Porffor.IR.storeI32(buckets + slot * 8, 4, tag);
   }
 };
 
@@ -194,7 +234,7 @@ export const __Porffor_hashtableLookup = (container: any, key: any): i32 => {
   const buckets: i32 = Porffor.IR.loadI32(container, 8);
   if (buckets == 0) return -1;
 
-  // an int32 key (or -0): its hash inline, entries compared as f64 first
+  // an int32 key (or -0): its hash inline, entries of the same tag compared as f64 first
   if (Porffor.type(key) == Porffor.TYPES.number) {
     const ik: i32 = key | 0;
     if (ik == key) {
@@ -205,11 +245,12 @@ export const __Porffor_hashtableLookup = (container: any, key: any): i32 => {
       h ^= h >>> 16;
       h *= 0x7feb352d;
       h ^= h >>> 15;
+      const tag: i32 = (h << 1) | 1;
       let slot: i32 = h & mask;
       while (true) {
         const entry: i32 = Porffor.IR.loadI32(buckets + slot * 8, 0);
         if (entry == 0) return -1;
-        if (entry != -1) {
+        if (Porffor.fastAnd(Porffor.IR.loadI32(buckets + slot * 8, 4) == tag, entry != -1)) {
           const kp: i32 = keysEntries + (entry - 1) * 8;
           const d: f64 = Porffor.IR.loadF64(kp, 0);
           if (d == ik) return entry - 1;
@@ -241,12 +282,16 @@ export const __Porffor_hashtableAppend = (container: any, key: any, hash: i32): 
   }
 
   const capacity: i32 = Porffor.IR.loadI32(container, 12);
-  // grow at 0.75 load (tombstones occupy slots)
-  if ((index + 1) * 4 > capacity * 3) {
-    if (Porffor.IR.loadI32(container, 16) != 0) __Porffor_hashtableCompact(container);
-    const live: i32 = keys.length;
-    if (live * 4 > capacity * 3) __Porffor_hashtableRebuild(container, capacity * 2);
-    return keys.length - 1;
+  // grow at half full (tombstones occupy slots): a search that finds nothing ends sooner
+  if ((index + 1) * 2 > capacity) {
+    if (Porffor.IR.loadI32(container, 16) != 0) {
+      // the new key among them
+      __Porffor_hashtableCompact(container);
+      if (keys.length * 8 > capacity * 3) __Porffor_hashtableGrow(container, capacity * 2);
+      return keys.length - 1;
+    }
+
+    __Porffor_hashtableGrow(container, capacity * 2);
   }
 
   __Porffor_hashtableInsert(container, hash, index, __Porffor_hashtableTag(key, hash));

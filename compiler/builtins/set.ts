@@ -58,6 +58,7 @@ export const Set = function (iterable: any): Set {
     const adder: any = __Porffor_object_get(out, 'add');
     if (Porffor.type(adder) != Porffor.TYPES.function) throw new TypeError('Set.prototype.add is not a function');
 
+    if (Porffor.comptime.flag`hasFunc.__Porffor_iterator_ownUsed`) iterable = __Porffor_iterator_ownValues(iterable);
     for (const x of iterable) {
       if (adder === __Set_prototype_add) Porffor.callThis(__Set_prototype_add, out, x);
         else adder.call(out, x);
