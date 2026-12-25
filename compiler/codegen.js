@@ -2758,9 +2758,9 @@ const generateCall = (scope, decl, valueUnused = false) => {
           return res;
         };
         let call = shadowable && !primitiveOwners.has(owner) ? shadowed : () => generate(scope, builtinCallNode);
-        // arr.push(x), arr.pop() on an array with no own properties: in place (PORF_NO_PUSH_INLINE)
+        // arr.push(x), arr.pop(), arr.shift() on an array with no own properties: in place (PORF_NO_PUSH_INLINE)
         const inPlace = !globalThis.precompile && !process.env.PORF_NO_PUSH_INLINE && !decl.optional && !args.some(a => a?.type === 'SpreadElement') &&
-          ((x === '__Array_prototype_push' && args.length === 1) || (x === '__Array_prototype_pop' && args.length === 0)) ? (slow => () => {
+          ((x === '__Array_prototype_push' && args.length === 1) || ((x === '__Array_prototype_pop' || x === '__Array_prototype_shift') && args.length === 0)) ? (slow => () => {
           const res = tmp(scope, T.jsval);
           const arr = JvPtr(targetTmp);
           const plain = Bin('==', T.i32, Bin('&', T.i32, Load('i32', arr, 12), Const(T.i32, -8)), Const(T.i32, 0));
@@ -2769,6 +2769,11 @@ const generateCall = (scope, decl, valueUnused = false) => {
             emitIf(scope, Bin('&&', T.i32, plain, Un('!', T.i32, builtinCall(scope, '__Porffor_object_indexKeysUsed', []))),
               () => assign(scope, res, Call('porf_arr_push', [ arr, v ], T.jsval)),
               () => assign(scope, res, coerceValue(generate(scope, { ...shadowable ? fallbackCall : builtinCallNode, arguments: [ identNode(v[N_A]) ] }), T.jsval)));
+          } else if (x === '__Array_prototype_shift') {
+            // holes move as they are while no prototype has an index
+            emitIf(scope, Bin('&&', T.i32, Call('porf_arr_shift_ok', [ arr ], T.i32), Un('!', T.i32, builtinCall(scope, '__Porffor_object_indexKeysUsed', []))),
+              () => assign(scope, res, Call('porf_arr_shift_in', [ arr ], T.jsval)),
+              () => assign(scope, res, coerceValue(slow(), T.jsval)));
           } else {
             emitIf(scope, Bin('&&', T.i32, plain, Call('porf_arr_pop_ok', [ arr ], T.i32)),
               () => assign(scope, res, Call('porf_arr_pop_in', [ arr ], T.jsval)),

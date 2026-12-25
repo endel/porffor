@@ -6565,6 +6565,22 @@ ${sti}__attribute__((always_inline)) jsval porf_arr_pop_in(u32 a) {
   PORF_ARR_LEN(a) = len;
   return v;
 }
+// the first element there and not a hole, nothing beside the elements: shift moves the others down in place
+${sti}__attribute__((always_inline)) i32 porf_arr_shift_ok(u32 a) {
+  const i32 len = PORF_ARR_LEN(a);
+  return len > 0 && len <= PORF_ARR_CAP(a) && PORF_ARR_UNDERLYING(a) == 0 && *(jsbits*)(MEM + PORF_ARR_ENT(a)) != 0;
+}
+${st}jsval porf_arr_shift_in(u32 a) {
+  const u32 n = (u32)PORF_ARR_LEN(a) - 1u;
+  jsbits* e = (jsbits*)(MEM + PORF_ARR_ENT(a));
+  const jsval v = porf_unpack(e[0]);
+  jsbits boxed = 0;
+  for (u32 i = 0; i < n; i++) { const jsbits b = e[i + 1]; e[i] = b; boxed |= (jsbits)(b >= JV_PATTERN); }
+  e[n] = 0;
+  PORF_ARR_LEN(a) = (i32)n;
+  if (boxed) porf_gc_barrier(a, ${TYPES.array});
+  return v;
+}
 // elements from \`from\` up to \`to\` of a, all v
 ${st}void porf_arr_fill(u32 a, u32 from, u32 to, jsval v) {
   if (from >= to) return;
