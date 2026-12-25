@@ -713,6 +713,24 @@ export const __Porffor_array_copy = (dst: any[], at: i32, src: any[], from: i32,
   return done;
 };
 
+// [ …, ...rest ] = src: what src (an array or a byte string) has from there on, a hole read through the prototypes
+export const __Porffor_array_rest = (src: any, from: i32): any[] => {
+  let n: i32 = src.length - from;
+  if (n < 0) n = 0;
+  const out: any[] = Porffor.array.new(Porffor.fastOr(n < 4, n > 65536) ? 4 : n);
+  if (n == 0) return out;
+
+  if (Porffor.type(src) == Porffor.TYPES.array) {
+    if (__Porffor_array_copy(out, 0, src, from, n)) return out;
+    out.length = n;
+    for (let i: i32 = 0; i < n; i++) out[i] = __Porffor_array_has(src, from + i) ? src[from + i] : __Porffor_object_get(src, from + i);
+    return out;
+  }
+
+  for (let i: i32 = 0; i < n; i++) out[i] = src[from + i];
+  return out;
+};
+
 // [ ...src ]: made with room for what src has
 export const __Porffor_array_ofSpread = (src: any): any[] => {
   let n: i32 = 4;

@@ -3559,16 +3559,8 @@ const generatePatternDstr = (scope, tmpPrefix, pattern, init, defaultValue, emit
         if (e.argument.type === 'ArrayPattern' && !rec) {
           elements.push(...e.argument.elements);
         } else {
-          const slice = {
-            type: 'CallExpression',
-            callee: { type: 'Identifier', name: '__Array_prototype_slice' },
-            arguments: [
-              { type: 'Literal', value: i }
-            ],
-            _thisArg: identNode(tmpName),
-            _protoInternalCall: true
-          };
-          emit(e.argument, read(doneName ? { type: 'ConditionalExpression', test: identNode(doneName), consequent: { type: 'ArrayExpression', elements: [] }, alternate: slice } : slice,
+          const rest = { type: 'CallExpression', callee: identNode('__Porffor_array_rest'), arguments: [ identNode(tmpName), { type: 'Literal', value: i } ] };
+          emit(e.argument, read(doneName ? { type: 'ConditionalExpression', test: identNode(doneName), consequent: { type: 'ArrayExpression', elements: [] }, alternate: rest } : rest,
             iterCall('__Porffor_iterator_rest')));
         }
 
