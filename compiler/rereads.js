@@ -5,7 +5,7 @@
 // before (markStore); the rest write new objects, environments and elements. In place: body's lists are changed.
 // An array's elements likewise: where they are and how many (PORF_OPEN) is asked once for a[0], a[1], a[2] and out[0] =,
 // and once for a loop that calls none of the program's functions. Only calls, and a store past the room, change it.
-import { K, T, FX, nKind, nType, nFx, isIrNode, N_A, N_B, N_C, Local, Assign, Select, Const, Call, Bin, Un, If, Convert, JvIsNum, Load } from './ir.js';
+import { K, T, FX, nKind, nType, nFx, isIrNode, N_A, N_B, N_C, Local, Assign, Select, Const, Call, Bin, Un, If, Convert, JvIsNum, JvNum, Load } from './ir.js';
 import { TYPES } from './types.js';
 
 const off = !!process.env.PORF_NO_REREADS, check = !!process.env.PORF_REREADS_CHECK, noRooms = off || !!process.env.PORF_NO_ROOMS;
@@ -44,6 +44,14 @@ const numberIf = n => {
     case K.Add: { const a = numberIf(n[N_A]), b = a && numberIf(n[N_B]); return b && [ ...a, ...b ]; }
   }
   return null;
+};
+
+// a relation of two values at hand tests for numbers itself: its tests, for the flag to be cleared only where they fail
+const relationTests = n => {
+  if (nKind(n) !== K.Cmp || !n[N_C]) return null;
+  for (const x of [ n[N_A], n[N_B] ]) if (!pure(x) || ![ K.Local, K.Const, K.Box ].includes(nKind(x))) return null;
+  const a = numberIf(n[N_A]), b = a && numberIf(n[N_B]);
+  return b && a.length + b.length > 0 ? [ ...a, ...b ] : null;
 };
 
 // ownCall(function's index): one of the program's functions, not a builtin's slow path
@@ -94,7 +102,7 @@ export const shareReads = (func, body, ownCall) => {
       case K.Assign: out.sets.push(nKind(n[N_A]) + ':' + n[N_A][N_A]); return;
       case K.Call: if (!quiet(n[N_A])) { loud(); if (typeof n[N_A] !== 'string' && ownCall(n[N_A])) out.own = true; } return;
       case K.CallDynamic: out.own = true; loud(); return;
-      case K.Add: case K.Cmp: { const a = numberIf(n[N_A]), b = a && numberIf(n[N_B]); if (b) out.tests.push(...a, ...b); else loud(); return; }
+      case K.Add: case K.Cmp: { if (relationTests(n)) { out.slow = true; return; } const a = numberIf(n[N_A]), b = a && numberIf(n[N_B]); if (b) out.tests.push(...a, ...b); else loud(); return; }
       case K.Eq: if (!n[N_A]) { const a = numberIf(n[N_B]), b = a && numberIf(n[N_C]); if (b) out.tests.push(...a, ...b); else loud(); } return;
       // in place while the index is below what the array has room for (porf_arr_store)
       case K.ArrSet: case K.ArrSetSloppy: {
@@ -111,6 +119,8 @@ export const shareReads = (func, body, ownCall) => {
     if (!Array.isArray(n)) return n;
     if (!isIrNode(n)) { let m = null; for (let i = 0; i < n.length; i++) { const x = clearing(n[i]); if (x !== n[i]) (m ??= n.slice())[i] = x; } return m ?? n; }
     if ((nFx(n) & FX.call) === 0) return n;
+    const tests = relationTests(n);
+    if (tests) return Select(tests.reduce((m, x) => Bin('&&', T.i32, m, x)), Bin(n[N_C], T.f64, JvNum(n[N_A]), JvNum(n[N_B])), Call('PORF_DROP', [ sure, n ], T.i32));
     let m = null;
     for (let i = N_A; i < n.length; i++) { const x = clearing(n[i]); if (x !== n[i]) (m ??= n.slice())[i] = x; }
     const kind = nKind(n), loud = kind === K.Call ? !quiet(n[N_A]) : kind === K.CallDynamic || kind === K.StrJoin ||
