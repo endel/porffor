@@ -5917,6 +5917,29 @@ ${sti}__attribute__((always_inline)) jsval porf_arr_pop_in(u32 a) {
   PORF_ARR_LEN(a) = len;
   return v;
 }
+// elements from \`from\` up to \`to\` of a, all v
+${st}void porf_arr_fill(u32 a, u32 from, u32 to, jsval v) {
+  if (from >= to) return;
+  const jsbits b = porf_arr_pack(v);
+  jsbits* e = (jsbits*)(MEM + porf_arr_grow(a, (i32)to));
+  for (u32 i = from; i < to; i++) e[i] = b;
+  if (to > (u32)PORF_ARR_LEN(a)) PORF_ARR_LEN(a) = (i32)to;
+  if (porf_gc_type_can_reference(v.type)) porf_gc_barrier(a, ${TYPES.array});
+}
+// n elements of src into dst, unless one is a hole, which is read through the prototypes
+${st}i32 porf_arr_copy(u32 dst, u32 at, u32 src, u32 from, u32 n) {
+  const u64 end = (u64)from + n;
+  if (end > (u32)PORF_ARR_LEN(src) || end > (u32)PORF_ARR_CAP(src) || (u64)at + n > (1u << 24)) return 0;
+  const jsbits* s = (const jsbits*)(MEM + PORF_ARR_ENT(src) + ((u64)from << 3));
+  jsbits hole = 0, boxed = 0;
+  for (u32 i = 0; i < n; i++) { hole |= (jsbits)(s[i] == 0); boxed |= (jsbits)(s[i] >= JV_PATTERN); }
+  if (hole) return 0;
+  const u32 ent = porf_arr_grow(dst, (i32)(at + n));
+  memmove(MEM + ent + ((u64)at << 3), MEM + PORF_ARR_ENT(src) + ((u64)from << 3), (size_t)n << 3);
+  if (at + n > (u32)PORF_ARR_LEN(dst)) PORF_ARR_LEN(dst) = (i32)(at + n);
+  if (boxed) porf_gc_barrier(dst, ${TYPES.array});
+  return 1;
+}
 ${st}jsval porf_arr_push(u32 a, jsval v) {
   const i32 len = PORF_ARR_LEN(a);
   const u32 ent = porf_arr_grow(a, len + 1);

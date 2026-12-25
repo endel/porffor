@@ -692,6 +692,24 @@ export const __Array_prototype_push = function (this: any, ...items: any[]) {
   return len;
 };
 
+export const __Porffor_array_copy = (dst: any[], at: i32, src: any[], from: i32, n: i32): i32 => {
+  let done: i32 = 0;
+  Porffor.c`${done} = porf_arr_copy((u32)${dst}.val, (u32)${at}, (u32)${src}.val, (u32)${from}, (u32)${n});`;
+  return done;
+};
+
+// [ ...src ]: made with room for what src has
+export const __Porffor_array_ofSpread = (src: any): any[] => {
+  let n: i32 = 4;
+  if (Porffor.type(src) == Porffor.TYPES.array) {
+    n = src.length;
+    if (Porffor.fastOr(n < 4, n > 65536)) n = 4;
+  }
+  const out: any[] = Porffor.array.new(n);
+  __Porffor_array_spread(out, src);
+  return out;
+};
+
 export const __Porffor_array_spread = (arr: any[], src: any) => {
   let len: i32 = arr.length;
 
@@ -740,7 +758,13 @@ export const __Porffor_array_spread = (arr: any[], src: any) => {
 
   const srcLen: i32 = src.length;
   const newLen: i32 = len + srcLen;
+  if (Porffor.type(src) == Porffor.TYPES.array) if (__Porffor_array_copy(arr, len, src, 0, srcLen)) return newLen;
   arr.length = newLen;
+
+  if (Porffor.type(src) == Porffor.TYPES.array) {
+    for (let i: i32 = 0; i < srcLen; i++) arr[i + len] = __Porffor_array_has(src, i) ? src[i] : __Porffor_object_get(src, i);
+    return newLen;
+  }
 
   for (let i: i32 = 0; i < srcLen; i++) {
     arr[i + len] = src[i];
@@ -991,6 +1015,11 @@ export const __Array_prototype_slice = function (this: any, start: any, end: any
   if (Porffor.fastAnd(Porffor.type(O) == Porffor.TYPES.array, Porffor.type(A) == Porffor.TYPES.array)) if (__Porffor_object_underlyingPtr(A) == 0) {
     const src: any[] = O;
     const out: any[] = A;
+    if (count > 0) if (count < 16777216) if (__Porffor_array_copy(out, 0, src, k, count)) {
+      __Porffor_array_setLength(out, count);
+      return out;
+    }
+
     for (; k < final; k++) {
       if (__Porffor_array_has(src, k)) out[n] = src[k];
         else if (__Porffor_array_hasProperty(src, k)) out[n] = __Porffor_object_get(src, k);
@@ -1242,6 +1271,11 @@ export const __Array_prototype_fill = function (this: any, value: any, start: an
   // 9. Repeat, while k < final,
   if (Porffor.type(O) == Porffor.TYPES.array) if (__Porffor_array_fastMutable(O as any[])) {
     const arr: any[] = O;
+    if (final <= 16777216) {
+      Porffor.c`porf_arr_fill((u32)${arr}.val, (u32)${k}, (u32)${final}, ${value});`;
+      return O;
+    }
+
     for (; k < final; k++) arr[k] = value;
     return O;
   }

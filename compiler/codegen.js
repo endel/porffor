@@ -5403,6 +5403,11 @@ const generateArray = (scope, decl, name = '$undeclared', staticAlloc = false) =
       return valOf(reuse(scope, Call('porf_arr_clone_static', [ DataRef(staticArraySeg(scope, items)) ], T.u32)), TYPES.array);
     }
   }
+  // [ ...x ]: made with x's length in mind
+  if (!globalThis.precompile && !staticAlloc && !decl._staticAlloc && elements.length === 1 && elements[0]?.type === 'SpreadElement') {
+    typeUsed(scope, TYPES.array);
+    return builtinCall(scope, '__Porffor_array_ofSpread', [ generate(scope, elements[0].argument) ]);
+  }
   const length = elements.length;
   const capacity = Math.max(length, 2);
 
