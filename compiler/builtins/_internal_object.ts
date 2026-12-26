@@ -3118,6 +3118,93 @@ export const __Porffor_object_addsLearn = (_obj: any, keys: any[], table: i32): 
   Porffor.IR.storeU16(e, 14, size + group * 8);
 };
 
+// Where the prototype of _obj has the methods a run of numbers has taken in (codegen.js, runMethods). entry: _obj's
+// shape (-1 for none), its prototype, that one's shape, how often it was another, how many methods (all i32), and from
+// 20 on for each its hash and where its value and its type are on the prototype (u16s)
+export const __Porffor_object_methodsLearn = (_obj: any, entry: i32): void => {
+  if (Porffor.type(_obj) != Porffor.TYPES.object) return;
+  if (Porffor.IR.ptr(_obj) == 0) return;
+  const shape: i32 = Porffor.IR.loadU16(_obj, 6);
+  if (shape == 0) return;
+  if (Porffor.IR.loadU8(_obj, 5) != Porffor.TYPES.object) return;
+  const holder: i32 = Porffor.IR.loadI32(_obj, 8);
+  if (holder == 0) return;
+  const holderShape: i32 = Porffor.IR.loadU16(holder, 6);
+  if (holderShape == 0) return;
+
+  const n: i32 = Porffor.IR.loadI32(entry, 16);
+  for (let k: i32 = 0; k < n; k++) {
+    const hash: i32 = Porffor.IR.loadI32(entry + 20 + k * 8, 0);
+    if (__Porffor_object_shapeFind(shape, hash) != 0) return;
+    const i: i32 = __Porffor_object_shapeFind(holderShape, hash) - 1;
+    if (i < 0) return;
+    if ((__Porffor_object_slotFlags(Porffor.as(holder, Porffor.TYPES.object), i) & 0b0001) != 0) return;
+  }
+
+  for (let k: i32 = 0; k < n; k++) {
+    const i: i32 = __Porffor_object_shapeFind(holderShape, Porffor.IR.loadI32(entry + 20 + k * 8, 0)) - 1;
+    Porffor.IR.storeU16(entry + 20 + k * 8, 4, 8 + i * 8 + ((i >> 3) << 3));
+    Porffor.IR.storeU16(entry + 20 + k * 8, 6, i + ((i >> 3) << 6));
+  }
+  Porffor.IR.storeI32(entry, 0, shape);
+  Porffor.IR.storeI32(entry, 4, holder);
+  Porffor.IR.storeI32(entry, 8, holderShape);
+};
+
+// Where an object of _obj's shape has the fields a run of numbers uses (codegen.js, genNumberRun). entry: that shape (-1
+// for none), where the two words are that hold their types (u16s, from the object's values), a mask and what is to be
+// under it for each, how often another shape came by, how many fields (u8) and words asked (u8), and from 48 on for each field its hash,
+// where its value and its type are (u16s), the type it must have (0: any) and whether the run stores it
+export const __Porffor_object_fieldsLearn = (_obj: any, entry: i32): void => {
+  if (Porffor.type(_obj) != Porffor.TYPES.object) return;
+  if (Porffor.IR.ptr(_obj) == 0) return;
+  const shape: i32 = Porffor.IR.loadU16(_obj, 6);
+  if (shape == 0) return;
+
+  // a shape that will not do leaves the one there
+  const n: i32 = Porffor.IR.loadU8(entry, 44);
+  let first: i32 = -1;
+  let second: i32 = -1;
+  for (let k: i32 = 0; k < n; k++) {
+    const field: i32 = entry + 48 + k * 12;
+    const i: i32 = __Porffor_object_shapeFind(shape, Porffor.IR.loadI32(field, 0)) - 1;
+    if (i < 0) return;
+    const flags: i32 = __Porffor_object_slotFlags(_obj, i);
+    if ((flags & 0b0001) != 0) return;
+    if (Porffor.IR.loadU8(field, 9) != 0) if ((flags & 0b1000) == 0) return;
+
+    const group: i32 = i >> 3;
+    if (first == -1) first = group;
+    if (group != first) {
+      if (Porffor.IR.loadU8(entry, 45) == 1) return;
+      if (second == -1) second = group;
+      if (group != second) return;
+    }
+  }
+  // (one of which only methods are asked)
+  if (first == -1) first = 0;
+  if (second == -1) second = first;
+
+  for (let i: i32 = 8; i < 40; i += 8) Porffor.IR.storeI64(entry + i, 0, 0);
+  for (let k: i32 = 0; k < n; k++) {
+    const field: i32 = entry + 48 + k * 12;
+    const i: i32 = __Porffor_object_shapeFind(shape, Porffor.IR.loadI32(field, 0)) - 1;
+    const group: i32 = i >> 3;
+    Porffor.IR.storeU16(field, 4, 8 + i * 8 + group * 8);
+    Porffor.IR.storeU16(field, 6, i + group * 64);
+    const type: i32 = Porffor.IR.loadU8(field, 8);
+    if (type != 0) {
+      let word: i32 = 8;
+      if (group != first) word = 24;
+      Porffor.IR.storeU8(entry + word + (i & 7), 0, 255);
+      Porffor.IR.storeU8(entry + word + 8 + (i & 7), 0, type);
+    }
+  }
+  Porffor.IR.storeU16(entry, 4, first * 72);
+  Porffor.IR.storeU16(entry, 6, second * 72);
+  Porffor.IR.storeI32(entry, 0, shape);
+};
+
 // site's key hash, cached past its entries (0: not yet)
 export const __Porffor_object_icHash = (key: any, slot: i32): i32 => {
   let hash: i32 = Porffor.IR.loadI32(slot, 80);

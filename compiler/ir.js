@@ -375,10 +375,11 @@ export const JvNullish = jv => {
 };
 
 // memory
+// (v…: one that may alias any other)
 const ctypeResult = ctype =>
-  ctype === 'f64' ? T.f64 :
-  ctype === 'f32' ? T.f64 : // f32 widened on load
-  ctype === 'u64' || ctype === 'i64' ? T.i64 :
+  ctype === 'f64' || ctype === 'vf64' ? T.f64 :
+  ctype === 'f32' || ctype === 'vf32' ? T.f64 : // f32 widened on load
+  ctype === 'u64' || ctype === 'i64' || ctype === 'vi64' ? T.i64 :
   ctype === 'jsval' ? T.jsval :
   T.i32;
 

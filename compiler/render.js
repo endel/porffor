@@ -8,6 +8,7 @@ import { TYPES, ITERATOR_TYPES } from './types.js';
 import { ieee754_binary64 } from './encoding.js';
 
 // C type per IR value type
+const memType = ctype => ctype === 'i8' ? 'int8_t' : ctype === 'i16' ? 'int16_t' : ctype[0] === 'v' ? 'porf_' + ctype : ctype;
 const CT = [];
 CT[T.none] = 'void';
 CT[T.f64] = 'f64';
@@ -89,7 +90,7 @@ const uniqueName = (name, used) => {
 const JV_PATTERN = 0xFFF8000000000000n;
 const jvConstBits = (typeId, payload) =>
   JV_PATTERN | (BigInt(typeId & 0xFF) << 43n) | BigInt(payload >>> 0);
-const JV_ZERO_BITS = jvConstBits(TYPES.number, 0);
+const JV_HOLE_BITS = jvConstBits(TYPES.undefined, 1);
 
 // lz4 block format, chained-hash lazy matching (~lz4hc ratio, ~25% smaller than greedy).
 // used by --compress-data to shrink the static data image in the binary
@@ -667,28 +668,28 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
     return false;
   };
 
+  // reads before the write they feed
+  const eachLocal = (node, fn) => {
+    if (!Array.isArray(node)) return;
+    if (!isNode(node)) {
+      for (let i = 0; i < node.length; i++) eachLocal(node[i], fn);
+      return;
+    }
+    const k = nKind(node);
+    if (k === K.Local) return fn(node[N_A], false);
+    if (k === K.Assign) {
+      eachLocal(node[N_B], fn);
+      if (nKind(node[N_A]) === K.Local) return fn(node[N_A][N_A], true);
+      return;
+    }
+    for (let i = 1; i < node.length; i++) eachLocal(node[i], fn);
+    // inline c can also write through any of its references
+    if (k === K.RawC) for (const ref of node[N_B]) if (isNode(ref) && nKind(ref) === K.Local) fn(ref[N_A], true);
+  };
   // locals written in a try and read past its longjmp (C11 7.13.2.1p3)
   const tryVolatiles = body => {
     const refs = new Map(), out = new Set();
-    // reads before the write they feed
-    const each = (node, fn) => {
-      if (!Array.isArray(node)) return;
-      if (!isNode(node)) {
-        for (let i = 0; i < node.length; i++) each(node[i], fn);
-        return;
-      }
-      const k = nKind(node);
-      if (k === K.Local) return fn(node[N_A], false);
-      if (k === K.Assign) {
-        each(node[N_B], fn);
-        if (nKind(node[N_A]) === K.Local) return fn(node[N_A][N_A], true);
-        return;
-      }
-      for (let i = 1; i < node.length; i++) each(node[i], fn);
-      // inline c can also write through any of its references
-      if (k === K.RawC) for (const ref of node[N_B]) if (isNode(ref) && nKind(ref) === K.Local) fn(ref[N_A], true);
-    };
-    each(body, name => refs.set(name, (refs.get(name) ?? 0) + 1));
+    eachLocal(body, name => refs.set(name, (refs.get(name) ?? 0) + 1));
     const findTries = (node, inLoop) => {
       if (!Array.isArray(node)) return;
       if (!isNode(node)) {
@@ -698,7 +699,7 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
       const k = nKind(node);
       if (k === K.Try) {
         const inner = new Map(), written = new Set(), liveIn = new Set();
-        each(node[N_A], (name, write) => {
+        eachLocal(node[N_A], (name, write) => {
           if (!inner.has(name) && !write) liveIn.add(name);
           inner.set(name, (inner.get(name) ?? 0) + 1);
           if (write) written.add(name);
@@ -711,6 +712,23 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
     };
     findTries(body, false);
     return out;
+  };
+
+  // A function that is a run of numbers from beginning to end (codegen.js, genNumberRun): where its ordinary copy is in its
+  // body, which is then a function of its own, so that the short one saves no registers for the long one. It gets the
+  // parameters: nothing else that was set before may be read there
+  const usualAt = f => {
+    const at = f.usual && !f.hasTry && !f.isModule && !ALWAYS_INLINE.has(f.name) ? f.body.indexOf(f.usual) : -1;
+    if (at === -1 || f.body.length - at > 2) return -1;
+    const before = new Set(), seen = new Set(f.params.map(p => p.name));
+    eachLocal(f.body.slice(0, at), (name, write) => { if (write) before.add(name); });
+    let apart = true;
+    // a statement's temporaries (#61) are set first, whichever way it goes
+    eachLocal([ f.usual[N_B], ...f.body.slice(at + 1) ], (name, write) => {
+      if (!seen.has(name) && before.has(name) && (!write || !/^#\d+$/.test(name))) apart = false;
+      seen.add(name);
+    });
+    return apart ? at : -1;
   };
 
   // a leading simple test that returns is inlined before direct calls
@@ -928,7 +946,7 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
         }
         if (ctype === 'jsval') { exprPrec = P_POSTFIX; return `porf_unpack(*(jsbits*)(${addr}))`; }
         exprPrec = P_UNARY;
-        return `*(${ctype === 'i8' ? 'int8_t' : ctype === 'i16' ? 'int16_t' : ctype}*)(${addr})`;
+        return `*(${memType(ctype)}*)(${addr})`;
       }
 
       case K.Call: {
@@ -1072,7 +1090,7 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
           const un = { i16: 'u16', i32: 'u32', i64: 'u64', jsval: 'u64' }[ctype] ?? ctype;
           emit(`${ind()}porf_store_un_${un}(${addr}, ${ctype === 'jsval' ? packArg(value) : rx(value, P_COMMA)});\n`);
         } else if (ctype === 'jsval') emit(`${ind()}*(jsbits*)(${addr}) = ${packArg(value)};\n`);
-          else emit(`${ind()}*(${ctype === 'i8' ? 'int8_t' : ctype === 'i16' ? 'int16_t' : ctype}*)(${addr}) = ${rx(value, P_COMMA)};\n`);
+          else emit(`${ind()}*(${memType(ctype)}*)(${addr}) = ${rx(value, P_COMMA)};\n`);
         return;
       }
 
@@ -1764,6 +1782,7 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
     activeTryDepth = 0;
     loopStack.length = 0;
     usedLabels = new Set();
+    labelTry.clear(); // a jump forward (a fast way's) finds none, and stays as deep
     const volatiles = f.hasTry ? new Set([ ...tryVolatiles(f.body) ].map(local)) : null;
     for (const [n, t] of locals) emit(`  ${volatiles?.has(n) ? 'volatile ' : ''}${CT[t]} ${n}${t === T.jsval ? ' = JV_UNDEFINED' : ' = 0'};\n`);
 
@@ -1816,12 +1835,24 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
     activeTryDepth = 0;
     loopStack.length = 0;
     usedLabels = new Set();
+    labelTry.clear(); // a jump forward (a fast way's) finds none, and stays as deep
     const paramNames = new Set(f.params.map(p => p.name));
     for (let i = 0; i < f.locals.length; i += 2) {
       const name = f.locals[i], t = f.locals[i + 1];
       if (!paramNames.has(name)) emit(`  ${qual(name)}${CT[t]} ${local(name)}${t === T.jsval ? ' = JV_UNDEFINED' : ' = 0'};\n`);
     }
-    renderStmts(f.body);
+    const at = usualAt(f);
+    let usual = null;
+    if (at === -1) renderStmts(f.body);
+      else {
+        const vars = emitBuf.splice(0).join('');
+        const text = stmts => { renderStmts(stmts); return emitBuf.splice(0).join(''); };
+        const run = text(f.body.slice(0, at)), test = rx(f.usual[N_A], P_COMMA), ordinary = text(f.usual[N_B]), end = text(f.body.slice(at + 1));
+        const name = fnSym(f) + '_usual', call = `${name}(${f.params.map(p => local(p.name)).join(', ')})`;
+        usual = `PORF_NOINLINE PORF_CC ${ret} ${name}(${params || 'void'}) {\n${vars}${ordinary}${end}}\n\n`;
+        emit(`  extern PORF_CC ${ret} ${name}(${f.params.map(p => CT[p.type]).join(', ') || 'void'});\n`);
+        emit(`${vars}${run}  if (${test}) ${f.retType === T.none ? `{ ${call}; return; }` : `return ${call};`}\n${end}`);
+      }
     const body = emitBuf.join('');
     emitBuf = saved;
     // A function with a try in it stays in one piece: a setjmp is only good while the function that called it has
@@ -1838,6 +1869,8 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
     emit(`${hashCache ? 'static inline __attribute__((always_inline)) ' : attrs}PORF_CC ${ret} ${fnSym(f)}${hashCache ? '_raw' : ''}(${params || 'void'}) {\n`);
     emit(body);
     emit(`}\n\n`);
+    if (!split) emit(usual ?? '');
+    if (split) cur.usual = usual;
     if (hashCache) {
       const arg = params.trim().split(/\s+/).pop();
       emit(`static struct { u32 p, n, t, ep; i32 h; } porf_strhash_c[4096];
@@ -2188,7 +2221,7 @@ ${st}PORF_THK_ATTR PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
       const p = fnParts[f.index];
       p.chunks = [ p.chunks.concat(p.out).join('') ];
       p.out = null;
-      p.beside = usesDynReg ? thunkText(f) : '';
+      p.beside = (p.usual ?? '') + (usesDynReg ? thunkText(f) : '');
       // last function of the unit
       const u = unitOf(f);
       if (u !== 'main' && (i + 1 === linkFuncs.length || unitOf(linkFuncs[i + 1]) !== u)) renderUnit(u);
@@ -2235,14 +2268,13 @@ ${st}PORF_THK_ATTR PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
           const it = items[j];
           const dst = off + 16 + j * 8;
           if (it.num !== undefined) {
-            if (it.num === 0 && 1 / it.num === Infinity) writeU64(dst, JV_ZERO_BITS);
-              else writeBytes(dst, ieee754_binary64(it.num));
+            writeBytes(dst, ieee754_binary64(it.num));
           } else if (it.str !== undefined) {
             writeU64(dst, jvConstBits(it.jvType ?? TYPES.bytestring, dataOffsets[it.str]));
           } else if (it.arr !== undefined) {
             writeU64(dst, jvConstBits(TYPES.array, dataOffsets[it.arr]));
           } else if (it.hole) {
-            writeU64(dst, 0n);
+            writeU64(dst, JV_HOLE_BITS);
           } else {
             writeU64(dst, jvConstBits(it.jvType, it.payload));
           }
@@ -2548,7 +2580,7 @@ ${st}PORF_NOINLINE jsval porf_async_call_sync(u32 idx, jsval callee, u32 env, js
 	  if (cap < 4) cap = 4;
 	  const u32 a = porf_alloc(16 + ((u32)cap << 3), type);
 	  PORF_ARR_LEN(a) = len; PORF_ARR_ENT(a) = a + 16; PORF_ARR_CAP(a) = cap; PORF_ARR_UNDERLYING(a) = 0;
-	  memset(MEM + PORF_ARR_ENT(a), 0, (size_t)cap << 3);
+	  porf_arr_holes(PORF_ARR_ENT(a), (u32)cap);
 	  return a;
 	}
 
@@ -2722,9 +2754,9 @@ ${st}jsval porf_call_dynamic_arr(jsval fn, jsval thisv, jsval newtv, jsval arr) 
   const i32 argc = PORF_ARR_LEN(a);
   jsbits* argv = (jsbits*)(MEM + PORF_ARR_ENT(a));
   for (i32 i = 0; i < argc; i++) {
-    if (argv[i] == 0) {
+    if (argv[i] == JV_HOLE_BITS) {
       jsbits* dense = argc > 0 ? (jsbits*)malloc((size_t)argc * sizeof(jsbits)) : NULL;
-      for (i32 j = 0; j < argc; j++) dense[j] = argv[j] == 0 ? JV_UNDEFINED_BITS : argv[j];
+      for (i32 j = 0; j < argc; j++) dense[j] = argv[j] == JV_HOLE_BITS ? JV_UNDEFINED_BITS : argv[j];
       const jsval out = porf_call_dynamic(fn, thisv, newtv, argc, dense);
       free(dense);
       return out;
@@ -5259,7 +5291,7 @@ static void porf_gc_verify_marks(void) {
       const u32 ent = *(u32*)(MEM + body + 4);
       for (u32 i = 0; i < len && i < cap; i++) {
         const jsbits b = *(jsbits*)(MEM + ent + ((u64)i << 3));
-        if (b == 0) continue;
+        if (b == JV_HOLE_BITS) continue;
         const jsval v = porf_unpack(b);
         porf_gc_verify_ref(body, "array", i, v.val, v.type);
       }
@@ -5516,6 +5548,9 @@ typedef double f64;
 // a full word of type: gcc handles a padded i32 half with partial register moves and merges
 typedef struct jsval { f64 val; u64 type; } jsval;
 typedef u64 jsbits;
+// elements of typed arrays, which may be over the same memory
+${[ 'f32', 'f64', 'i32', 'u32', 'i64', 'u16' ].map(x => `typedef ${x} porf_v${x} __attribute__((may_alias));`).join('\n')}
+typedef int16_t porf_vi16 __attribute__((may_alias));
 
 
 // what the units share is in this image: said where it is declared (-fvisibility covers only definitions), or each
@@ -5685,7 +5720,8 @@ extern const u32 porf_static_end;
 #define JV_TYPE_MASK (0xFFull << 43)
 #define JV_UNDEFINED_BITS (JV_PATTERN | ((u64)${TYPES.undefined} << 43))
 #define JV_UNDEFINED ((jsval){0.0, ${TYPES.undefined}})
-#define JV_ZERO_BITS (JV_PATTERN | ((u64)${TYPES.number} << 43))
+// an element that isn't there, so that an array of numbers is one of plain doubles
+#define JV_HOLE_BITS (JV_UNDEFINED_BITS | 1ull)
 
 #define PORF_PROMISE_RESULT 0
 #define PORF_PROMISE_FULFILL_HEAD 8
@@ -5749,13 +5785,13 @@ static inline jsbits porf_pack(jsval v) {
   return JV_PATTERN | ((u64)(v.type & 0xFF) << 43) | (u64)(u32)v.val;
 }
 ${sti}jsbits porf_arr_pack(jsval v) {
-  const jsbits b = porf_pack(v);
-  return b == 0 ? JV_ZERO_BITS : b;
+  return v.type == ${TYPES.undefined} ? JV_UNDEFINED_BITS : porf_pack(v);
 }
+static inline void porf_arr_holes(u32 at, u32 n) { jsbits* e = (jsbits*)(MEM + at); for (u32 i = 0; i < n; i++) e[i] = JV_HOLE_BITS; }
 // an element's store: a number straight from its register, as an integer register's way there takes longer than all else
 // (as jsbits, never as a double: strict aliasing would let the C compiler move it past a load of jsbits)
 static inline void porf_arr_put(u64 at, jsval v) {
-  if (v.type == ${TYPES.number} && (v.val < 0 || v.val > 0)) *(jsbits*)(MEM + at) = porf_f64_to_bits(v.val);
+  if (v.type == ${TYPES.number} && v.val == v.val) *(jsbits*)(MEM + at) = porf_f64_to_bits(v.val);
     else *(jsbits*)(MEM + at) = porf_arr_pack(v);
 }
 ${st}PORF_NOINLINE jsval porf_unpack_bigint(jsbits b) {
@@ -5780,7 +5816,7 @@ static i32 porf_ta_numbers(i32 dp, i32 type, i32 arr, i32 len) {
 #define PORF_TA_NUMBERS(CT, FITS, V) { \\
     CT* d = (CT*)(MEM + (u32)dp); \\
     for (; i < n; i++) { \\
-      if (s[i] == 0) break; \\
+      if (s[i] == JV_HOLE_BITS) break; \\
       const jsval v = porf_unpack(s[i]); \\
       if (v.type != ${TYPES.number} || !(FITS)) break; \\
       d[i] = (CT)(V); \\
@@ -6054,11 +6090,11 @@ static PORF_LEAF f64 porf_ta_load(i32 t, u32 at, u32 i) {
   switch (t) {
     case ${TYPES.uint8array}: case ${TYPES.uint8clampedarray}: return p[i];
     case ${TYPES.int8array}: return ((const int8_t*)p)[i];
-    case ${TYPES.uint16array}: return ((const u16*)p)[i];
-    case ${TYPES.int16array}: return ((const int16_t*)p)[i];
-    case ${TYPES.uint32array}: return ((const u32*)p)[i];
-    case ${TYPES.int32array}: return ((const i32*)p)[i];
-    default: return ((const f64*)p)[i];
+    case ${TYPES.uint16array}: return ((const porf_vu16*)p)[i];
+    case ${TYPES.int16array}: return ((const porf_vi16*)p)[i];
+    case ${TYPES.uint32array}: return ((const porf_vu32*)p)[i];
+    case ${TYPES.int32array}: return ((const porf_vi32*)p)[i];
+    default: return ((const porf_vf64*)p)[i];
   }
 }
 static PORF_LEAF void porf_ta_store(i32 t, u32 at, u32 i, f64 v) {
@@ -6066,9 +6102,9 @@ static PORF_LEAF void porf_ta_store(i32 t, u32 at, u32 i, f64 v) {
   switch (t) {
     case ${TYPES.uint8array}: case ${TYPES.int8array}: p[i] = (u8)porf_to_uint32(v); return;
     case ${TYPES.uint8clampedarray}: p[i] = (u8)porf_f64_to_u32(porf_nearest(porf_f64_min(v, 255.0))); return;
-    case ${TYPES.uint16array}: case ${TYPES.int16array}: ((u16*)p)[i] = (u16)porf_to_uint32(v); return;
-    case ${TYPES.uint32array}: case ${TYPES.int32array}: ((u32*)p)[i] = porf_to_uint32(v); return;
-    default: ((f64*)p)[i] = v;
+    case ${TYPES.uint16array}: case ${TYPES.int16array}: ((porf_vu16*)p)[i] = (u16)porf_to_uint32(v); return;
+    case ${TYPES.uint32array}: case ${TYPES.int32array}: ((porf_vu32*)p)[i] = porf_to_uint32(v); return;
+    default: ((porf_vf64*)p)[i] = v;
   }
 }
 static inline f64 porf_f64_max(f64 a, f64 b) { return a != a ? a : b != b ? b : a > b ? a : b; }
@@ -6393,10 +6429,28 @@ ${st}void porf_idle_sleep(f64 ms) {
 // of a typed array of type t: none for one that works its length out, or whose buffer can't be written
 #define PORF_OPEN_TYPED(at, a, t) ({ const jsval o_ = (a); u32 n_ = 0; if (porf_jv_type(o_) == (t)) { const u32 p_ = (u32)o_.val; \\
     n_ = *(u32*)(MEM + p_); if (n_ == 0xFFFFFFFFu) n_ = 0; else at = *(u32*)(MEM + p_ + 4); } n_; })
+// an array's elements in a run of numbers (codegen.js, genNumberRun), of an array whose elements are at at: is it a
+// number, the number, and a store of one
+static inline f64 porf_num_at(u32 at, i64 i) { return porf_bits_to_f64(*(jsbits*)(MEM + at + ((u64)i << 3))); }
+static inline i32 porf_num_ok(f64 d) { return d == d; }
+// a NaN if one of the two is (elsewhere perhaps with infinities too, which then go the ordinary way). Several flags are set
+// one at a time, this is done to four pairs at once
+#if defined(__aarch64__) && defined(__clang__)
+static inline f64 porf_num_both(f64 a, f64 b) { return __builtin_elementwise_maximum(a, b); }
+#else
+static inline f64 porf_num_both(f64 a, f64 b) { return a + b; }
+#endif
+// an object there (0: none), or what else elements or fields may be taken from (undefined: a number)
+static inline u32 porf_object_at(u32 at, i64 i) { const jsbits b = *(jsbits*)(MEM + at + ((u64)i << 3)); return (b >> 43) == ((JV_PATTERN >> 43) | ${TYPES.object}) ? (u32)b : 0; }
+static inline jsval porf_place_at(u32 at, i64 i) { const jsbits b = *(jsbits*)(MEM + at + ((u64)i << 3)); return (b & JV_PATTERN) == JV_PATTERN ? porf_box((f64)(u32)b, (i32)((b >> 43) & 0xff)) : JV_UNDEFINED; }
+// eight fields' types (a byte each): those under the mask numbers, or as in want
+static inline i32 porf_types_numbers(i64 types, i64 mask) { return ((types ^ 0x0101010101010101ll) & mask) == 0; }
+static inline i32 porf_types_are(i64 types, i64 mask, i64 want) { return ((types ^ want) & mask) == 0; }
+static inline void porf_num_put(u32 at, i64 i, f64 v) { porf_arr_put(at + ((u64)i << 3), porf_box_num(v)); }
 #define PORF_SURE(sure, room, open) (__builtin_expect(!!(sure), 1) ? room : open)
 #define PORF_GET(v, at, n, i) ({ i32 q_ = 0; if (__builtin_expect(!!((u64)(i) < (u64)(n)), 1)) { \\
     const jsbits b_ = *(jsbits*)(MEM + (at) + ((u64)(i) << 3)); \\
-    if (__builtin_expect(!!(b_ - 1 < JV_PATTERN - 1), 1)) { v = porf_box_num(porf_bits_to_f64(b_)); q_ = 1; } \\
+    if (__builtin_expect(!!(b_ < JV_PATTERN), 1)) { v = porf_box_num(porf_bits_to_f64(b_)); q_ = 1; } \\
     else if ((b_ & JV_TYPE_MASK) != 0) { q_ = 1; \\
       if (b_ & (1ull << 42)) v = porf_unpack_bigint(b_); else v = (jsval){(f64)(u32)b_, (i32)((b_ >> 43) & 0xFF)}; } } q_; })
 #define PORF_PUT(v, at, n, i) ({ i32 q_ = 0; if (__builtin_expect(!!((u64)(i) < (u64)(n)), 1)) { const jsval w_ = (v); \\
@@ -6415,8 +6469,8 @@ ${st}u32 porf_arr_new(i32 len, i32 cap) {
   const u32 a = porf_alloc(16 + ((u32)cap << 3), ${TYPES.array});
   PORF_ARR_LEN(a) = len; PORF_ARR_ENT(a) = a + 16; PORF_ARR_CAP(a) = cap; PORF_ARR_UNDERLYING(a) = 0;
   // the usual empty literal: four stores, not a library call clang makes of the fill
-  if (cap == 4) { jsbits *const h = (jsbits*)(MEM + a + 16); h[0] = 0; h[1] = 0; h[2] = 0; h[3] = 0; }
-    else memset(MEM + PORF_ARR_ENT(a), 0, (size_t)cap << 3);
+  if (cap == 4) { jsbits *const h = (jsbits*)(MEM + a + 16); h[0] = h[1] = h[2] = h[3] = JV_HOLE_BITS; }
+    else porf_arr_holes(PORF_ARR_ENT(a), (u32)cap);
   return a;
 }
 
@@ -6437,13 +6491,13 @@ ${st}PORF_NOINLINE void porf_arr_init_v(u32 a, u32 i, jsval v) { porf_arr_init(a
 // length can exceed capacity (a.length = n doesn't grow): slots past cap are holes
 ${sti}int porf_arr_has_own(u32 a, u32 i) {
   if (i >= (u32)PORF_ARR_LEN(a) || i >= (u32)PORF_ARR_CAP(a)) return 0;
-  return *(jsbits*)(MEM + PORF_ARR_ENT(a) + ((u64)i << 3)) != 0;
+  return *(jsbits*)(MEM + PORF_ARR_ENT(a) + ((u64)i << 3)) != JV_HOLE_BITS;
 }
 
 ${sti}__attribute__((always_inline)) jsval porf_arr_get(u32 a, u32 i) {
   if (i >= (u32)PORF_ARR_LEN(a) || i >= (u32)PORF_ARR_CAP(a)) return JV_UNDEFINED;
   const jsbits b = *(jsbits*)(MEM + PORF_ARR_ENT(a) + ((u64)i << 3));
-  if (b == 0) return JV_UNDEFINED;
+  if (b == JV_HOLE_BITS) return JV_UNDEFINED;
   return porf_unpack(b);
 }
 
@@ -6475,7 +6529,7 @@ ${st}PORF_NOINLINE u32 porf_arr_grow(u32 a, u32 need) {
   const u32 old = PORF_ARR_ENT(a);
   memcpy(MEM + ent, MEM + old, (size_t)copy << 3);
   const u32 zend = porf_gc_alloc_size(ent, req);
-  if (zend > (copy << 3)) memset(MEM + ent + ((u64)copy << 3), 0, (size_t)zend - ((size_t)copy << 3));
+  if (zend > (copy << 3)) porf_arr_holes(ent + ((u32)copy << 3), zend / 8u - (u32)copy);
   if (zend > req && (zend >> 3) <= (PORF_HEAP_LIMIT >> 3)) cap = zend >> 3;
   porf_gc_entries_moved(old != a + 16u ? old : 0u, ent);
   PORF_ARR_ENT(a) = ent; PORF_ARR_CAP(a) = (i32)((u32)cap | asks);
@@ -6588,7 +6642,7 @@ PORF_NOINLINE static void porf_iter_unwind(void) {
 ` : ''}
 ${st}void porf_arr_delete(u32 a, u32 i) {
   if (i >= (u32)PORF_ARR_LEN(a) || i >= (u32)PORF_ARR_CAP(a)) return;
-  *(jsbits*)(MEM + PORF_ARR_ENT(a) + ((u64)i << 3)) = 0;
+  *(jsbits*)(MEM + PORF_ARR_ENT(a) + ((u64)i << 3)) = JV_HOLE_BITS;
 }
 
 ${st}void porf_arr_set_len(u32 a, u32 new_len) {
@@ -6600,7 +6654,7 @@ ${st}void porf_arr_set_len(u32 a, u32 new_len) {
   if (new_len < old_len) {
     const u32 cap = (u32)PORF_ARR_CAP(a);
     const u32 clear = old_len < cap ? old_len : cap;
-    if (new_len < clear) memset(MEM + PORF_ARR_ENT(a) + ((u64)new_len << 3), 0, ((size_t)clear - new_len) << 3);
+    if (new_len < clear) porf_arr_holes(PORF_ARR_ENT(a) + (new_len << 3), clear - new_len);
   }
   PORF_ARR_LEN(a) = (i32)new_len;
 }
@@ -6608,20 +6662,20 @@ ${st}void porf_arr_set_len(u32 a, u32 new_len) {
 // the last element there and not a hole: pop takes it in place
 ${sti}__attribute__((always_inline)) i32 porf_arr_pop_ok(u32 a) {
   const i32 len = PORF_ARR_LEN(a);
-  return len > 0 && len <= PORF_ARR_CAP(a) && *(jsbits*)(MEM + PORF_ARR_ENT(a) + ((u64)(len - 1) << 3)) != 0;
+  return len > 0 && len <= PORF_ARR_CAP(a) && *(jsbits*)(MEM + PORF_ARR_ENT(a) + ((u64)(len - 1) << 3)) != JV_HOLE_BITS;
 }
 ${sti}__attribute__((always_inline)) jsval porf_arr_pop_in(u32 a) {
   const i32 len = PORF_ARR_LEN(a) - 1;
   jsbits* slot = (jsbits*)(MEM + PORF_ARR_ENT(a) + ((u64)len << 3));
   const jsval v = porf_unpack(*slot);
-  *slot = 0;
+  *slot = JV_HOLE_BITS;
   PORF_ARR_LEN(a) = len;
   return v;
 }
 // the first element there and not a hole, nothing beside the elements: shift moves the others down in place
 ${sti}__attribute__((always_inline)) i32 porf_arr_shift_ok(u32 a) {
   const i32 len = PORF_ARR_LEN(a);
-  return len > 0 && len <= PORF_ARR_CAP(a) && PORF_ARR_UNDERLYING(a) == 0 && *(jsbits*)(MEM + PORF_ARR_ENT(a)) != 0;
+  return len > 0 && len <= PORF_ARR_CAP(a) && PORF_ARR_UNDERLYING(a) == 0 && *(jsbits*)(MEM + PORF_ARR_ENT(a)) != JV_HOLE_BITS;
 }
 ${st}jsval porf_arr_shift_in(u32 a) {
   const u32 n = (u32)PORF_ARR_LEN(a) - 1u;
@@ -6629,7 +6683,7 @@ ${st}jsval porf_arr_shift_in(u32 a) {
   const jsval v = porf_unpack(e[0]);
   jsbits boxed = 0;
   for (u32 i = 0; i < n; i++) { const jsbits b = e[i + 1]; e[i] = b; boxed |= (jsbits)(b >= JV_PATTERN); }
-  e[n] = 0;
+  e[n] = JV_HOLE_BITS;
   PORF_ARR_LEN(a) = (i32)n;
   if (boxed) porf_gc_barrier(a, ${TYPES.array});
   return v;
@@ -6649,7 +6703,7 @@ ${st}i32 porf_arr_copy(u32 dst, u32 at, u32 src, u32 from, u32 n) {
   if (end > (u32)PORF_ARR_LEN(src) || end > (u32)PORF_ARR_CAP(src) || (u64)at + n > (1u << 24)) return 0;
   const jsbits* s = (const jsbits*)(MEM + PORF_ARR_ENT(src) + ((u64)from << 3));
   jsbits hole = 0, boxed = 0;
-  for (u32 i = 0; i < n; i++) { hole |= (jsbits)(s[i] == 0); boxed |= (jsbits)(s[i] >= JV_PATTERN); }
+  for (u32 i = 0; i < n; i++) { hole |= (jsbits)(s[i] == JV_HOLE_BITS); boxed |= (jsbits)(s[i] >= JV_PATTERN); }
   if (hole) return 0;
   const u32 ent = porf_arr_grow(dst, (i32)(at + n));
   memmove(MEM + ent + ((u64)at << 3), MEM + PORF_ARR_ENT(src) + ((u64)from << 3), (size_t)n << 3);

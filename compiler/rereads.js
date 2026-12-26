@@ -16,7 +16,8 @@ const named = o => nKind(o) === K.Local || nKind(o) === K.Global;
 // node: the value of property key (its string's address) of o; or the statement that stores v there
 export const markRead = (node, o, key) => { const id = keyId(key); if (!off && id != null && named(o)) reads.set(node, { o, id }); return node; };
 export const markStore = (node, o, key, v) => { const id = keyId(key); if (!off && node != null) stores.set(node, { o: named(o) ? o : null, id, v }); return node; };
-export const markStores = node => { if (!off && node != null) stores.set(node, { o: null, id: null }); };
+// a statement that stores more than one: these properties of any object, or whatever it may be
+export const markStores = (node, keys = null) => { if (!off && node != null) stores.set(node, { o: null, id: null, ids: keys?.map(keyId) }); };
 
 const pure = x => (nFx(x) & (FX.call | FX.writeLocal)) === 0;
 // node: the statement that reads element index (an i64) of o into res, or stores v there (and in res, when there is one).
@@ -32,7 +33,7 @@ export const markTyped = (node, o, index, type, inRange, fixed = false) => {
 const opened = (e, o = e.o) => Call(e.kind !== '' ? 'PORF_OPEN_TYPED' : e.stores ? 'PORF_OPEN_STORES' : 'PORF_OPEN', [ e.seen, o, ...(e.kind === '' ? [] : [ Const(T.i32, e.kind) ]) ], T.u32);
 
 // of the runtime's functions, those that run no JavaScript and change no property
-const quietCalls = new Set([ 'porf_box', 'porf_box_num', 'porf_bits_to_f64', 'porf_str_eq', 'porf_str_is', 'porf_str_append', 'porf_str_seal', 'porf_type_has_underlying', 'porf_ic_count', 'porf_math_pow', 'porf_env_new', 'porf_fn_new', 'porf_arr_new', 'porf_arr_clone_static', 'porf_ta_load', 'porf_ta_store', 'PORF_KEEP' ]);
+const quietCalls = new Set([ 'porf_box', 'porf_box_num', 'porf_bits_to_f64', 'porf_str_eq', 'porf_str_is', 'porf_str_append', 'porf_str_seal', 'porf_type_has_underlying', 'porf_ic_count', 'porf_math_pow', 'porf_env_new', 'porf_fn_new', 'porf_arr_new', 'porf_arr_clone_static', 'porf_ta_load', 'porf_ta_store', 'porf_num_at', 'porf_num_ok', 'porf_num_both', 'porf_num_put', 'porf_object_at', 'porf_place_at', 'porf_types_are', 'porf_types_numbers', 'PORF_KEEP' ]);
 const quiet = f => typeof f === 'string' && (quietCalls.has(f) || f.startsWith('porf_math_'));
 
 // a value that is a number whenever the tests returned hold; null when that can't be told
@@ -235,7 +236,7 @@ export const shareReads = (func, body, ownCall) => {
           }
           head(step(s[N_A], false)); arms(s[N_B], s[N_C]);
           if (st) {
-            if (st.id == null) dropAll(); else dropKey(st.id);
+            if (st.ids) st.ids.forEach(dropKey); else if (st.id == null) dropAll(); else dropKey(st.id);
             if (st.id != null && st.o) { const base = idOf(st.o); entry(at, base, base + '.' + st.id); through(base); }
           }
           break;
