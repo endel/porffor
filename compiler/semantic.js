@@ -353,7 +353,16 @@ const linearInt = (node, deps) => {
   return true;
 };
 
-// always an int32 when a number: locals only written these can live in an i32. deps.wide: an int32, one stepped by
+const INT32_OPS = new Set([ '|', '&', '^', '<<', '>>' ]);
+const isInt32 = x => typeof x === 'number' && (x | 0) === x && !Object.is(x, -0), isUint32 = x => typeof x === 'number' && x >>> 0 === x && !Object.is(x, -0);
+// what >>> gives is an int32 as well, unless it may shift by 0
+const shifted = by => by.type === 'Literal' && isInt32(by.value) && (by.value & 31) !== 0;
+// a uint32: takes an i64
+const widens = deps => {
+  if (globalThis.precompile || noWideInts) return false;
+  return deps.wide = true;
+};
+// always an int32 when a number: locals only written these can live in an i32. deps.wide: a uint32, an int32 stepped by
 // small literals (a loop's counter) or a linear expression of such, which lives in an i64
 const storageExpressionInt = (node, deps) => {
   if (!globalThis.precompile && !noWideInts) {
@@ -368,7 +377,7 @@ const storageExpressionInt = (node, deps) => {
       return !noLinearInts && linearInt(node, deps);
     }
   }
-  if (node.type === 'Literal') return typeof node.value === 'number' && (node.value | 0) === node.value && !Object.is(node.value, -0);
+  if (node.type === 'Literal') return isInt32(node.value) || (isUint32(node.value) && widens(deps));
   if (node.type === 'Identifier') {
     const variable = node._noStorageInfer ? null : (node._resolvedVariable ?? resolveVariable(node.name))?.node;
     if (variable == null || variable._storageInt === false) return false;
@@ -377,10 +386,10 @@ const storageExpressionInt = (node, deps) => {
   }
 
   if (node.type === 'UnaryExpression') return node.operator === '~' || (node.operator === '-' && node.argument.type === 'Literal' && typeof node.argument.value === 'number' && node.argument.value !== 0 && (-node.argument.value | 0) === -node.argument.value);
-  if (node.type === 'BinaryExpression') return [ '|', '&', '^', '<<', '>>' ].includes(node.operator);
+  if (node.type === 'BinaryExpression') return INT32_OPS.has(node.operator) || (node.operator === '>>>' && (shifted(node.right) || widens(deps)));
   if (node.type === 'AssignmentExpression') {
     const op = node.operator.slice(0, -1);
-    return op === '' ? storageExpressionInt(node.right, deps) : [ '|', '&', '^', '<<', '>>' ].includes(op);
+    return op === '' ? storageExpressionInt(node.right, deps) : INT32_OPS.has(op) || (op === '>>>' && (shifted(node.right) || widens(deps)));
   }
   if (node.type === 'SequenceExpression') return storageExpressionInt(node.expressions.at(-1), deps);
   // an int32 whatever the arguments
@@ -460,7 +469,8 @@ const magnitude = value => {
   if (value.type === 'UpdateExpression') return magnitude(value.argument) + 1;
   if (value.type === 'AssignmentExpression' && value.operator === '=') return magnitude(value.right);
   if (value.type === 'SequenceExpression') return magnitude(value.expressions.at(-1));
-  if (value.type !== 'BinaryExpression') return 2 ** 31;
+  if (value.type !== 'BinaryExpression') return value.type === 'AssignmentExpression' && value.operator === '>>>=' ? 2 ** 32 : 2 ** 31;
+  if (value.operator === '>>>') return 2 ** 32;
   if (value.operator === '+' || value.operator === '-') return exactSum(magnitude(value.left) + magnitude(value.right));
   if (value.operator === '*') return [ value.left, value.right ].some(x => typeof knownValue(x) === 'number' && knownValue(x) > 0) ? exactSum(magnitude(value.left) * magnitude(value.right)) : Infinity;
   return 2 ** 31;
