@@ -2844,6 +2844,31 @@ static inline __attribute__((always_inline)) jsval porf_new_site(i32 cap, jsval 
 }
 ` : ''}`;
 
+const foundRuntime = `// where a string key was found last in a shape, or in one dictionary: by the key's address and length, good until the
+// next collection (porf_gc_epoch), when another string can come to that address. in: the shape, or past those the
+// dictionary's address; there the entry still has to hold the same key. Only data slots that can be written
+struct porf_found_at { u32 p, n, ep, in, at, key; };
+static struct porf_found_at porf_found_c[4096];
+#define PORF_FOUND_IN(o, shape) ((shape) != 0 ? (shape) : (o) + 65536u)
+#define PORF_FOUND_AT(p, in) (&porf_found_c[(((p) * 2654435761u) ^ ((in) * 40503u)) >> 20])
+static inline i32 porf_found(u32 p, u32 o) { // its slot + 1, or 0
+  const u32 shape = *(u16*)(MEM + o + 6u), in = PORF_FOUND_IN(o, shape);
+  const struct porf_found_at *c = PORF_FOUND_AT(p, in);
+  if (c->p != p || c->in != in || c->ep != porf_gc_epoch || c->n != *(u32*)(MEM + p)) return 0;
+  if (shape == 0) {
+    const u32 e = *(u32*)(MEM + o + 12u) + c->at * 20u;
+    if (c->at >= *(u16*)(MEM + o) || *(u32*)(MEM + e + 4u) != c->key || (*(u8*)(MEM + e + 16u) & 9u) != 8u) return 0;
+  }
+  return (i32)c->at + 1;
+}
+static inline void porf_found_note(u32 p, u32 o, u32 i) {
+  const u32 shape = *(u16*)(MEM + o + 6u), in = PORF_FOUND_IN(o, shape);
+  struct porf_found_at *c = PORF_FOUND_AT(p, in);
+  c->p = p; c->n = *(u32*)(MEM + p); c->ep = porf_gc_epoch; c->in = in; c->at = i;
+  c->key = shape == 0 ? *(u32*)(MEM + *(u32*)(MEM + o + 12u) + i * 20u + 4u) : 0;
+}
+`;
+
 const splitRuntime = text => {
   const header = [], impl = [];
   const n = text.length;
@@ -2989,7 +3014,7 @@ ${st}i32 porf_gc_native_root_add(f64 value, i32 type) { (void)value; (void)type;
 ${st}void porf_gc_native_root_remove(i32 slot) { (void)slot; }
 ${st}void porf_gc_collect(int minor) { (void)minor; }
 ${st}u32 porf_gc_epoch = 1;
-
+${foundRuntime}
 `;
 };
 
@@ -5239,7 +5264,7 @@ static void porf_gc_verify_marks(void) {
 
 // bumped by every collection only: what a cache keys by address (a string's) is good while it holds
 ${st}u32 porf_gc_epoch = 1;
-${st}void porf_gc_collect(int minor) {
+${foundRuntime}${st}void porf_gc_collect(int minor) {
   if (porf_heap_base == 0) return;
   porf_gc_epoch++;
   const i64 stats0 = minor && porf_gc_stats_on > 0 ? porf_gc_now_ns() : 0;

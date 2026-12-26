@@ -1929,8 +1929,14 @@ export const __Porffor_object_get_keyed = (_obj: any, key: any, slot: i32): any 
         return __Porffor_object_get_keyedString(_obj, key, kp, shape, e);
       }
       // a dictionary (a record keyed by names, `dict[name]`): its own data entry found by hash, read in place
-      const entryPtr: i32 = __Porffor_object_lookupEntry(_obj, key, __Porffor_object_hash(key));
-      if (entryPtr != 0) if ((Porffor.IR.loadU8(entryPtr, 16) & 0b0001) == 0) return Porffor.as(Porffor.IR.loadUnF64(entryPtr, 8), Porffor.IR.loadU8(entryPtr, 17));
+      const kp: i32 = Porffor.IR.ptr(key), op: i32 = Porffor.IR.ptr(_obj);
+      let seen: i32 = 0;
+      Porffor.c`${seen} = porf_found((u32)${kp}, (u32)${op});`;
+      const entryPtr: i32 = seen != 0 ? Porffor.IR.loadI32(_obj, 12) + (seen - 1) * 20 : __Porffor_object_lookupEntry(_obj, key, __Porffor_object_hash(key));
+      if (entryPtr != 0) if ((Porffor.IR.loadU8(entryPtr, 16) & 0b0001) == 0) {
+        if (seen == 0) if ((Porffor.IR.loadU8(entryPtr, 16) & 0b1000) != 0) __Porffor_object_noteFound(_obj, key, (entryPtr - Porffor.IR.loadI32(_obj, 12)) / 20);
+        return Porffor.as(Porffor.IR.loadUnF64(entryPtr, 8), Porffor.IR.loadU8(entryPtr, 17));
+      }
     }
   }
   return __Porffor_object_get(_obj, key);
@@ -1949,6 +1955,11 @@ let keyIcMega: i32 = 0;
 // come to hold another: the shape's own key for that slot (what for-in and Object.keys give back; shapes and their
 // keys live forever), or a string in the program's static data (a literal). Any other key is read the generic way
 export const __Porffor_object_get_keyedString = (_obj: any, key: any, kp: i32, shape: i32, e: i32): any => {
+  // any string: where it was found since the last collection
+  let seen: i32 = 0;
+  const op: i32 = Porffor.IR.ptr(_obj);
+  Porffor.c`${seen} = porf_found((u32)${kp}, (u32)${op});`;
+  if (seen != 0) return __Porffor_object_slotValue(_obj, seen - 1);
   let m: i32 = 0;
   if (keyIcMega != 0) {
     m = keyIcMega + (__Porffor_object_hashAvalanche(kp ^ (shape << 15)) & 4095) * 8;
@@ -1964,7 +1975,11 @@ export const __Porffor_object_get_keyedString = (_obj: any, key: any, kp: i32, s
   const found: i32 = __Porffor_object_find(_obj, key, __Porffor_object_hash(key));
   if (Porffor.fastAnd(found != 0, found <= 0xffff)) {
     const i: i32 = found - 1;
-    if ((__Porffor_object_slotFlags(_obj, i) & 0b0001) == 0) {
+    const flags: i32 = __Porffor_object_slotFlags(_obj, i);
+    if ((flags & 0b1001) == 0b1000) {
+      Porffor.c`porf_found_note((u32)${kp}, (u32)${op}, (u32)${i});`;
+    }
+    if ((flags & 0b0001) == 0) {
       if (kp > 0) {
         let kept: i32 = Porffor.IR.loadI32(__Porffor_object_shapeDescriptors(shape) + 8 + i * 12, 4) == kp;
         if (kept == 0) {
@@ -2381,9 +2396,28 @@ export const __Porffor_object_setPrimitive = (base: any, key: any, value: any, s
   return value;
 };
 
+// a store to where the string key was found last in the object, as o[k] = (o[k] ?? 0) + 1 has just done (porf_found,
+// render.js); the object isn't null
+export const __Porffor_object_setFound = (obj: any, key: any, value: any): boolean => {
+  const op: i32 = Porffor.IR.ptr(obj), kp: i32 = Porffor.IR.ptr(key);
+  let seen: i32 = 0;
+  Porffor.c`${seen} = porf_found((u32)${kp}, (u32)${op});`;
+  if (seen == 0) return false;
+  __Porffor_object_slotWrite(obj, seen - 1, value);
+  return true;
+};
+export const __Porffor_object_noteFound = (obj: any, key: any, i: i32): void => {
+  if (i > 0xffff) return;
+  const op: i32 = Porffor.IR.ptr(obj), kp: i32 = Porffor.IR.ptr(key);
+  Porffor.c`porf_found_note((u32)${kp}, (u32)${op}, (u32)${i});`;
+};
+
 export const __Porffor_object_set = (_obj: any, key: any, value: any): any => {
   let obj: any = _obj;
   const trueType: i32 = Porffor.type(obj);
+  if (Porffor.fastAnd(trueType == Porffor.TYPES.object, Porffor.IR.ptr(_obj) != 0, (Porffor.type(key) | 0b10000000) == Porffor.TYPES.bytestring)) {
+    if (__Porffor_object_setFound(_obj, key, value)) return value;
+  }
   if (Porffor.fastAnd(trueType >= Porffor.TYPES.uint8clampedarray, trueType <= Porffor.TYPES.float64array)) {
     key = ecma262.ToPropertyKey(key);
     const n: any = __Porffor_typedArray_numericKey(key);
@@ -2497,6 +2531,7 @@ export const __Porffor_object_set = (_obj: any, key: any, value: any): any => {
       // not writable, return now
       return value;
     }
+    if (Porffor.fastAnd(trueType == Porffor.TYPES.object, (Porffor.type(key) | 0b10000000) == Porffor.TYPES.bytestring)) __Porffor_object_noteFound(obj, key, slot - 1);
   }
 
   __Porffor_object_slotWrite(obj, slot - 1, value);
@@ -2640,10 +2675,12 @@ export const __Porffor_object_setIndexProto = (_obj: any, key: any, hash: i32, v
 export const __Porffor_object_setStrict = (_obj: any, key: any, value: any): any => {
   const trueType: i32 = Porffor.type(_obj);
   if (Porffor.fastAnd(trueType == Porffor.TYPES.object, Porffor.IR.ptr(_obj) != 0, (Porffor.type(key) | 0b10000000) == Porffor.TYPES.bytestring)) {
+    if (__Porffor_object_setFound(_obj, key, value)) return value;
     const hash: i32 = __Porffor_object_hash(key);
     let slot: i32 = __Porffor_object_find(_obj, key, hash);
     if (slot != 0) {
       if ((__Porffor_object_slotFlags(_obj, slot - 1) & 0b1001) == 0b1000) {
+        __Porffor_object_noteFound(_obj, key, slot - 1);
         __Porffor_object_slotWrite(_obj, slot - 1, value);
         return value;
       }
