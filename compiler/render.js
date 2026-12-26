@@ -5719,7 +5719,10 @@ static inline int porf_jv_is_num(jsval v) { return v.type == ${TYPES.number}; }
 static inline i32 porf_jv_type(jsval v) { return v.type; }
 static inline f64 porf_jv_val(jsval v) { return v.val; }
 static inline u32 porf_jv_ptr(jsval v) { return (u32)v.val; }
-static inline jsval porf_box_num(f64 d) { return (jsval){d, ${TYPES.number}}; }
+// macros, as the ABI has an inline function give a struct back as two integers glued together: after two of them meet, the
+// compiler neither knows a type both have nor keeps the number out of integer registers
+#define porf_box_num(d) ((jsval){ .val = (d), .type = ${TYPES.number} })
+#define porf_box(payload, t) ((jsval){ .val = (payload), .type = (u64)(i32)(t) })
 // rereads.js: a call that may change what was read before it; a value kept for the reads after it
 #define PORF_DROP(sure, ...) (sure = 0, __VA_ARGS__)
 #define PORF_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -5735,10 +5738,7 @@ static u32 porf_open_same(u32 at, u32 room, jsval a, i32 type, i32 stores) {
   if (a.type != type || *(u32*)(MEM + p + 4) != at || (stores && cap < 0) || (type != ${TYPES.array} && len == 0xFFFFFFFFu) || room > (len < (u32)cap ? len : (u32)cap)) { fprintf(stderr, "porffor: an array's elements are elsewhere\\n"); abort(); }
   return room;
 }
-` : ''}static inline jsval porf_box(f64 payload, i32 type) {
-  return type == ${TYPES.number} ? porf_box_num(payload) : (jsval){payload, type};
-}
-static jsbits porf_pack_bigint(f64 d);
+` : ''}static jsbits porf_pack_bigint(f64 d);
 static inline jsbits porf_pack(jsval v) {
   if (v.type == ${TYPES.number}) {
     const jsbits b = porf_f64_to_bits(v.val);
@@ -5762,11 +5762,14 @@ ${st}PORF_NOINLINE jsval porf_unpack_bigint(jsbits b) {
   return (jsval){(f64)(u32)b + 2251799813685248.0, ${TYPES.bigint}};
 }
 // inline bigints out of line
-static inline jsval porf_unpack(jsbits b) {
-  if ((b & JV_PATTERN) != JV_PATTERN) return porf_box_num(porf_bits_to_f64(b));
-  if (b & (1ull << 42)) return porf_unpack_bigint(b);
-  return (jsval){(f64)(u32)b, (i32)((b >> 43) & 0xFF)};
-}
+#define porf_unpack(b) ({ \\
+  const jsbits ub_ = (b); \\
+  jsval ur_; \\
+  if ((ub_ & JV_PATTERN) != JV_PATTERN) { ur_.val = porf_bits_to_f64(ub_); ur_.type = ${TYPES.number}; } \\
+    else if (ub_ & (1ull << 42)) ur_ = porf_unpack_bigint(ub_); \\
+    else { ur_.val = (f64)(u32)ub_; ur_.type = (ub_ >> 43) & 0xFF; } \\
+  ur_; \\
+})
 // a typed array's data (at dp) from an array's elements, up to the first that is no number, or for the integer kinds is
 // past an int32; how many were copied
 static i32 porf_ta_numbers(i32 dp, i32 type, i32 arr, i32 len) {
