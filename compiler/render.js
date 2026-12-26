@@ -6012,8 +6012,17 @@ static inline f64 porf_math_log10(f64 x) { return log10(x); }
 static inline f64 porf_math_expm1(f64 x) { return expm1(x); }
 static inline f64 porf_math_log1p(f64 x) { return log1p(x); }
 static inline f64 porf_math_cbrt(f64 x) { return cbrt(x); }
-static inline f64 porf_math_sin(f64 x) { return sin(x); }
-static inline f64 porf_math_cos(f64 x) { return cos(x); }
+#if defined(__APPLE__) && defined(__clang__)
+// by names clang doesn't know: where a sine and a cosine of one number meet it makes one call of both, whose sine has
+// another last digit for one number in 300, so that what a program works out would hang on what was inlined where
+extern double porf_libm_sin(double) __asm__("_sin") __attribute__((const));
+extern double porf_libm_cos(double) __asm__("_cos") __attribute__((const));
+#else
+#define porf_libm_sin sin
+#define porf_libm_cos cos
+#endif
+static inline f64 porf_math_sin(f64 x) { return porf_libm_sin(x); }
+static inline f64 porf_math_cos(f64 x) { return porf_libm_cos(x); }
 static inline f64 porf_math_tan(f64 x) { return tan(x); }
 static inline f64 porf_math_sinh(f64 x) { return sinh(x); }
 static inline f64 porf_math_cosh(f64 x) { return cosh(x); }
