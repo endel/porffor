@@ -10,8 +10,8 @@ import {
 } from './ir.js';
 import { BuiltinFuncs, BuiltinVars, InlineCalls, fullPrototypes } from './builtins.js';
 import { TYPES, TYPE_FLAGS, TYPE_NAMES, TYPED_ARRAY_TYPES, ITERATOR_TYPES } from './types.js';
-import { markRead, markStore, markStores, markElement, markTyped, shareReads } from './rereads.js';
-import taken, { takenFrom, classOf, kindOfList } from './taken.js';
+import { markRead, markStore, markStores, markElement, markTyped, shareReads, joined } from './rereads.js';
+import taken, { takenFrom, classOf, kindOfList, slotsFor, givenOnce, surely, touches, touchesOfTarget, conflict } from './taken.js';
 import semantic, { knownValue, unknownValue, storageInt, storageWide, storageBits, WIDE_BITS, numberMathName, typedArraySameTypeMethods } from './semantic.js';
 import parse from './parse.js';
 import { patternNames } from './modules.js';
@@ -276,6 +276,8 @@ const emitBigIntIf = (scope, cond, bigFn, otherFn) => {
 };
 
 const fresh = scope => `L${scope.labelId++}`;
+// where a fast way goes when it gives up: render.js takes a jump there for unlikely
+const freshRare = scope => fresh(scope) + 'x';
 const identNode = name => typeof name === 'string' ? { type: 'Identifier', name } : name;
 const memberNode = (object, property, computed = false, extra = null) => extra
   ? { type: 'MemberExpression', object, property, computed, ...extra }
@@ -4367,7 +4369,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
 
     // unknown receivers outside loops share one dispatch, array stores inline except in code that runs once
     if (op === '=' && decl.left.computed && objectKnown == null && objectKnownValue !== null && (propertyKnown == null || propertyKnown === TYPES.number) &&
-      !scope.loops && !globalThis.precompile && !Prefs.d && !decl._sharedDispatch) {
+      (!scope.loops || scope.cold) && !globalThis.precompile && !Prefs.d && !decl._sharedDispatch) {
       const func = sharedFunc('((o, k, v) => o[k] = v)', !!scope.strict);
       if (runsOnce(scope)) {
         const res = Call(func.index, [ coerceValue(obj, T.jsval), coerceValue(prop, T.jsval), coerceValue(simpleValue, T.jsval) ], func.retType);
@@ -4385,7 +4387,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
         const { idx, valid } = denseArrayIndexKey(scope, k);
         includeBuiltin(scope, '__Porffor_array_askedSet');
         emitIf(scope, valid, () => stmt(scope, ArrSet(reuse(scope, JvPtr(o)), idx, v, 1, scope.strict ? 0 : 1)), shared);
-      }, () => {
+      }, scope.cold ? shared : () => {
         emitIf(scope, Bin('&&', T.i32, isPlainTypedArray(ot), JvIsNum(k)), () => typedArraySetAny(scope, o, k, ot, v), shared);
       });
       markIndexed(scope, o, k, null, v);
@@ -4468,7 +4470,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
   const appended = op === '+' && decl.left._resolvedVariable?.node._appended;
   // (what the right side stores may be of another type)
   const leftType = getType(scope, name), resultType = getNodeType(scope, decl);
-  if (appended && cur !== now && nType(cur) === T.jsval) [ cur, right ] = heldBefore(scope, cur, () => generate(scope, decl.right));
+  if (appended && cur !== now && nType(cur) === T.jsval) [ cur, right ] = heldBefore(scope, cur, () => generateOperand(scope, decl.right, as));
   const rightType = getNodeType(scope, decl.right);
   right ??= generateOperand(scope, decl.right, as);
   const newVal = appended
@@ -4908,7 +4910,8 @@ const generateConditional = (scope, decl) => {
   return resType === T.f64 ? valNumber(res) : res;
 };
 
-const genLoop = (scope, decl, type) => {
+// L: the label a break goes to
+const genLoop = (scope, decl, type, L = fresh(scope)) => {
   if (type === 'for' && decl.init) genStmt(scope, decl.init);
 
   let cond = null;
@@ -4920,13 +4923,15 @@ const genLoop = (scope, decl, type) => {
   }
 
   const updateStmts = type === 'for' && decl.update ? collect(scope, () => genStmt(scope, decl.update)) : [];
-  const testInBody = condStmts.length > 0 || type === 'dowhile';
-  const updateInClause = type === 'for' && (updateStmts.length === 0 || (updateStmts.length === 1 &&
+  // (its fast way comes back to before the test and before the update)
+  const { way } = scope, head = way && BlockStmt([], freshRare(scope)), next = way && BlockStmt([], freshRare(scope));
+  if (way) way.loops.set(decl.body, { head, next });
+  const testInBody = condStmts.length > 0 || type === 'dowhile' || !!way && cond !== null;
+  const updateInClause = !way && type === 'for' && (updateStmts.length === 0 || (updateStmts.length === 1 &&
     (nKind(updateStmts[0]) === K.Assign || nType(updateStmts[0]) !== T.none)));
   const bodyUpdate = type === 'for' && !updateInClause;
 
-  const L = fresh(scope);
-  const C = bodyUpdate || type === 'dowhile' ? fresh(scope) : null;
+  const C = bodyUpdate || type === 'dowhile' || way ? fresh(scope) : null;
   const d = { type, brk: L, cont: C ?? L, contViaBreak: C != null };
   consumePendingLabels(scope, d);
   depth.push(d);
@@ -4943,10 +4948,13 @@ const genLoop = (scope, decl, type) => {
   const body = collect(scope, () => {
     if (type === 'dowhile') {
       userBody();
+      if (way) stmt(scope, next);
       testBreak();
     } else {
+      if (way) stmt(scope, head);
       if (testInBody) testBreak();
       userBody();
+      if (way) stmt(scope, next);
       if (bodyUpdate) for (const s of updateStmts) stmt(scope, s);
     }
   });
@@ -5006,7 +5014,7 @@ const float32Names = (scope, decl) => {
   return names.length > 0 && names.length <= 6 ? names : null;
 };
 const genFloatLoop = (scope, decl) => {
-  if (globalThis.precompile || !namesFloat32 || Prefs.d || !decl.test || pendingLabels.length > 0 || scope.loopTypes || process.env.PORF_NO_FLOAT_LOOPS) return null;
+  if (globalThis.precompile || !namesFloat32 || Prefs.d || !decl.test || pendingLabels.length > 0 || scope.loopTypes || scope.way || process.env.PORF_NO_FLOAT_LOOPS) return null;
   if (decl.init) genStmt(scope, decl.init);
   const loop = { ...decl, init: null }, names = float32Names(scope, loop);
   if (names === null) return genLoop(scope, loop, 'for');
@@ -5059,8 +5067,8 @@ const conjuncts = x => x.type === 'LogicalExpression' && x.operator === '&&' ? [
 // ---- statements written so that each does one thing: out[k++] = a[i++] is out[k] = a[i]; i++; k++;
 const stepOf = (argument, operator, prefix = false) => ({ type: 'ExpressionStatement', expression: { type: 'UpdateExpression', operator, prefix, argument } });
 const isSteady = x => x.type === 'Identifier' || x.type === 'ThisExpression' || x.type === 'MemberExpression' && !x.computed && !x.optional && isSteady(x.object);
-// the ++ and -- within an expression that are always done, where what they step is named nowhere else in it: [ it with
-// their values, those done before, those after ], or null
+// the ++ and -- within an expression that are always done, where nothing else in it reads or stores what they step (by any
+// name): [ it with their values, those done before, those after ], or null
 const unstepped = (x, all = x) => {
   const before = [], after = [];
   let fine = true;
@@ -5069,8 +5077,7 @@ const unstepped = (x, all = x) => {
     if (Array.isArray(y)) { const l = y.map(z => go(z, sure)); return l.some((z, i) => z !== y[i]) ? l : y; }
     switch (y.type) {
       case 'UpdateExpression': {
-        const name = isSteady(y.argument) ? pathText(y.argument) : null;
-        fine = sure && name !== null && find(all, z => (z.type === 'Identifier' || z.type === 'MemberExpression') && isSteady(z) && pathText(z) === name).length === 1;
+        fine = sure && isSteady(y.argument) && !conflict(touches(y), touches(all, null, null, y));
         (y.prefix ? before : after).push(stepOf(y.argument, y.operator, true));
         return y.argument;
       }
@@ -5118,6 +5125,8 @@ const apart = x => {
       if (e.type !== 'AssignmentExpression') return [ x ];
       // a = b = 0
       if (e.operator === '=' && e.right.type === 'AssignmentExpression' && e.right.operator === '=') {
+        // (a target is read before what it is given)
+        if (conflict(touchesOfTarget(e.left, '='), touches(e.right))) return [ x ];
         let last = e.right;
         while (last.type === 'AssignmentExpression' && last.operator === '=') last = last.right;
         const names = find([ e ], y => y.type === 'AssignmentExpression').map(y => isSteady(y.left) ? pathText(y.left) : null);
@@ -5566,8 +5575,8 @@ const genNumberRun = (scope, statements, plan) => {
   const { places, vars, indexed, order, keys, kinds, returns, written, held, known, asIs, carried, loop, tests } = plan;
   let asUsual;
   scope.asUsual = true;
-  try { asUsual = collect(scope, loop ? () => genLoop(scope, loop.decl, loop.type) : () => { for (const x of statements) if (!isEmptyNode(x)) genStmt(scope, x); }); } finally { scope.asUsual = false; }
-  const give = () => { for (const x of asUsual) stmt(scope, x); };
+  try { asUsual = collect(scope, loop ? () => genLoop(scope, loop.decl, loop.type) : () => { for (const x of statements) if (!isEmptyNode(x)) { wayMark(scope, x); genStmt(scope, x); } }); } finally { scope.asUsual = false; }
+  const give = () => { for (const x of asUsual) stmt(scope, x); }, from = curBlock(scope).length;
   // set here: a local that holds any value or a number, and that no closure has
   const ours = name => { const l = scope.locals[name]; return l && !scope.closureOwnLocals?.[name] && !scope.closureCaptures?.[name] ? l.type : null; };
   const isNumeric = t => t === T.f64 || t === T.i32 || t === T.i64;
@@ -5675,9 +5684,9 @@ const genNumberRun = (scope, statements, plan) => {
   const whole = (d, asks) => {
     const int = wholeOf(d);
     if (int) return int;
-    const v = reuse(scope, d), i = tmp(scope, T.u32, Convert(T.u32, v, CONVERT_CHECKED));
-    asks.push(Bin('==', T.f64, v, Convert(T.f64, i, 0)));
-    return [ Convert(T.u64, i, 0), 2 ** 32 ];
+    const v = reuse(scope, d), i = tmp(scope, T.i32, Convert(T.i32, v, CONVERT_SIGNED));
+    asks.push(Bin('==', T.f64, v, Convert(T.f64, i, CONVERT_SIGNED)));
+    return [ Convert(T.u64, Convert(T.i64, i, CONVERT_SIGNED), 0), 2 ** 31 ];
   };
   const startOf = x => {
     switch (x.type) {
@@ -6044,6 +6053,1306 @@ const genNumberRun = (scope, statements, plan) => {
   stmt(scope, usual);
   // (render.js, renderFunc: of its own where it is all of the function)
   if (!loop) scope.usual = usual;
+  if (!loop && scope.way) scope.way.runs.push({ list: curBlock(scope), from, to: curBlock(scope).length, usual: asUsual });
+};
+
+// ---- The fast way through a loop (PORF_NO_FAST_WAYS)
+// A loop of numbers, elements and fields that no single run covers (it has loops in it, or calls, or asks for elements half
+// way through a turn) is made twice, the second time knowing more. The fast way stands at the start of the ordinary turn
+// and does whole turns of its own. What it has asked holds from there on: where something it asks is not so, it leaves
+// for good, to the same statement in the ordinary turn (which has a mark before each), and the next turn begins in the fast
+// way again. Both have the same variables, so nothing is handed over; what the statements since the mark have set is
+// put back first (undo).
+// A statement it can't do is done in the ordinary way in between (opaque), and what was known of objects is forgotten
+class Unfit extends Error {}
+// marks that something jumps to: nothing found before them holds after them (rereads.js)
+const wayMark = (scope, node) => {
+  const { way } = scope;
+  if (!way || way.marks.has(node)) return;
+  const at = BlockStmt([], freshRare(scope));
+  way.marks.set(node, at);
+  stmt(scope, at);
+};
+const WAY_LOOPS = new Set([ 'ForStatement', 'WhileStatement', 'DoWhileStatement', 'ForOfStatement' ]);
+const isCall = x => x.type === 'CallExpression' && runMath(x) === '' || x.type === 'NewExpression' || x.type === 'TaggedTemplateExpression';
+
+// decl's fast way, for the loop that breaks at out: statements, or null
+const fastWay = (scope, decl, type, way, out) => {
+  const refused = new Set(), m = mark(scope), loopsAround = depth.length, blocks = scope.blockStack.length;
+  for (let k = 0; k < 40; k++) {
+    try {
+      return fastWayOnce(scope, decl, type, way, out, refused);
+    } catch (e) {
+      if (!(e instanceof Unfit) || e.at === undefined || refused.has(e.at)) { if (e instanceof Unfit) { way.why = e.message; return null; } throw e; }
+      if (process.env.WAYLOG) (way.refusals ??= []).push(e.message);
+      refused.add(e.at);
+    } finally { release(scope, m); depth.length = loopsAround; scope.blockStack.length = blocks; }
+  }
+  return null;
+};
+
+const fastWayOnce = (scope, decl, type, way, out, refused) => {
+  const { marks } = way, owner = thisOwner(scope)?._ownerClass ?? null;
+  const unfit = why => { throw new Unfit(why); };
+  const u32 = x => Const(T.u32, x), all = xs => xs.reduce((a, b) => Bin('&&', T.i32, a, b));
+  const stats = { uses: 0, opaque: 0, exits: 0 }, tables = [], putKinds = new Map();
+  let ids = 0;
+
+  // ---- statements as they are done here
+  way.effects = new Map();
+  const lists = way.lists ??= new Map();
+  const stepsOf = node => { if (!lists.has(node)) lists.set(node, taken(scope, node, owner).flatMap(apart)); return lists.get(node); };
+  // a test, and what is done before it is known: [ steps, test ]
+  // for (x of list) as a loop with an index
+  const ofs = way.ofs ??= new Map(), ofOf = node => {
+    if (ofs.has(node)) return ofs.get(node);
+    const at = way.loops.get(node.body), { left } = node;
+    let of = null;
+    if (at && !node.await && !node._forInObject && left.type === 'VariableDeclaration' && left.kind !== 'using' && !definedKeys.has('#arrayIterator')) {
+      const r = { type: 'Identifier', name: '#r' + at.id, _taken: true, _slot: at.root, _from: node.right }, i = { type: 'Identifier', name: '#c' + at.id, _taken: true, _slot: at.counter };
+      const member = (property, computed) => ({ type: 'MemberExpression', object: r, property, computed, optional: false });
+      of = { at, r, i, test: { type: 'BinaryExpression', operator: '<', left: i, right: member({ type: 'Identifier', name: 'length' }, false) },
+        bind: { ...left, declarations: [ { ...left.declarations[0], init: member(i, true) } ] }, step: { type: 'ExpressionStatement', expression: { type: 'UpdateExpression', operator: '++', argument: i } } };
+    }
+    ofs.set(node, of);
+    return of;
+  };
+  // (for ([ x, y ] of list) has no variable of its own)
+  if (type === 'forof' && !ofOf(decl)) return null;
+  const bindOf = node => node.type === 'ForOfStatement' ? [ ofOf(node).bind, ofOf(node).step ] : [];
+  const testOf = node => {
+    if (node.type === 'ForOfStatement') return [ [], ofOf(node).test ];
+    if (!node.test) return [ [], null ];
+    if (!hasStep(node.test) && find(node.test, isCall).length === 0) return [ [], node.test ];
+    if (!lists.has(node)) {
+      const id = { type: 'Identifier', name: `#way${wayTests++}`, _taken: true };
+      lists.set(node, [ taken(scope, { type: 'VariableDeclaration', kind: 'const', declarations: [ { type: 'VariableDeclarator', id, init: node.test } ] }, owner).flatMap(apart), id ]);
+    }
+    return lists.get(node);
+  };
+  const updateOf = node => { if (!node.update) return []; const u = way.updates ??= new Map(); if (!u.has(node)) u.set(node, { type: 'ExpressionStatement', expression: node.update }); return stepsOf(u.get(node)); };
+  // a switch over what can be asked again, whose cases don't run into each other, as if and else (of the same statements)
+  const cased = node => {
+    const all = way.cases ??= new Map();
+    if (!all.has(node)) all.set(node, casesOf(node));
+    return all.get(node);
+  };
+  const casesOf = ({ discriminant, cases }) => {
+    const steady = x => x.type === 'Identifier' || x.type === 'ThisExpression' || x.type === 'MemberExpression' && !x.optional && steady(x.object) && (!x.computed || x.property.type === 'Literal' || x.property.type === 'Identifier');
+    const breaks = x => !!x && typeof x === 'object' && (Array.isArray(x) ? x.some(breaks) : x.type === 'BreakStatement' && !x.label || !WAY_LOOPS.has(x.type) && x.type !== 'SwitchStatement' && Object.keys(x).some(k => k[0] !== '_' && breaks(x[k])));
+    if (!steady(discriminant) || cases.length === 0 || cases.length > 16) return null;
+    const groups = [];
+    let tests = [], other = null;
+    for (const [ i, { test, consequent } ] of cases.entries()) {
+      if (test && !(test.type === 'Literal' && (typeof test.value === 'number' || typeof test.value === 'string'))) return null;
+      tests.push(test);
+      const isLast = i === cases.length - 1;
+      if (consequent.length === 0 && !isLast) continue;
+      const list = consequent.length === 1 && consequent[0].type === 'BlockStatement' ? consequent[0].body : consequent, last = list.at(-1), ends = last?.type === 'BreakStatement' && !last.label;
+      if (!ends && !isLast && !(last && runLeaves(last)) || breaks(ends ? list.slice(0, -1) : list)) return null;
+      const body = { type: 'BlockStatement', body: ends ? list.slice(0, -1) : list };
+      if (tests.includes(null)) other = body; else groups.push([ tests, body ]);
+      tests = [];
+    }
+    const is = test => ({ type: 'BinaryExpression', operator: '===', left: discriminant, right: test });
+    return groups.reduceRight((rest, [ of, consequent ]) => ({ type: 'IfStatement', test: of.map(is).reduce((left, right) => ({ type: 'LogicalExpression', operator: '||', left, right })), consequent, alternate: rest }), other);
+  };
+  const isOpaque = node => refused.has(node) || (node.type === 'SwitchStatement' ? !cased(node) : node.type === 'ForOfStatement' ? !ofOf(node) : ![ 'VariableDeclaration', 'ExpressionStatement', 'BlockStatement', 'IfStatement', 'ReturnStatement', 'BreakStatement', 'ContinueStatement', 'EmptyStatement', 'ForStatement', 'WhileStatement', 'DoWhileStatement' ].includes(node.type))
+    || (node.type === 'BreakStatement' || node.type === 'ContinueStatement') && !!node.label;
+  const bodyOf = node => node.type === 'BlockStatement' ? node.body : [ node ];
+
+  // ---- which variables have numbers here, which booleans: by what is done with them, and what they are given
+  const NEVER = 1, NUMBER = 2, MAYBE = 4, uses = new Map(), given = new Map();
+  const say = (x, how) => { if (x?.type === 'Identifier') uses.set(x.name, (uses.get(x.name) ?? 0) | how); };
+  const nodes = way.nodes = new Map();
+  const give = (x, by) => { if (x.type === 'Identifier') { if (x._resolvedVariable) nodes.set(x.name, x); if (!given.has(x.name)) given.set(x.name, new Set()); given.get(x.name).add(by); } };
+  const isText = x => x.type === 'Literal' && typeof x.value === 'string' || x.type === 'TemplateLiteral' || x.type === 'BinaryExpression' && x.operator === '+' && (isText(x.left) || isText(x.right));
+  const scan = list => find(list, x => {
+    switch (x.type) {
+      case 'BinaryExpression':
+        if ([ '===', '!==', '==', '!=' ].includes(x.operator)) { if (isNothing(x.left) || isNothing(x.right) || isText(x.left) || isText(x.right)) { say(x.left, NEVER); say(x.right, NEVER); } else { if (isNumeric(x.left)) say(x.right, MAYBE); if (isNumeric(x.right)) say(x.left, MAYBE); } }
+          else if (NUMBER_OPERATORS.has(x.operator)) { const how = isText(x) ? NEVER : x.operator === '+' || RUN_COMPARE.has(x.operator) ? MAYBE : NUMBER; say(x.left, how); say(x.right, how); }
+        break;
+      case 'UpdateExpression': say(x.argument, NUMBER); break;
+      case 'UnaryExpression': if (x.operator === '-' || x.operator === '+' || x.operator === '~') say(x.argument, NUMBER); break;
+      case 'AssignmentExpression': if (x.operator !== '=') { say(x.left, x.operator === '+=' ? MAYBE : NUMBER); say(x.right, x.operator === '+=' ? MAYBE : NUMBER); if (x.operator === '+=' && isText(x.right)) say(x.left, NEVER); } else give(x.left, x.right); break;
+      case 'VariableDeclarator': if (x.init) give(x.id, x.init); break;
+      case 'MemberExpression': say(x.object, NEVER); if (x.computed) say(x.property, MAYBE); break;
+      case 'CallExpression': if (runMath(x) !== '') x.arguments.forEach(y => say(y, NUMBER)); break;
+    }
+    return false;
+  });
+  const isNumeric = (x, seen = new Set()) => {
+    switch (x.type) {
+      case 'Literal': return typeof x.value === 'number';
+      case 'UnaryExpression': return x.operator === '-' || x.operator === '+' || x.operator === '~';
+      case 'UpdateExpression': return true;
+      case 'BinaryExpression': return x.operator === '+' ? isNumeric(x.left, seen) || isNumeric(x.right, seen) : NUMBER_OPERATORS.has(x.operator) && !RUN_COMPARE.has(x.operator);
+      case 'CallExpression': return runMath(x) !== '';
+      case 'ConditionalExpression': return isNumeric(x.consequent, seen) || isNumeric(x.alternate, seen);
+      case 'LogicalExpression': return isNumeric(x.left, seen) && isNumeric(x.right, seen);
+      case 'MemberExpression': return !x.computed && x.property.name === 'length';
+      case 'Identifier': {
+        if (runConstant(x) !== null || !x._taken && scope.locals[x.name] && [ T.f64, T.i32, T.i64 ].includes(scope.locals[x.name].type)) return true;
+        const how = uses.get(x.name) ?? 0;
+        if ((how & NEVER) !== 0 || seen.has(x.name)) return false;
+        seen.add(x.name);
+        return (how & (NUMBER | MAYBE)) !== 0 || [ ...given.get(x.name) ?? [] ].some(y => isNumeric(y, seen));
+      }
+    }
+    return false;
+  };
+  const isFlag = (x, seen = new Set()) => x.type === 'BinaryExpression' ? RUN_COMPARE.has(x.operator) : x.type === 'UnaryExpression' ? x.operator === '!' : x.type === 'LogicalExpression' ? x.operator !== '??' && isFlag(x.left, seen) && isFlag(x.right, seen)
+    : x.type === 'ConditionalExpression' ? isFlag(x.consequent, seen) && isFlag(x.alternate, seen) : x.type === 'Literal' ? typeof x.value === 'boolean'
+    : x.type === 'Identifier' && !seen.has(x.name) && (seen.add(x.name), (given.get(x.name)?.size ?? 0) > 0 && [ ...given.get(x.name) ].every(y => isFlag(y, seen)) || getNodeType(scope, x) === TYPES.boolean);
+  const kindOfVar = x => isNumeric(x) ? 'number' : isFlag(x) ? 'boolean' : 'any';
+
+  // ---- what is known on the way (env): vals: which value (f) a variable, or a value's field or element, has; facts: what
+  // was asked of a value; nums: which variables are known to have a number or a boolean; vers: which of its values a variable
+  // has; ints: an index as an integer; within: where elements are in range; kept: numbers that were read or stored
+  let env = { vals: new Map(), facts: new Map(), nums: new Map(), vers: new Map(), ints: new Map(), within: new Set(), kept: new Map(), epoch: 0 };
+  const copy = e => ({ vals: new Map(e.vals), facts: new Map(e.facts), nums: new Map(e.nums), vers: new Map(e.vers), ints: new Map(e.ints), within: new Set(e.within), kept: new Map(e.kept), epoch: e.epoch });
+  const sameIn = (m, ...others) => new Map([ ...m ].filter(([ k, v ]) => others.every(o => o.get(k) === v)));
+  // after ways that began with before and ended as ends
+  const meet = (before, ends) => {
+    const same = ends.every(e => e.epoch === before.epoch), e = copy(before);
+    e.vals = sameIn(before.vals, ...ends.map(x => x.vals));
+    e.facts = same ? new Map(before.facts) : lasting(before.facts);
+    e.within = same ? new Set(before.within) : new Set();
+    e.kept = sameIn(before.kept, ...ends.map(x => x.kept));
+    e.epoch = same ? before.epoch : ++ids;
+    e.nums = ends.length === 0 ? e.nums : sameIn(ends[0].nums, ...ends.slice(1).map(x => x.nums));
+    for (const end of ends) for (const [ name, v ] of end.vers) if (before.vers.get(name) !== v) e.vers.set(name, ++ids);
+    return e;
+  };
+  // (what a value is stays, whatever happens to what it has)
+  const lasting = facts => process.env.PORF_NO_LASTING ? new Map() : new Map([ ...facts ].map(([ f, { ptr, kind, was = kind } ]) => [ f, { ptr, was } ]).filter(([ , x ]) => x.ptr !== undefined || x.was !== undefined));
+  // names of what is assigned once
+  const steady = new Set();
+  const factsOf = f => env.facts.get(f) ?? {}, know = (f, more) => { env.facts.set(f, { ...factsOf(f), ...more }); return env.facts.get(f); };
+  // the list of statements that is being done without a test since: what is asked at its start is asked for all of it
+  let here = Symbol();
+
+  // ---- leaving
+  // to: the mark, undo: what puts back what was set since, saved: which variables, pend: numbers not yet sure to be some, done:
+  // whether something was stored (then the next statement begins another)
+  let group = null, asking = '';
+  const leave = () => {
+    if (!group.to) unfit('nowhere to go back to');
+    if (group.stuck) unfit('something was stored in a branch');
+    for (let i = group.undo.length - 1; i >= 0; i--) stmt(scope, group.undo[i]);
+    joined.add(group.to);
+    stats.exits++;
+    // WAYSTAT: how often each is taken (printed at the end), what each is
+    if (process.env.WAYSTAT) { stmt(scope, Call('porf_way_count', [ Const(T.i32, ++wayExits) ], T.none)); process.stderr.write(`EXIT ${wayExits} ${scope.name} ${asking} ${new Error().stack.split('\n').slice(2, 9).map(l => /at (\w+)/.exec(l)?.[1]).filter(l => l && ![ 'collect', 'emitIf', 'ask', 'Array' ].includes(l)).slice(0, 3)}\n`); }
+    stmt(scope, Break(group.to[N_B]));
+  };
+  const ask = cond => {
+    if (!group?.to) unfit('nowhere to go back to');
+    emitIf(scope, Un('!', T.i32, cond), leave);
+  };
+  const sure = () => {
+    if (group === null || group.pend.length === 0) return;
+    const p = group.pend;
+    group.pend = [];
+    while (p.length > 1) p.push(Call('porf_num_both', p.splice(0, 2), T.f64));
+    ask(Call('porf_num_ok', p, T.i32));
+  };
+  const begin = to => {
+    if (!to) { if (group === null || group.done) unfit('no mark'); return; }
+    if (group !== null) { if (!group.done && group.undo.length < 12) return; sure(); }
+    group = { to, undo: [], saved: new Set(), pend: [], done: false };
+  };
+  const anew = to => { sure(); group = { to, undo: [], saved: new Set(), pend: [], done: false }; };
+
+  // ---- variables
+  // (where one is declared its node doesn't say which it is)
+  const own = (x, declared = false) => x._taken || (declared || x._resolvedVariable != null) && !x._withs && x._resolvedVariable?.scope.type !== 'Program' && !scope.closureOwnLocals?.[x.name] && !scope.closureCaptures?.[x.name];
+  const verOf = name => env.vers.get(name) ?? 0;
+  const slotOf = (x, kind) => {
+    if (x._slot) return x._slot;
+    if (x._taken) return local(scope, '#w' + (kind === 'number' ? 'n' : kind === 'boolean' ? 'b' : 'v') + '_' + x.name, kind === 'number' ? T.f64 : kind === 'boolean' ? T.i32 : T.jsval);
+    const l = scope.locals[x.name];
+    return l === undefined ? unfit('no local ' + x.name) : l.type === T.i64 && l.metadata?.storageBits ? BoundedLocal(x.name, l.metadata.storageBits) : Local(x.name, l.type);
+  };
+  const isNumberType = t => t === T.f64 || t === T.i32 || t === T.i64;
+  const readVar = x => {
+    if (x._withs) unfit('with');
+    if (x._taken) return slotOf(x, kindOfVar(x));
+    if (x._tdzCheck && !env.nums.has('tdz ' + x.name)) { ask(Bin('!=', T.i32, tdzFlag(scope, x.name), Const(T.i32, 0))); env.nums.set('tdz ' + x.name, 'set'); }
+    return own(x) && scope.locals[x.name] ? slotOf(x) : generate(scope, { ...x, _tdzCheck: false });
+  };
+  // what the variable is given, as an integer, where it is used in an index: [ i, most ]
+  const intOf = (x, by) => {
+    if (!way.indexNames.has(x.name) || !own(x, true) || [ T.i32, T.i64 ].includes(nType(slotOf(x, 'number')))) return null;
+    const at = by.type === 'Identifier' || by.type === 'BinaryExpression' ? indexOf(by) : wholeOf(number(by));
+    return at && [ reuse(scope, at[0]), at[1] ];
+  };
+  const put = (x, declared, kind, v, f = null, int = null) => {
+    if (x.type !== 'Identifier' || !own(x, declared) || x._tdz || declared && x._tdzCheck || !x._taken && !declared && (x._selfBinding || ![ 'let', 'var', 'param' ].includes(x._resolvedVariable.kind))) unfit('sets ' + x.name);
+    const l = slotOf(x, kindOfVar(x)), t = nType(l), { name } = x;
+    if (x._taken && kindOfVar(x) !== kind) unfit(`${name} is ${kind}, not ${kindOfVar(x)}`);
+    if (!x._taken && t !== T.jsval && kind !== 'number') unfit(name + ' has room for a number only');
+    if (!x._taken && !declared && !group.saved.has(name)) { group.saved.add(name); group.undo.push(Assign(l, tmp(scope, t, l))); }
+    assign(scope, l, t === T.jsval ? kind === 'number' ? valNumber(v) : kind === 'boolean' ? Box(Convert(T.f64, v, CONVERT_SIGNED), Const(T.i32, TYPES.boolean)) : v : kind === 'number' ? coerceValue(v, t) : v);
+    putKinds.set(name, putKinds.has(name) && putKinds.get(name) !== kind ? 'any' : kind);
+    env.vers.set(name, ++ids);
+    if (int) env.ints.set(`${name}@${ids}`, int);
+    if (kind === 'any') env.nums.delete(name); else env.nums.set(name, kind);
+    if (f) env.vals.set('v ' + name, f); else env.vals.delete('v ' + name);
+  };
+
+  // ---- values that things are taken from
+  const newValue = o => ({ id: ++ids, o });
+  const valueFor = (key, make) => { let f = env.vals.get(key); if (!f) env.vals.set(key, f = newValue(tmp(scope, T.jsval, make()))); return f; };
+  const isField = x => !x.computed && !x.optional && x.property.type === 'Identifier' && ctHash(x) !== null;
+  const value = x => { const f = valueOf(x); f.x ??= x; return f; };
+  const valueOf = x => {
+    switch (x.type) {
+      case 'ThisExpression':
+        if (x._classThis || x._derivedThis || scope.overrideThis || scope.ast?._thisBinding) unfit('this');
+        return valueFor('this', () => coerceValue(generate(scope, x), T.jsval));
+      case 'Identifier': {
+        if (runConstant(x) !== null || isNothing(x) || kindOfVar(x) === 'number') unfit(x.name + ' is no place');
+        if (givenOnce(x) && !process.env.PORF_NO_LASTING) steady.add('v ' + x.name); else steady.delete('v ' + x.name);
+        return valueFor('v ' + x.name, () => coerceValue(readVar(x), T.jsval));
+      }
+      case 'MemberExpression': {
+        if (x.computed) {
+          const e = element(x, false);
+          if (e.kind !== TYPES.array) unfit('a number has nothing');
+          const had = env.vals.get(`${e.f.id}[${e.key}`);
+          if (had) return had;
+          const f = valueFor(`${e.f.id}[${e.key}`, () => Call('porf_place_at', [ e.base, e.i ]));
+          ask(Bin('!=', T.i32, JvType(f.o), Const(T.i32, TYPES.undefined)));
+          return f;
+        }
+        if (!isField(x) || x.property.name === 'length') unfit('field');
+        const f = value(x.object), key = `${f.id}.${x.property.name}`;
+        if (env.vals.has(key)) return env.vals.get(key);
+        const at = field(f, x.property.name, 0), v = valueFor(key, () => Box(at.load('f64', 4), at.load('u8', 6)));
+        v.from = { f, name: x.property.name, asked: factsOf(f).asked };
+        return v;
+      }
+    }
+    return unfit('value ' + x.type);
+  };
+
+  // the loops around: the labels of their break and continue, and the fields they store anything to
+  const loops = [];
+
+  // ---- objects: a table of the fields asked of one, whose place and types were learnt from one that came by. It is asked where
+  // the first field is, for those too that come after it in the same list
+  // Fields asked in the list the table was opened in must be there and are asked with it (their types too: all at once, or
+  // each by itself where they are few). One asked elsewhere, in a branch, may be missing, and its type is asked there
+  const FEW = 4;
+  // the type f must have: whether it is asked with the fields of the object f was read from
+  const typedThere = ({ from }, want) => {
+    const fact = from && env.facts.get(from.f), asked = fact?.asked, had = fact?.typed?.get(from.name);
+    if (!asked || asked !== from.asked || asked.block !== here || asked.changed.has(from.name) || loops.slice(asked.loops).some(l => l.places.has(from.name))) return false;
+    if (had !== undefined) return had === want;
+    if (asked.wants.has(from.name)) return asked.wants.get(from.name) === want;
+    asked.wants.set(from.name, want);
+    from.f.table.fields.get(from.name).must = true;
+    know(from.f, { typed: new Map(fact.typed).set(from.name, want) });
+    return true;
+  };
+  const openTable = f => {
+    // (one that was opened before something opaque is asked again)
+    let t = f.table;
+    if (!t) {
+      const bytes = new Array(48).fill(0);
+      bytes.fill(0xff, 0, 4);
+      tables.push(t = f.table = { bytes, entry: DataRef(dataSeg(unitOf(scope), null, bytes)), fields: new Map(), asked: [], places: [], others: [], of: f.x });
+    }
+    const { entry } = t, fact = factsOf(f);
+    // (0 while a variable has no value yet: no shape there either)
+    const ptr = fact.ptr ?? tmp(scope, T.u32, surely(f.x) === TYPES.object || typedThere(f, TYPES.object) ? JvPtr(f.o) : Select(Bin('==', T.i32, JvType(f.o), Const(T.i32, TYPES.object)), JvPtr(f.o), u32(0)));
+    emitIf(scope, Bin('!=', T.u32, Load('u32', entry, 0), Load('u16', ptr, 6)), () => {
+      const has = Bin('!=', T.i32, Call('porf_way_has', [ Load('i64', entry, 8), Load('u16', ptr, 6) ], T.i32), Const(T.i32, 0));
+      t.others.push(has);
+      emitIf(scope, Bin('==', T.i32, has, Const(T.i32, 0)), () => {
+        exprStmt(scope, builtinCall(scope, '__Porffor_object_wayMiss', [ f.o, entry ]));
+        leave();
+      });
+    });
+    const base = tmp(scope, T.u32, Load('u32', ptr, 12)), at = BlockStmt([]), out = collect(scope, leave);
+    stmt(scope, at);
+    const asked = { at, out, base, block: here, loops: loops.length, wants: new Map(), changed: new Set() };
+    t.asked.push(asked);
+    know(f, { ptr, base, asked, typed: new Map(), there: new Set() });
+    return t;
+  };
+  // (a constant once all of the table's fields are known, where the program's layouts agree)
+  const placed = (t, name, base, of, make) => {
+    const node = make(Bin('+', T.u32, base, Load('u16', t.entry, 48 + t.fields.get(name).k * 12 + of)));
+    t.places.push({ node, name, base, of });
+    return node;
+  };
+  const typeIs = (t, name, base, want) => Bin('==', T.i32, placed(t, name, base, 6, at => Load('u8', at, 0)), Const(T.i32, want));
+  // where the value (4) or the type (6) of a field is. want: the type it must have
+  const field = (f, name, want, write = false) => {
+    stats.uses++;
+    if (!factsOf(f).asked) openTable(f);
+    const { entry, fields, places } = f.table, { asked, base, typed, there } = factsOf(f);
+    let e = fields.get(name);
+    const isNew = !e;
+    if (isNew) { if (fields.size >= 40) unfit('too many fields'); fields.set(name, e = { k: fields.size, write: false, must: false }); }
+    e.write ||= write;
+    const { k } = e, isHere = asked.block === here;
+    // (a type that a loop around stores is asked in the loop)
+    const steady = !asked.changed.has(name) && !loops.slice(asked.loops).some(l => l.places.has(name));
+    if (isHere) {
+      e.must = true;
+      if (want !== 0 && typed.get(name) !== want) { if (steady && !asked.wants.has(name)) asked.wants.set(name, want); else ask(typeIs(f.table, name, base, want)); know(f, { typed: new Map(typed).set(name, want) }); }
+    } else {
+      if (!e.must && !there.has(name)) {
+        const is = Load('u16', entry, 48 + k * 12 + 4), node = Bin('!=', T.i32, is, Const(T.i32, 0));
+        places.push({ node: is, name, base: null });
+        ask(node);
+        know(f, { there: new Set(there).add(name) });
+      }
+      if (want !== 0 && typed.get(name) !== want) { ask(typeIs(f.table, name, base, want)); know(f, { typed: new Map(factsOf(f).typed).set(name, want) }); }
+    }
+    const t = f.table;
+    return { load: (ctype, of) => placed(t, name, base, of, at => Load(ctype, at, 0)), store: (ctype, of, v) => placed(t, name, base, of, at => Store(ctype, at, 0, v)) };
+  };
+  // a field of that name may have another type now, whichever object it is
+  const untyped = name => { for (const { asked } of env.facts.values()) asked?.changed.add(name); for (const [ y, fact ] of env.facts) if (fact.typed?.has(name)) { const typed = new Map(fact.typed); typed.delete(name); env.facts.set(y, { ...fact, typed }); } };
+  const askMethod = (f, name, func) => {
+    const fact = factsOf(f);
+    if (fact.methods?.get(name) === func) return;
+    const m = runMethods(scope, new Map([ [ name, func ] ]));
+    func.referenced = true;
+    const ptr = fact.ptr ?? tmp(scope, T.u32, Select(Bin('==', T.i32, JvType(f.o), Const(T.i32, TYPES.object)), JvPtr(f.o), u32(0)));
+    const holder = tmp(scope, T.u32, Load('u32', m, 4));
+    emitIf(scope, Un('!', T.i32, all([ Bin('==', T.u32, Load('u32', m, 0), Load('u16', ptr, 6)), Bin('==', T.u32, Load('u32', m, 8), Load('u16', holder, 6)) ])), () => {
+      exprStmt(scope, builtinCall(scope, '__Porffor_object_wayMethodMiss', [ f.o, m ]));
+      leave();
+    });
+    const slots = tmp(scope, T.u32, Load('u32', holder, 12)), where = of => Bin('+', T.u32, slots, Load('u16', m, 20 + of));
+    ask(all([ Bin('==', T.i32, Load('u8', where(6), 0), Const(T.i32, TYPES.function)), Bin('==', T.u32, Load('u32', JvPtr(Box(Load('f64', where(4), 0), Const(T.i32, TYPES.function))), 0), FuncIdx(func.index)) ]));
+    know(f, { ptr, methods: new Map(fact.methods).set(name, func) });
+  };
+
+  // ---- lists
+  const list = (f, x) => {
+    const had = factsOf(f);
+    if (had.kind !== undefined) return had;
+    if (had.asked) unfit('both a list and an object');
+    const kind = getNodeType(scope, x) ?? kindOfList(x, owner) ?? TYPES.array;
+    if (!isRunList(kind)) unfit('no list');
+    if (kind !== TYPES.array) typeUsed(scope, kind);
+    if (had.was !== kind && !typedThere(f, kind)) ask(surely(f.x) === kind ? Bin('!=', T.i32, JvPtr(f.o), u32(0)) : Bin('==', T.i32, JvType(f.o), Const(T.i32, kind)));
+    // -1 where it has to be worked out
+    if (kind !== TYPES.array) ask(Bin('>', T.i32, LenGet(JvPtr(f.o)), Const(T.i32, -1)));
+    // (nothing done here changes its length. limit: how many elements are there to be read)
+    const len = tmp(scope, T.u32, Convert(T.u32, LenGet(JvPtr(f.o)), 0));
+    return know(f, { kind, base: tmp(scope, T.u32, Load('u32', JvPtr(f.o), 4)), len, limit: kind !== TYPES.array ? len : null, writable: false, room: null });
+  };
+  // (an array has room for as many as its length says, unless that is past 2 ** 24: porf_arr_set_len)
+  const limitOf = f => {
+    const { len, limit } = factsOf(f);
+    return limit ?? know(f, { limit: tmp(scope, T.u32, Select(Bin('<', T.i32, len, u32(ROOM_SURE)), len, u32(0))) }).limit;
+  };
+  // (as many as the list being done needs in the end)
+  const roomFor = (f, k) => {
+    const { room, len, kind } = factsOf(f);
+    if (room === null || k > room.most && room.block !== here) {
+      const most = [ ...u32(kind === TYPES.array ? k + 1 : k) ];
+      ask(kind === TYPES.array ? Bin('<', T.i32, Bin('-', T.u32, len, most), u32(ROOM_SURE - 65536)) : Bin('>', T.i32, len, most));
+      know(f, { room: { most: k, block: here, node: most } });
+    } else if (k > room.most) { room.most = k; room.node[N_A] = kind === TYPES.array ? k + 1 : k; }
+  };
+  const element = (x, write) => {
+    if (x.optional) unfit('?.');
+    const f = value(x.object), { kind, base } = list(f, x.object), isArray = kind === TYPES.array;
+    if (write && kind === TYPES.uint8clampedarray) unfit('clamped');
+    stats.uses++;
+    let i, key;
+    if (x.property.type === 'Literal') {
+      const k = x.property.value;
+      if (!Number.isInteger(k) || k < 0 || k >= 65536) unfit('index');
+      key = String(k);
+      i = Const(T.i64, k);
+      roomFor(f, k);
+    } else {
+      const at = index(x.property);
+      key = at.key;
+      i = Convert(T.i64, at.i, 0);
+      if (!env.within.has(`${f.id} ${key}`)) {
+        ask(Bin('<', T.i32, at.i, Convert(T.u64, limitOf(f), 0)));
+        env.within.add(`${f.id} ${key}`);
+      }
+    }
+    // its room has its top bit where stores ask first
+    if (write && isArray && !factsOf(f).writable) { ask(Bin('>=', T.i32, Load('i32', JvPtr(f.o), 8), Const(T.i32, 0))); know(f, { writable: true }); }
+    return { f, kind, base, i, key, fixed: x.property.type === 'Literal' ? x.property.value : null };
+  };
+  const address = ({ kind, base, i, fixed }) => fixed !== null ? [ base, 4 + fixed * typedArrayElements[kind][1] ] : [ Bin('+', T.u64, Convert(T.u64, base, 0), Bin('*', T.u64, Convert(T.u64, i, 0), Const(T.u64, typedArrayElements[kind][1]))), 4 ];
+
+  // ---- an index as an integer: [ i: a u64 past every list if it is none, key: which value it is ]
+  const index = x => {
+    const key = keyOf(x), had = env.ints.get(key);
+    if (had) return { i: had[0], key };
+    const at = indexOf(x) ?? whole(number(x)), i = reuse(scope, at[0]);
+    env.ints.set(key, [ i, at[1] ]);
+    return { i, key };
+  };
+  const wholeOf = d => { const int = exactInt(d, true); return int && [ Convert(T.u64, reuse(scope, int[0]), 0), 2 ** int[1] ]; };
+  const whole = d => {
+    const int = wholeOf(d);
+    if (int) return int;
+    sure();
+    const v = reuse(scope, d), i = tmp(scope, T.i32, Convert(T.i32, v, CONVERT_SIGNED));
+    ask(Bin('==', T.f64, v, Convert(T.f64, i, CONVERT_SIGNED)));
+    return [ Convert(T.u64, Convert(T.i64, i, CONVERT_SIGNED), 0), 2 ** 31 ];
+  };
+  const indexOf = x => {
+    if (x.type === 'Identifier' && runConstant(x) === null) {
+      const key = keyOf(x), had = env.ints.get(key);
+      if (had) return had;
+      const at = whole(number(x));
+      env.ints.set(key, [ reuse(scope, at[0]), at[1] ]);
+      return env.ints.get(key);
+    }
+    if (x.type !== 'BinaryExpression' || ![ '+', '-', '*' ].includes(x.operator)) return null;
+    // (what no 63 bits hold is worked out as a double)
+    const l = indexOf(x.left) ?? wholeOf(number(x.left)), r = l && (indexOf(x.right) ?? wholeOf(number(x.right))), most = r && (x.operator === '*' ? l[1] * r[1] : l[1] + r[1]);
+    return r && most < 2 ** 63 ? [ Bin(x.operator, T.u64, l[0], r[0]), most ] : null;
+  };
+  const keyOf = x => {
+    switch (x.type) {
+      case 'Literal': return String(x.value);
+      case 'Identifier': return runConstant(x) !== null ? x.name : constNumber(x) !== null ? String(constNumber(x)) : own(x) ? `${x.name}@${verOf(x.name)}` : `f${valueFor('v ' + x.name, () => coerceValue(readVar(x), T.jsval)).id}`;
+      case 'BinaryExpression': return `(${keyOf(x.left)}${x.operator}${keyOf(x.right)})`;
+      case 'UnaryExpression': return `${x.operator}${keyOf(x.argument)}`;
+      case 'MemberExpression': return x.computed || isField(x) && x.property.name !== 'length' ? `k${load(x).id}` : `new${++ids}`;
+    }
+    return `new${++ids}`;
+  };
+
+  // ---- numbers read or stored: each in a local of its own, as the C compiler can't tell that a store leaves the others
+  const keep = (f, key, isFieldOf, kind, x) => {
+    const t = nType(x) === T.i32 || nType(x) === T.u32 ? nType(x) : T.f64, l = tmp(scope, t, x), k = { id: ++ids, l: numValue(l), raw: l, key, field: isFieldOf, kind };
+    env.kept.set(`${f.id} ${key}`, k);
+    return k;
+  };
+  const stored = (key, isFieldOf, kind) => {
+    if (isFieldOf) for (const k of env.vals.keys()) if (k.endsWith('.' + key)) env.vals.delete(k);
+    for (const [ k, x ] of env.kept) if (x.field === isFieldOf && (isFieldOf ? x.key === key : (x.kind === TYPES.array) === (kind === TYPES.array) && (kind !== TYPES.array || x.key === key || isNaN(x.key) || isNaN(key)))) env.kept.delete(k);
+    // (an object may have been there)
+    if (!isFieldOf && kind === TYPES.array) for (const k of env.vals.keys()) if (k.includes('[')) env.vals.delete(k);
+  };
+  const load = x => {
+    if (!x.computed) {
+      const f = value(x.object), { name } = x.property, had = env.kept.get(`${f.id} ${name}`);
+      if (had) return had;
+      return keep(f, name, true, null, field(f, name, TYPES.number).load('f64', 4));
+    }
+    const e = element(x, false), had = env.kept.get(`${e.f.id} ${e.key}`);
+    if (had) return had;
+    if (e.kind === TYPES.array) { const k = keep(e.f, e.key, false, e.kind, Call('porf_num_at', [ e.base, e.i ], T.f64)); group.pend.push(k.raw); return k; }
+    const v = Load(viewed(typedArrayElements[e.kind][0]), ...address(e));
+    return keep(e.f, e.key, false, e.kind, e.kind === TYPES.uint32array ? Convert(T.u32, v, 0) : v);
+  };
+  const isLength = x => x.type === 'MemberExpression' && !x.computed && !x.optional && x.property.name === 'length';
+  const isList = x => { const t = getNodeType(scope, x) ?? kindOfList(x, owner); return t != null ? isRunList(t) : way.asLists.has(pathText(x)); };
+  const save = (x, v) => {
+    if (!x.computed) {
+      if (!isField(x) || x.property.name === 'length') unfit('field');
+      if (scope.constr && x.object.type === 'ThisExpression') unfit('a constructor adds');
+      const f = value(x.object), { name } = x.property, at = field(f, name, TYPES.number, true);
+      v = reuse(scope, v);
+      sure();
+      back(at.store('f64', 4, tmp(scope, T.f64, at.load('f64', 4))));
+      stored(name, true, null);
+      keep(f, name, true, null, v);
+      stmt(scope, storing(at.store('f64', 4, v), name));
+      return;
+    }
+    const e = element(x, true), isArray = e.kind === TYPES.array;
+    v = reuse(scope, v);
+    sure();
+    if (isArray) back(Store('i64', Bin('+', T.u64, Convert(T.u64, e.base, 0), Bin('<<', T.u64, Convert(T.u64, e.i, 0), Const(T.i32, 3))), 0, tmp(scope, T.i64, Load('i64', Bin('+', T.u64, Convert(T.u64, e.base, 0), Bin('<<', T.u64, Convert(T.u64, e.i, 0), Const(T.i32, 3))), 0))));
+      else { const [ ctype ] = typedArrayElements[e.kind], w = Load(viewed(ctype), ...address(e)); back(Store(viewed(ctype), ...address(e), tmp(scope, nType(w), w))); }
+    stored(e.key, false, e.kind);
+    if (isArray || e.kind === TYPES.float64array) keep(e.f, e.key, false, e.kind, v);
+    if (isArray) return stmt(scope, Call('porf_num_put', [ e.base, e.i, v ], T.none));
+    const [ ctype ] = typedArrayElements[e.kind];
+    stmt(scope, Store(viewed(ctype), ...address(e), ctype === 'f32' || ctype === 'f64' ? v : toUint32(scope, v)));
+  };
+  // something is stored: how to put it back while this statement is not over
+  const back = x => { group.undo.push(x); group.done = true; };
+  const names = new Set(), storing = (x, name) => { names.add(name); return markStores(x, [ JvPtr(makeString(scope, name)) ]); };
+
+  // ---- expressions
+  const mathOf = (x, args) => runMath(x) in RUN_MATH ? Un(runMath(x), T.f64, args[0]) : RUN_MANY.has(runMath(x)) ? args.reduce((a, b) => Call('porf_math_' + runMath(x), [ a, b ], T.f64)) : Call('porf_math_' + runMath(x), args, T.f64);
+  const arithmetic = (op, l, r) => {
+    if (op === '+') return Bin('+', T.f64, l, r);
+    // (as V8 has it)
+    if (op === '**' && nKind(r) === K.Const && r[N_A] === 2) { const v = reuse(scope, l); return Bin('*', T.f64, v, v); }
+    return numericOp(scope, op, l, r);
+  };
+  const isRaw = x => isRawNum(x) || nKind(x) === K.Const || nKind(x) === K.Box && nKind(x[N_B]) === K.Const && x[N_B][N_A] === TYPES.number;
+  const number = x => {
+    switch (x.type) {
+      case 'Literal': return typeof x.value === 'number' ? Const(T.f64, x.value) : unfit('literal');
+      case 'Identifier': {
+        if (runConstant(x) !== null) return Const(T.f64, runConstant(x));
+        const c = constNumber(x);
+        if (c !== null) return Const(T.f64, c);
+        const t = getNodeType(scope, x);
+        if (t != null && t !== TYPES.number) unfit(x.name + ' is no number');
+        if (own(x)) {
+          const v = readVar(x);
+          if (isRaw(v)) return numValue(v);
+          if (env.nums.get(x.name) !== 'number') {
+            if (env.nums.get(x.name) === 'boolean') unfit(x.name + ' is no number here');
+            ask(JvIsNum(v));
+            env.nums.set(x.name, 'number');
+          }
+          return JvNum(v);
+        }
+        const v = readVar(x);
+        if (isRaw(v)) return numValue(nKind(v) === K.Global ? tmp(scope, nType(v), v) : v);
+        const f = valueFor('v ' + x.name, () => coerceValue(v, T.jsval));
+        if (!factsOf(f).number) { ask(JvIsNum(f.o)); know(f, { number: true }); }
+        return JvNum(f.o);
+      }
+      case 'MemberExpression':
+        if (isLength(x)) { if (!isList(x.object)) unfit('length'); const f = value(x.object); return Convert(T.f64, list(f, x.object).len, 0); }
+        if (!x.computed && !isField(x)) unfit('field');
+        return load(x).l;
+      case 'UnaryExpression': return x.operator === '-' ? Un('neg', T.f64, number(x.argument)) : x.operator === '~' ? bitwiseOp(scope, '^', number(x.argument), Const(T.f64, -1)) : x.operator === '+' ? number(x.argument) : unfit(x.operator);
+      case 'BinaryExpression': {
+        if (!NUMBER_OPERATORS.has(x.operator) || RUN_COMPARE.has(x.operator) || isText(x)) unfit(x.operator);
+        const l = number(x.left);
+        return arithmetic(x.operator, l, number(x.right));
+      }
+      case 'ConditionalExpression': return choose(truth(x.test), T.f64, () => number(x.consequent), () => number(x.alternate));
+      case 'LogicalExpression': { if (x.operator === '??') unfit('??'); const l = reuse(scope, number(x.left)); return x.operator === '||' ? choose(isTrue(l), T.f64, () => l, () => number(x.right)) : choose(isTrue(l), T.f64, () => number(x.right), () => l); }
+      case 'CallExpression': if (x.arguments.length === (RUN_MATH[runMath(x)] ?? RUN_LIBM[runMath(x)]) || RUN_MANY.has(runMath(x)) && x.arguments.length > 1) return mathOf(x, x.arguments.map(number));
+    }
+    return unfit('number ' + x.type);
+  };
+  const isTrue = x => { const d = reuse(scope, x); return Bin('||', T.i32, Bin('<', T.i32, d, Const(T.f64, 0)), Bin('>', T.i32, d, Const(T.f64, 0))); };
+  // one part of a statement: its own block, for what it asks
+  const aside = f => {
+    const before = env, was = here, g = group;
+    env = copy(env);
+    here = Symbol();
+    group = { ...g, undo: [ ...g.undo ], saved: new Set(g.saved), pend: [] };
+    let x;
+    const code = collect(scope, () => { x = f(); sure(); });
+    const end = env;
+    env = before;
+    here = was;
+    group = g;
+    return [ code, x, end ];
+  };
+  // either of two, where both may have to ask first
+  const choose = (test, type, yes, no) => {
+    sure();
+    const c = reuse(scope, test), [ a, x ] = aside(yes), [ b, y ] = aside(no);
+    if (a.length === 0 && b.length === 0) return Select(c, x, y);
+    const v = tmp(scope, type);
+    stmt(scope, If(c, [ ...a, Assign(v, x) ], [ ...b, Assign(v, y) ]));
+    return v;
+  };
+  const isNone = (v, x) => {
+    const isNull = Bin('&&', T.i32, Bin('==', T.i32, JvType(v), Const(T.i32, TYPES.object)), Bin('==', T.f64, JvNum(v), Const(T.f64, 0))), isUndefined = Bin('==', T.i32, JvType(v), Const(T.i32, TYPES.undefined));
+    const nothing = isNothing(x.right) ? x.right : x.left, none = x.operator.length === 2 ? Bin('||', T.i32, isNull, isUndefined) : nothing.type === 'Literal' ? isNull : isUndefined;
+    return x.operator[0] === '!' ? Un('!', T.i32, none) : none;
+  };
+  const truth = x => {
+    switch (x.type) {
+      case 'Literal': if (typeof x.value === 'boolean') return Const(T.i32, x.value ? 1 : 0); break;
+      case 'UnaryExpression': if (x.operator === '!') return Un('!', T.i32, truth(x.argument)); break;
+      case 'LogicalExpression': {
+        if (x.operator === '??') unfit('??');
+        const l = truth(x.left);
+        sure();
+        const [ code, r ] = aside(() => truth(x.right));
+        if (code.length === 0) return Bin(x.operator, T.i32, l, r);
+        const c = tmp(scope, T.i32, l);
+        stmt(scope, If(x.operator === '&&' ? c : Un('!', T.i32, c), [ ...code, Assign(c, r) ], null));
+        return c;
+      }
+      case 'BinaryExpression': {
+        if (!RUN_COMPARE.has(x.operator)) break;
+        const equal = RUN_EQUAL.has(x.operator);
+        if (equal && (isNothing(x.left) || isNothing(x.right))) {
+          const of = isNothing(x.right) ? x.left : x.right;
+          if (isNumeric(of) && (of.type !== 'Identifier' || env.nums.get(of.name) === 'number')) { number(of); return Const(T.i32, x.operator[0] === '!' ? 1 : 0); }
+          return isNone(any(of), x);
+        }
+        if (equal && !isNumeric(x.left) && !isNumeric(x.right)) {
+          if (x.operator.length === 2) unfit('==');
+          const same = sameValue(any(x.left), any(x.right));
+          return x.operator === '===' ? same : Un('!', T.i32, same);
+        }
+        // (a variable that is an index already is known as an integer)
+        const known = (y, d) => { const int = exactInt(d), had = !int && y.type === 'Identifier' && env.ints.get(keyOf(y)); return had && had[1] <= 2 ** 52 ? [ Convert(T.i64, had[0], 0) ] : int; };
+        const l = number(x.left), r = number(x.right), li = known(x.left, l), ri = li && known(x.right, r);
+        return Bin(x.operator.startsWith('==') ? '==' : x.operator.startsWith('!=') ? '!=' : x.operator, T.i32, ri ? li[0] : l, ri ? ri[0] : r);
+      }
+      case 'Identifier': {
+        if (isNothing(x)) return Const(T.i32, 0);
+        if (isNumeric(x)) break;
+        const v = readVar(x);
+        if (x._taken && nType(v) === T.i32) return v;
+        if (own(x) && env.nums.get(x.name) === 'boolean') return Bin('!=', T.f64, JvNum(v), Const(T.f64, 0));
+        return truthy(scope, once(v), getNodeType(scope, x));
+      }
+      case 'MemberExpression': {
+        if (x.computed || isLength(x)) break;
+        if (!isField(x)) unfit('field');
+        const f = value(x.object), at = field(f, x.property.name, 0);
+        return JvTruthy(tmp(scope, T.jsval, Box(at.load('f64', 4), at.load('u8', 6))));
+      }
+    }
+    return isTrue(number(x));
+  };
+  const once = x => nKind(x) === K.Global ? tmp(scope, nType(x), x) : reuse(scope, x);
+  // === of two values of which neither is known to be a number
+  const sameValue = (a, b) => condOf(scope, { type: 'BinaryExpression', operator: '===', left: identNode(tmp(scope, T.jsval, a)[N_A]), right: identNode(tmp(scope, T.jsval, b)[N_A]) });
+  // whatever it is
+  const any = x => {
+    if (isNumeric(x)) return valNumber(number(x));
+    if (isFlag(x)) return Box(Convert(T.f64, truth(x), CONVERT_SIGNED), Const(T.i32, TYPES.boolean));
+    switch (x.type) {
+      case 'Literal': if (x.regex || x.bigint) unfit('literal'); return coerceValue(generate(scope, x), T.jsval);
+      case 'Identifier': if (isNothing(x)) return valUndefined(); return own(x) ? coerceValue(readVar(x), T.jsval) : value(x).o;
+      case 'MemberExpression': if (x.computed) {
+        const e = element(x, false);
+        if (e.kind !== TYPES.array) return valNumber(load(x).l);
+        const had = env.vals.get(`${e.f.id}[${e.key}`);
+        if (had) return had.o;
+        const v = tmp(scope, T.jsval, Call('porf_any_at', [ e.base, e.i ]));
+        ask(Bin('!=', T.i32, JvType(v), Const(T.i32, TYPES.undefined)));
+        return v;
+      } // falls through
+      case 'ThisExpression': return value(x).o;
+      case 'ConditionalExpression': return choose(truth(x.test), T.jsval, () => any(x.consequent), () => any(x.alternate));
+      case 'LogicalExpression': {
+        const l = tmp(scope, T.jsval, any(x.left));
+        if (x.operator === '??') return choose(isNone(l, { operator: '==', left: x.left, right: { type: 'Identifier', name: 'undefined' } }), T.jsval, () => any(x.right), () => l);
+        return x.operator === '||' ? choose(JvTruthy(l), T.jsval, () => l, () => any(x.right)) : choose(JvTruthy(l), T.jsval, () => any(x.right), () => l);
+      }
+    }
+    return unfit('any ' + x.type);
+  };
+  const given1 = (x, declared, by) => {
+    const kind = kindOfVar(x);
+    if (kind === 'number') { const v = once(number(by)); return put(x, declared, kind, v, null, intOf(x, by)); }
+    if (kind === 'boolean' && isFlag(by)) return put(x, declared, kind, truth(by));
+    const f = [ 'Identifier', 'ThisExpression', 'MemberExpression' ].includes(by.type) && !(by.type === 'MemberExpression' && by.computed && ((uses.get(x.name) ?? 0) & NEVER) === 0) && !isNothing(by) && !isNumeric(by) && !(by.type === 'Identifier' && kindOfVar(by) === 'boolean') ? value(by) : null;
+    put(x, declared, 'any', f ? f.o : any(by), f);
+  };
+
+  // ---- statements
+  // true: what follows is not reached
+  const part = x => {
+    switch (x.type) {
+      case 'EmptyStatement': return false;
+      case 'TakenHeld': ask(Bin('==', T.i32, JvType(value(x.callee).o), Const(T.i32, TYPES.function))); return false;
+      case 'TakenMethod': askMethod(value(x.object), x.name, x._func); return false;
+      case 'VariableDeclaration':
+        if (x.kind === 'using') unfit('using');
+        for (const { id, init, id: { typeAnnotation } } of x.declarations) {
+          if (typeAnnotation) unfit('annotated');
+          if (id.type === 'ObjectPattern') {
+            const f = value(init);
+            for (const { type, computed, key, value: to } of id.properties) {
+              if (type !== 'Property' || computed || key.type !== 'Identifier' || to.type !== 'Identifier' || !isField({ property: key }) || key.name === 'length') unfit('pattern');
+              const from = { type: 'MemberExpression', object: init, property: key, computed: false };
+              given1(to, x.kind !== 'var', from);
+            }
+          } else if (id.type !== 'Identifier') unfit('pattern');
+            else if (init) given1(id, x.kind !== 'var', init);
+            else if (x.kind === 'let') { if (!id._taken) { if (!own(id, true) || nType(slotOf(id)) !== T.jsval) unfit('let'); assign(scope, slotOf(id), valUndefined()); env.nums.delete(id.name); env.vals.delete('v ' + id.name); env.vers.set(id.name, ++ids); } }
+        }
+        return false;
+      case 'BlockStatement': { for (const y of x.body) if (part(y)) return true; return false; }
+      case 'IfStatement': return either(truth(x.test), () => part(x.consequent), x.alternate ? () => part(x.alternate) : null);
+      case 'ExpressionStatement': effect(x.expression); return false;
+      case 'ReturnStatement': {
+        let node = x.argument;
+        if (node && node.type !== 'Literal' && !isNothing(node)) {
+          const kind = isNumeric(node) || node.type === 'MemberExpression' && node.computed ? 'number' : isFlag(node) ? 'boolean' : 'any', v = local(scope, kind === 'number' ? '#r_return' : '#r_' + kind, kind === 'number' ? T.f64 : T.jsval);
+          const got = kind === 'number' ? number(node) : any(node);
+          sure();
+          if (kind !== 'any') (scope.locals[v[N_A]].metadata ??= {}).type = kind === 'number' ? TYPES.number : TYPES.boolean;
+          assign(scope, v, got);
+          node = identNode(v[N_A]);
+        }
+        sure();
+        finished();
+        generateReturn(scope, { type: 'ReturnStatement', argument: node });
+        return true;
+      }
+      case 'BreakStatement': case 'ContinueStatement': {
+        sure();
+        const l = loops.at(-1);
+        if (!l) { finished(); genStmt(scope, x); return true; }
+        if (x.type === 'BreakStatement' && loops.length === 1 && !single) finished();
+        stmt(scope, Break(x.type === 'BreakStatement' ? l.brk : l.next));
+        return true;
+      }
+    }
+    return unfit(x.type);
+  };
+  const effect = e => {
+    switch (e.type) {
+      case 'SequenceExpression': e.expressions.forEach(effect); return;
+      case 'LogicalExpression': if (e.operator === '??') unfit('??'); either(e.operator === '&&' ? truth(e.left) : Un('!', T.i32, truth(e.left)), () => effect(e.right), null); return;
+      case 'ConditionalExpression': either(truth(e.test), () => effect(e.consequent), () => effect(e.alternate)); return;
+      case 'UpdateExpression': {
+        const v = Bin(e.operator[0], T.f64, number(e.argument), Const(T.f64, 1));
+        if (e.argument.type === 'Identifier') put(e.argument, false, 'number', v, null, intOf(e.argument, { type: 'BinaryExpression', operator: e.operator[0], left: e.argument, right: { type: 'Literal', value: 1 } }));
+          else save(e.argument, v);
+        return;
+      }
+      case 'AssignmentExpression': {
+        const op = e.operator.slice(0, -1), { left, right } = e;
+        if (op !== '' && !NUMBER_OPERATORS.has(op)) unfit(e.operator);
+        if (left.type === 'Identifier') return op === '' ? given1(left, false, right) : put(left, false, 'number', arithmetic(op, number(left), number(right)), null, intOf(left, { type: 'BinaryExpression', operator: op, left, right }));
+        if (left.type !== 'MemberExpression') unfit('pattern');
+        if (op === '' && isFlag(right) && !left.computed) {
+          if (!isField(left)) unfit('field');
+          const v = truth(right), f = value(left.object), { name } = left.property, at = field(f, name, TYPES.boolean, true);
+          sure();
+          back(at.store('f64', 4, tmp(scope, T.f64, at.load('f64', 4))));
+          for (const k of env.vals.keys()) if (k.endsWith('.' + name)) env.vals.delete(k);
+          stmt(scope, storing(at.store('f64', 4, Convert(T.f64, v, CONVERT_SIGNED)), name));
+          return;
+        }
+        if (storesAny(e)) return saveAny(left, right);
+        // (what is read before it is stored is known first)
+        return save(left, op === '' ? number(right) : (r => arithmetic(op, number(left), r))(number(right)));
+      }
+    }
+    unfit('effect ' + e.type);
+  };
+  // whether something other than a number or a boolean is stored: never known for a field read elsewhere (o.x = p.x), which is
+  // taken for a number unless things are taken from fields of that name
+  const storesAny = ({ operator, left, right }) => operator === '=' && !isNumeric(right) && !isFlag(right) && !(right.type === 'MemberExpression' && !right.computed && !left.computed && !way.placeFields.has(left.property.name));
+  const saveAny = (x, by) => {
+    const f = [ 'Identifier', 'ThisExpression' ].includes(by.type) && !isNothing(by) || by.type === 'MemberExpression' && !by.computed ? value(by) : null, v = f ? f.o : once(any(by));
+    if (!x.computed) {
+      if (!isField(x) || x.property.name === 'length') unfit('field');
+      if (scope.constr && x.object.type === 'ThisExpression') unfit('a constructor adds');
+      const o = value(x.object), { name } = x.property, at = field(o, name, 0, true);
+      sure();
+      back(at.store('u8', 6, tmp(scope, T.i32, at.load('u8', 6))));
+      back(at.store('f64', 4, tmp(scope, T.f64, at.load('f64', 4))));
+      stored(name, true, null);
+      untyped(name);
+      stmt(scope, at.store('f64', 4, JvNum(v)));
+      stmt(scope, storing(at.store('u8', 6, JvType(v)), name));
+      stmt(scope, Call('porf_any_stored', [ factsOf(o).ptr, v ], T.none));
+      if (f) env.vals.set(`${o.id}.${name}`, f);
+      return;
+    }
+    const e = element(x, true);
+    if (e.kind !== TYPES.array) unfit('a number is stored there');
+    sure();
+    const at = Bin('+', T.u64, Convert(T.u64, e.base, 0), Bin('<<', T.u64, Convert(T.u64, e.i, 0), Const(T.i32, 3)));
+    back(Store('i64', at, 0, tmp(scope, T.i64, Load('i64', at, 0))));
+    stored(e.key, false, e.kind);
+    stmt(scope, Call('porf_any_put', [ JvPtr(e.f.o), e.base, e.i, v ], T.none));
+    if (f) env.vals.set(`${e.f.id}[${e.key}`, f);
+  };
+  const either = (test, yes, no) => {
+    sure();
+    const before = env, ends = [], was = here;
+    let left = true, stuck = false;
+    const way1 = f => collect(scope, () => {
+      const g = group;
+      env = copy(before);
+      here = Symbol();
+      group = { ...g, undo: [ ...g.undo ], saved: new Set(g.saved), pend: [] };
+      const l = f();
+      if (!l) { sure(); left = false; ends.push(env); }
+      // (it can't be put back after them)
+      if (group.to !== g.to || group.done || group.undo.length > g.undo.length) stuck = true;
+      group = g;
+    });
+    const a = way1(yes), b = no ? way1(no) : null;
+    if (!no) { left = false; ends.push(before); }
+    stmt(scope, If(test, a, b));
+    env = meet(before, ends);
+    group.done = true;
+    group.stuck ||= stuck;
+    // (what follows one that leaves is not always reached)
+    here = left || ends.length < (no ? 2 : 1) + (no ? 0 : 1) ? Symbol() : was;
+    return left;
+  };
+
+  // ---- what a loop does to what is known before it
+  const effectsOf = node => {
+    const cached = way.effects;
+    if (cached.has(node)) return cached.get(node);
+    const e = { names: new Set(), opaque: false, fields: new Set(), places: new Set(), lists: false };
+    const simple = list => find(list, x => {
+      const to = x.type === 'AssignmentExpression' ? x.left : x.type === 'UpdateExpression' ? x.argument : null;
+      if (to?.type === 'Identifier') e.names.add(to.name);
+      if (to?.type === 'MemberExpression') if (to.computed) e.lists = true; else { e.fields.add(to.property.name); if (storesAny(x)) e.places.add(to.property.name); }
+      if (x.type === 'VariableDeclarator') find(x.id, y => { if (y.type === 'Identifier') e.names.add(y.name); });
+      return false;
+    });
+    const go = x => {
+      if (!x) return;
+      if (isOpaque(x)) { e.opaque = true; simple(x); return; }
+      switch (x.type) {
+        case 'BlockStatement': x.body.forEach(go); return;
+        case 'IfStatement': simple(testOf(x)); go(x.consequent); go(x.alternate); return;
+        case 'SwitchStatement': go(cased(x)); return;
+        case 'ForStatement': case 'WhileStatement': case 'DoWhileStatement': case 'ForOfStatement': if (x.init) go(initOf(x)); simple(bindOf(x)); simple(testOf(x)); simple(updateOf(x)); go(x.body); return;
+        default: simple(stepsOf(x));
+      }
+    };
+    simple(bindOf(node));
+    simple(testOf(node));
+    simple(updateOf(node));
+    go(node.body);
+    cached.set(node, e);
+    return e;
+  };
+  const initOf = node => node.init.type === 'VariableDeclaration' ? node.init : (way.inits ??= new Map()).get(node) ?? way.inits.set(node, { type: 'ExpressionStatement', expression: node.init }).get(node);
+  const intoLoop = node => {
+    const e = effectsOf(node);
+    if (e.opaque) forget(); else {
+      for (const x of e.fields) stored(x, true, null);
+      if (e.lists) { env.kept = new Map([ ...env.kept ].filter(([ , x ]) => x.field)); for (const k of env.vals.keys()) if (k.includes('[')) env.vals.delete(k); }
+      for (const name of e.places) untyped(name);
+    }
+    for (const name of e.names) {
+      env.vers.set(name, ++ids);
+      env.vals.delete('v ' + name);
+      if (env.nums.get(name) !== 'number' || (uses.get(name) & NEVER) !== 0 || !isNumeric({ type: 'Identifier', name, _taken: name[0] === '#' }) || e.opaque) env.nums.delete(name);
+    }
+    return e;
+  };
+  // anything may have happened to objects, lists and other functions' variables
+  const forget = () => {
+    env.facts = lasting(env.facts);
+    env.within = new Set();
+    env.kept = new Map();
+    env.epoch = ++ids;
+    for (const k of env.vals.keys()) if (k !== 'this' && !steady.has(k) && !(k.startsWith('v ') && scope.locals[k.slice(2)] && !scope.closureOwnLocals?.[k.slice(2)] && !scope.closureCaptures?.[k.slice(2)])) env.vals.delete(k);
+  };
+  const opaque = node => {
+    if (find(node, x => /^(Function|ArrowFunction|Class)|^Yield|^Await/.test(x.type)).length > 0) { sure(); leave(); return true; }
+    sure();
+    stats.opaque += 1;
+    const { way: w } = scope;
+    scope.way = null;
+    inferLoopStart(scope);
+    try { genStmt(scope, node); } finally { inferLoopEnd(scope); scope.way = w; }
+    forget();
+    find(node, x => {
+      const to = x.type === 'AssignmentExpression' ? x.left : x.type === 'UpdateExpression' ? x.argument : x.type === 'VariableDeclarator' ? x.id : null;
+      if (to) find(to, y => { if (y.type === 'Identifier') { env.nums.delete(y.name); env.vals.delete('v ' + y.name); env.vers.set(y.name, ++ids); } });
+      return false;
+    });
+    // (nothing goes back past it)
+    group.done = group.stuck = true;
+    return runLeaves(node);
+  };
+  const statement = node => {
+    asking = node.type + '@' + node.start;
+    if (isOpaque(node)) { if (marks.has(node)) anew(marks.get(node)); return opaque(node); }
+    try {
+      if (node.type !== 'BlockStatement') begin(marks.get(node));
+      if (node.type === 'SwitchStatement') node = cased(node);
+      switch (node.type) {
+        case 'BlockStatement': return block(node.body);
+        case 'IfStatement': {
+          if (soon) { const [ list, i ] = soon; soon = null; askSoon(list, i); }
+          const [ steps, test ] = testOf(node);
+          steps.forEach(part);
+          // (what the first of several tests has asked holds for the statements too)
+          const list = node.alternate || steps.length > 0 ? [ test ] : conjuncts(test);
+          const nest = k => k === list.length ? () => statement(node.consequent) : () => either(truth(list[k]), nest(k + 1), null);
+          return node.alternate ? either(truth(test), () => statement(node.consequent), () => statement(node.alternate)) : nest(0)();
+        }
+        case 'ForStatement': case 'WhileStatement': case 'DoWhileStatement': case 'ForOfStatement': return loop(node);
+        default: { let left = false; for (const x of stepsOf(node)) left = part(x) || left; return left; }
+      }
+    } catch (e) {
+      if (e instanceof Unfit && e.at === undefined) e.at = node;
+      throw e;
+    }
+  };
+  // (soon: the statements around the next one)
+  let soon = null;
+  const block = list => {
+    for (let i = 0; i < list.length; i++) {
+      soon = (list[i].type === 'IfStatement' || list[i].type === 'SwitchStatement') && i < list.length - 1 && !process.env.PORF_NO_SOON ? [ list, i ] : null;
+      if (statement(list[i])) return true;
+    }
+    return false;
+  };
+  const LEAVES = [ 'ReturnStatement', 'BreakStatement', 'ContinueStatement' ];
+  // objects and lists that statements after a branch use in any case are opened before it
+  const askSoon = (around, from) => {
+    const all = [], within = [];
+    for (let i = from; i < around.length; i++) {
+      const x = around[i].type === 'SwitchStatement' ? cased(around[i]) : around[i];
+      if (isOpaque(around[i]) || WAY_LOOPS.has(x.type)) break;
+      if (x.type === 'IfStatement') { if (find(x, y => LEAVES.includes(y.type)).length > 0) break; } else if (x.type !== 'BlockStatement') within.push(stepsOf(x));
+      all.push(x);
+    }
+    if (within.length === 0) return;
+    const e = effectsOf({ body: { type: 'BlockStatement', body: all } }), attempt = f => { try { f(); } catch (err) { if (!(err instanceof Unfit)) throw err; } };
+    if (e.opaque) return;
+    for (const [ x ] of wantedIn(within, e)[0]) attempt(() => {
+      if (!pathsIn(around[from]).has(pathText(x.object))) return;
+      const f = value(x.object);
+      if (x.computed || isLength(x)) { if (isList(x.object)) list(f, x.object); } else if (factsOf(f).kind === undefined && !factsOf(f).asked) openTable(f);
+    });
+  };
+  const paths = new Map(), pathsIn = node => { if (!paths.has(node)) paths.set(node, new Set(find(node, x => x.type === 'MemberExpression').map(x => pathText(x.object)))); return paths.get(node); };
+  const loop = node => {
+    const at = way.loops.get(node.body);
+    if (!at) unfit('a loop without marks');
+    if (node.init) { const x = initOf(node); try { for (const y of stepsOf(x)) part(y); } catch (e) { if (e instanceof Unfit) e.at = node; throw e; } }
+    if (node.type === 'ForOfStatement') {
+      const f = value(node.right), { kind, len } = list(f, node.right), { r, i } = ofOf(node);
+      if (kind !== TYPES.array) unfit('of numbers');
+      if (ownIteration()) ask(Bin('==', T.i32, Bin('&', T.i32, Load('i32', JvPtr(f.o), 12), Const(T.i32, -8)), Const(T.i32, 0)));
+      sure();
+      for (const [ l, x ] of [ [ at.root, f.o ], [ at.counter, Const(T.i32, 0) ], [ at.pointer, JvPtr(f.o) ], [ at.length, len ], ...at.rec ? [ [ at.rec, valUndefined() ], [ Local(at.pend, T.i32), Const(T.i32, 0) ] ] : [] ]) assign(scope, l, coerceValue(x, nType(l)));
+      env.vals.set('v ' + r.name, f);
+      env.vers.set(i.name, ++ids);
+    }
+    anew(at.head);
+    loopBody(node, at, fresh(scope));
+    group = { ...group, done: true };
+    return false;
+  };
+  const single = type === 'once';
+  const finished = () => stmt(scope, single ? Store('u32', tries, 0, Bin('+', T.u32, left, Bin('<', T.i32, left, u32(ONCE_TRIES)))) : If(Bin('!=', T.i32, left, u32(WAY_TRIES)), [ Store('u32', tries, 0, u32(WAY_TRIES)) ], null));
+  const tries = way.tries ??= DataRef(dataSeg(unitOf(scope), null, single ? [ ONCE_TRIES & 255, ONCE_TRIES >> 8, 0, 0, 0, 0, 0, 0 ] : [ WAY_TRIES, 0, 0, 0, 0, 0, 0, 0 ]));
+  // (they live through ordinary statements)
+  const turns = local(scope, '#turns' + out, T.u32), left = local(scope, '#left' + out, T.u32);
+  // turn: done at the start of each turn of the outermost
+  const loopBody = (node, at, brk, turn = null) => {
+    const e = intoLoop(node), isDo = node.type === 'DoWhileStatement', next = fresh(scope), d = { type: 'for', brk, cont: next, contViaBreak: true }, was = here;
+    if (!e.opaque) ahead(node, e);
+    sure();
+    const head = copy(env), [ steps, test ] = testOf(node), heads = [];
+    loops.push({ brk, next, places: e.places });
+    depth.push(d);
+    here = Symbol();
+    for (const f of env.facts.values()) if (f.asked?.ahead === node) f.asked.block = here;
+    const code = collect(scope, () => {
+      anew(isDo ? marks.get(node.body) ?? at.head : at.head);
+      const tested = () => {
+        if (!test) return;
+        steps.forEach(part);
+        for (const x of steps.length > 0 ? [ test ] : conjuncts(test)) {
+          const c = truth(x);
+          sure();
+          stmt(scope, If(Un('!', T.i32, c), [ ...collect(scope, () => { if (loops.length === 1 && !single) finished(); }), Break(brk) ], null));
+        }
+      };
+      if (!isDo) tested();
+      if (node.type === 'ForOfStatement') {
+        const { bind, i } = ofOf(node);
+        part(bind);
+        sure();
+        assign(scope, at.counter, Bin('+', T.i32, at.counter, Const(T.i32, 1)));
+        env.vers.set(i.name, ++ids);
+        // (the next is not taken twice: only a statement of the body can be gone back to)
+        group = { to: null, undo: [], saved: new Set(), pend: [], done: true };
+      }
+      if (turn) turn();
+      const inside = collect(scope, () => { statement(node.body); sure(); });
+      stmt(scope, BlockStmt(inside, next));
+      // (every way through the body ends here)
+      env = copy(head);
+      for (const name of e.names) env.vers.set(name, ++ids);
+      here = Symbol();
+      group = null;
+      anew(at.next);
+      for (const x of updateOf(node)) part(x);
+      if (isDo) { if (steps.length > 0 || group.undo.length > 0) unfit('do'); tested(); }
+      sure();
+    });
+    depth.pop();
+    loops.pop();
+    stmt(scope, Loop(null, null, code, brk === out ? fresh(scope) : brk));
+    env = head;
+    here = Symbol();
+    return e;
+  };
+  // what is read in any case of what e leaves as it is: [ members, and whether as numbers; variables that index ]
+  const wantedIn = (within, e) => {
+    const wanted = [], numbers = new Set();
+    const steady = x => x.type === 'ThisExpression' || x.type === 'Identifier' && !e.names.has(x.name) && (!x._taken || !!x._slot) || x.type === 'MemberExpression' && isField(x) && !e.fields.has(x.property.name) && x.property.name !== 'length' && steady(x.object);
+    // num: it is read as a number there
+    const go = (x, num = false) => {
+      if (!x || typeof x !== 'object') return;
+      if (Array.isArray(x)) { x.forEach(y => go(y)); return; }
+      switch (x.type) {
+        case 'LogicalExpression': go(x.left); return;
+        case 'ConditionalExpression': case 'IfStatement': go(x.test); return;
+        case 'BinaryExpression': { const n = NUMBER_OPERATORS.has(x.operator) && !RUN_EQUAL.has(x.operator) && !isText(x); go(x.left, n); go(x.right, n); return; }
+        case 'CallExpression': x.arguments.forEach(y => go(y, runMath(x) !== '')); return;
+        case 'UnaryExpression': go(x.argument, x.operator === '-' || x.operator === '+' || x.operator === '~'); return;
+        case 'UpdateExpression': go(x.argument); return;
+        case 'AssignmentExpression': go(x.left, x.operator !== '='); go(x.right, x.operator !== '='); return;
+        case 'MemberExpression': go(x.object); if (x.computed) go(x.property, true); if (steady(x.object)) wanted.push([ x, num ]); return;
+        // what an index is worked out from
+        case 'Identifier': if (num && !x._taken && !e.names.has(x.name) && !isNothing(x)) numbers.add(x); return;
+      }
+      for (const k in x) if (k[0] !== '_' && typeof x[k] === 'object') go(x[k]);
+    };
+    go(within);
+    return [ wanted, numbers ];
+  };
+  // what no turn changes and every one needs is asked before the loop
+  const ahead = (node, e) => {
+    const within = [ ...testOf(node).flat(), ...updateOf(node), ...bindOf(node) ];
+    for (let x of bodyOf(node.body)) {
+      if (isOpaque(x) || WAY_LOOPS.has(x.type)) break;
+      if (x.type === 'SwitchStatement') x = cased(x);
+      if (x.type === 'IfStatement') { within.push(testOf(x)); if (find(x, y => [ 'ReturnStatement', 'BreakStatement', 'ContinueStatement' ].includes(y.type)).length > 0) break; continue; }
+      within.push(stepsOf(x));
+    }
+    const [ wanted, numbers ] = wantedIn(within, e), attempt = f => { try { f(); } catch (err) { if (!(err instanceof Unfit)) throw err; } };
+    for (const x of numbers) if (kindOfVar(x) === 'number') attempt(() => way.indexNames.has(x.name) ? indexOf(x) : number(x));
+    for (const [ x, num ] of wanted) attempt(() => {
+      const f = value(x.object);
+      if (isLength(x)) { if (isList(x.object)) list(f, x.object); return; }
+      if (x.computed) {
+        list(f, x.object);
+        if (x.property.type === 'Literal' && Number.isInteger(x.property.value) && x.property.value >= 0 && x.property.value < 65536) { roomFor(f, x.property.value); if (num && !e.lists) load(x); }
+        return;
+      }
+      if (factsOf(f).kind !== undefined) return;
+      if (!factsOf(f).asked) openTable(f);
+      if (factsOf(f).asked.block === here) factsOf(f).asked.ahead = node;
+        else field(f, x.property.name, num && !e.places.has(x.property.name) ? TYPES.number : 0);
+      // (a number that no turn stores)
+      if (num && !e.fields.has(x.property.name)) load(x);
+    });
+    sure();
+  };
+
+  // ---- all of it
+  way.placeFields = new Set();
+  way.asLists = new Set(find(decl, x => x.type === 'MemberExpression' && x.computed).map(x => pathText(x.object)));
+  const prepare = x => {
+    if (!x) return;
+    if (isOpaque(x)) { scan(x); return; }
+    switch (x.type) {
+      case 'BlockStatement': x.body.forEach(prepare); return;
+      case 'IfStatement': scan(testOf(x)); prepare(x.consequent); prepare(x.alternate); return;
+      case 'SwitchStatement': prepare(cased(x)); return;
+      case 'ForStatement': case 'WhileStatement': case 'DoWhileStatement': case 'ForOfStatement': if (x.init) scan(stepsOf(initOf(x))); scan(bindOf(x)); scan(testOf(x)); scan(updateOf(x)); prepare(x.body); return;
+      default: scan(stepsOf(x));
+    }
+  };
+  prepare(decl);
+  for (const l of [ decl, ...lists.values(), ...[ ...ofs.values() ].map(x => x?.bind) ]) {
+    if (l) find(l, x => { if (x.type === 'MemberExpression') { if (x.object.type === 'MemberExpression' && !x.object.computed) way.placeFields.add(x.object.property.name); if (x.computed) way.asLists.add(pathText(x.object)); } return false; });
+  }
+  // what indexes are made of
+  const sums = x => x.type === 'Identifier' ? [ x.name ] : x.type === 'BinaryExpression' && (x.operator === '+' || x.operator === '-' || x.operator === '*') ? [ ...sums(x.left), ...sums(x.right) ] : [];
+  way.indexNames = new Set();
+  for (const l of [ decl, ...lists.values() ]) find(l, x => { if (x.type === 'MemberExpression' && x.computed) for (const y of sums(x.property)) way.indexNames.add(y); return false; });
+  for (const name of way.indexNames) for (const by of given.get(name) ?? []) for (const y of sums(by)) way.indexNames.add(y);
+  const code = collect(scope, single ? () => emitIf(scope, Bin('>=', T.i32, left, u32(ONCE_TRY)), () => {
+    // (a try is paid first and given back at the end: nothing to do where it is left)
+    stmt(scope, Store('u32', tries, 0, Bin('-', T.u32, left, u32(ONCE_TRY))));
+    if (block(decl.body)) return;
+    sure();
+    finished();
+    stmt(scope, Break(out));
+  }) : () => {
+    // (the turn before was an ordinary one: four that went well make up for it)
+    emitIf(scope, Bin('<', T.i32, turns, u32(5)), () => {
+      assign(scope, left, Bin('-', T.u32, left, u32(1)));
+      stmt(scope, Store('u32', tries, 0, left));
+    });
+    emitIf(scope, Bin('!=', T.i32, left, u32(0)), () => {
+      assign(scope, turns, u32(0));
+      const { head, rec } = way.loops.get(decl.body);
+      group = { to: head, undo: [], saved: new Set(), pend: [], done: false };
+      if (rec) ask(Bin('==', T.i32, JvType(rec), Const(T.i32, TYPES.undefined)));
+      // variables that have numbers in every turn: their types are one constant then
+      const maybe = [];
+      for (const name of effectsOf(decl).names) {
+        const x = way.nodes.get(name), init = x?._resolvedVariable?.node?._declarator?.init;
+        if (!x || x._taken || !own(x) || x._tdzCheck || !init || !isNumeric(init) || init.start >= decl.start || scope.locals[name]?.type !== T.jsval) continue;
+        const l = slotOf(x);
+        if (kindOfVar(x) !== 'number') { maybe.push([ name, l ]); continue; }
+        ask(JvIsNum(l));
+        assign(scope, l, valNumber(JvNum(l)));
+        env.nums.set(name, 'number');
+      }
+      const before = BlockStmt([]), not = collect(scope, leave);
+      stmt(scope, before);
+      loopBody(decl, way.loops.get(decl.body), out, () => assign(scope, turns, Bin('+', T.u32, turns, u32(1))));
+      // (those that were given nothing else, which is known now)
+      for (const [ name, l ] of maybe) if (putKinds.get(name) === 'number') before[N_A].push(If(Un('!', T.i32, JvIsNum(l)), not, null), Assign(l, valNumber(JvNum(l))));
+    });
+  });
+  for (const t of tables) {
+    const { bytes, entry, fields, asked, places } = t;
+    const list = [ ...fields ], isWords = new Map();
+    const slots = process.env.PORF_NO_SLOTS ? null : slotsFor(t.of, owner, list.map(([ name ]) => name));
+    if (!slots) for (const node of t.others) node.splice(0, node.length, ...Const(T.i32, 0));
+    if (slots) for (const { node, name, base, of } of places) {
+      const i = slots.get(name), group = i >> 3;
+      if (base === null) { node.splice(0, node.length, ...Const(T.i32, 1)); continue; }
+      node[N_B] = base;
+      node[N_C] = of === 4 ? 8 + i * 8 + group * 8 : i + group * 64;
+    }
+    for (const { at, out, base, wants } of asked) {
+      if (slots && wants.size > 0) {
+        // eight types to a word
+        const words = new Map(), half = x => Bin('|', T.u64, Bin('<<', T.u64, Const(T.u64, x[1]), Const(T.i32, 32)), Const(T.u64, x[0]));
+        for (const [ name, want ] of wants) {
+          const i = slots.get(name), group = i >> 3, w = words.get(group) ?? words.set(group, { n: 0, i, want, mask: [ 0, 0 ], is: [ 0, 0 ] }).get(group), h = (i & 7) >> 2, by = 2 ** ((i & 3) * 8);
+          w.n++; w.mask[h] += 255 * by; w.is[h] += want * by;
+        }
+        const each = [ ...words ].map(([ group, { n, i, want, mask, is } ]) => n === 1 ? Bin('==', T.i32, Load('u8', base, i + group * 64), Const(T.i32, want))
+          : Bin('==', T.i32, Bin('&', T.u64, Convert(T.u64, Load('i64', base, group * 72), 0), half(mask)), half(is)));
+        at[N_A].push(If(Un('!', T.i32, each.reduce((a, b) => Bin('&', T.i32, a, b))), out, null));
+        continue;
+      }
+      const xs = [ ...wants ], unless = x => If(Un('!', T.i32, x), out, null), each = () => unless(xs.map(([ name, want ]) => typeIs(t, name, base, want)).reduce((a, b) => Bin('&', T.i32, a, b)));
+      if (xs.length > FEW) {
+        for (const [ name, want ] of xs) isWords.set(name, want);
+        for (const k of [ 0, 1 ]) at[N_A].push(unless(Call('porf_types_are', [ Load('i64', Bin('+', T.u32, base, Load('u16', entry, 4 + k * 2)), 0), Load('i64', entry, 8 + k * 16), Load('i64', entry, 16 + k * 16) ], T.i32)));
+        // (some are in a third word of a large object)
+        at[N_A].push(If(Bin('!=', T.i32, Load('u8', entry, 46), Const(T.i32, 0)), [ each() ], null));
+      } else if (xs.length > 0) at[N_A].push(each());
+    }
+    bytes[44] = list.length;
+    bytes[45] = 3;
+    bytes[47] = slots ? 1 : 0;
+    if (slots) bytes.fill(0xff, 8, 16);
+    for (const [ name, { write, must } ] of list) {
+      const hash = ctHash({ property: { name } });
+      bytes.push(hash & 0xff, (hash >> 8) & 0xff, (hash >> 16) & 0xff, (hash >> 24) & 0xff, 0, 0, 0, 0, isWords.get(name) ?? 0, write ? 1 : 0, must || slots ? 0 : 1, slots ? slots.get(name) + 1 : 0);
+    }
+  }
+  way.stats = stats;
+  way.stored = [ ...names ];
+  if (single) {
+    code.push(...collect(scope, () => emitIf(scope, Bin('<', T.i32, left, u32(ONCE_TRY)), () => {
+      const off = tmp(scope, T.u32, Bin('+', T.u32, Load('u32', tries, 4), u32(1)));
+      stmt(scope, Store('u32', tries, 4, off));
+      emitIf(scope, Bin('==', T.i32, Bin('&', T.u32, off, u32(255)), u32(0)), () => stmt(scope, Store('u32', tries, 0, u32(4 * ONCE_TRY))));
+    })));
+    return [ [ Assign(left, Load('u32', tries, 0)) ], code ];
+  }
+  // before the loop, before a turn. (with no tries left the turns stay as many, and every 256th gives a few again: a list
+  // may only have been growing)
+  code.push(...collect(scope, () => emitIf(scope, Bin('==', T.i32, left, u32(0)), () => {
+    assign(scope, turns, u32(5));
+    const off = tmp(scope, T.u32, Bin('+', T.u32, Load('u32', tries, 4), u32(1)));
+    stmt(scope, Store('u32', tries, 4, off));
+    emitIf(scope, Bin('==', T.i32, Bin('&', T.u32, off, u32(255)), u32(0)), () => {
+      assign(scope, left, u32(4));
+      stmt(scope, Store('u32', tries, 0, left));
+    });
+  })));
+  return [ [ Assign(turns, u32(5)), Assign(left, Load('u32', tries, 0)) ], code ];
+};
+let wayTests = 0, wayCount = 0, wayExits = 0;
+const WAY_TRIES = 64;
+// (below 2 ** 24, and what is left of it without the largest constant index: both one instruction's constant)
+const ROOM_SURE = 0xFFF000;
+// a stretch of statements: what a try costs (one that goes through gives one more), how many there are at most
+const ONCE_TRY = 16, ONCE_TRIES = 1024;
+// whether something is assigned to a name declared nowhere. Generating that makes it a global (sloppy mode), so of code made
+// twice the second copy would take it for declared
+const makesGlobal = (scope, x) => find(x, y => {
+  const to = y.type === 'AssignmentExpression' || /^For(In|Of)/.test(y.type) ? y.left : y.type === 'UpdateExpression' ? y.argument : null;
+  return to !== null && !/^(Member|Variable)/.test(to.type) && find(to, z => z.type === 'Identifier' && z._resolvedVariable == null && !z._taken && ifIdentifierErrors(scope, z)).length > 0;
+}).length > 0;
+const noWays = scope => globalThis.precompile || process.env.PORF_NO_FAST_WAYS || process.env.PORF_NO_NUMBER_RUNS || Prefs.d || !Prefs.ic || pendingLabels.length > 0 || scope.asUsual || scope.way || scope.loopTypes || scope.inEval || scope.generator || scope.async || scope._feedbackPlan || runsOnce(scope);
+// (a statement that is never reached has no mark)
+const marksIn = (way, ordinary) => {
+  const there = new Set(), look = x => { if (Array.isArray(x)) { if (nKind(x) === K.Block) there.add(x); for (const y of x) look(y); } };
+  look(ordinary);
+  for (const [ node, at ] of way.marks) if (!there.has(at)) way.marks.delete(node);
+  for (const [ node, at ] of way.loops) if (!there.has(at.head) || !there.has(at.next)) way.loops.delete(node);
+};
+const wayWorth = (scope, type, way, fast) => {
+  const { stats } = way;
+  let worth = fast !== null && stats.uses >= (type === 'once' ? 6 : 4) && stats.uses >= stats.opaque * 3;
+  if (worth && process.env.WAYS) { const [ a, b ] = process.env.WAYS.split('-'); if (wayCount < +a || wayCount >= +b) worth = false; wayCount++; }
+  if (process.env.WAYLOG) process.stderr.write(`WAY ${worth ? 'yes' : 'no '} ${scope.name} ${type} uses ${stats?.uses} opaque ${stats?.opaque} exits ${stats?.exits} ${way.why ?? ''} ${(way.refusals ?? []).join(' | ')}\n`);
+  return worth;
+};
+// a mark nothing goes to is none
+const wayDone = way => { for (const at of [ ...way.marks.values(), ...[ ...way.loops.values() ].flatMap(x => [ x.head, x.next ]) ]) if (!joined.has(at)) at[N_B] = null; };
+
+// how many statements from i on are a stretch: no loops, nothing made that keeps variables (0: not worth a fast way)
+const stretchFrom = (scope, list, i) => {
+  if (process.env.PORF_NO_STRETCHES || noWays(scope)) return 0;
+  let j = i, members = 0;
+  for (; j < list.length; j++) {
+    const x = list[j];
+    if (find(x, y => /^(For|While|DoWhile|Labeled|Try|With)|^(Function|ArrowFunction|Class)|^Yield|^Await/.test(y.type) || y.type === 'VariableDeclaration' && /using/.test(y.kind)).length > 0 || makesGlobal(scope, x)) break;
+    // (any function that is a value may be called by new: one that has no this isn't meant to)
+    if (scope.constr && find(x, y => y.type === 'ThisExpression').length > 0) return 0;
+    members += find(x, y => y.type === 'MemberExpression').length;
+    if (runLeaves(x)) { j++; break; }
+  }
+  return members < 6 ? 0 : j - i;
+};
+// a stretch made twice: as a loop of one turn, whose fast way ends by leaving out the ordinary one
+const genStretch = (scope, list) => {
+  const L = fresh(scope), way = scope.way = { marks: new Map(), loops: new Map(), runs: [] }, body = { type: 'BlockStatement', body: list, start: list[0].start, end: list.at(-1).end };
+  let ordinary, types;
+  scope.cold = !process.env.PORF_NO_COLD;
+  inferBranchStart(scope);
+  try { ordinary = collect(scope, () => genList(scope, list)); types = scope.inferTree.at(-1); } finally { inferBranchEnd(scope); scope.way = null; scope.cold = false; }
+  for (const { list, from, to, usual } of way.runs.reverse()) list.splice(from, to - from, ...usual);
+  marksIn(way, ordinary);
+  const fast = fastWay(scope, body, 'once', way, L);
+  if (!wayWorth(scope, 'once', way, fast)) return false;
+  const [ first, code ] = fast;
+  markStores(code.at(-2), way.stored.map(name => JvPtr(makeString(scope, name))));
+  wayDone(way);
+  stmt(scope, BlockStmt([ ...first, ...code, ...ordinary ], L));
+  Object.assign(scope.inferTree.at(-1), types);
+  return true;
+};
+
+// a loop with a fast way, or null
+const genWay = (scope, decl, type) => {
+  if (type === 'dowhile' || noWays(scope)) return null;
+  if (find(decl, x => /^(Function|ArrowFunction|Class)|^Yield|^Await/.test(x.type)).length > 0 || makesGlobal(scope, { ...decl, init: null })) return null;
+  if (find(decl.body, x => x.type === 'MemberExpression').length < 4 || type === 'forof' && (decl.await || decl._forInObject || !decl.body)) return null;
+  if (decl.init) genStmt(scope, decl.init);
+  const plain = { ...decl, init: null }, L = fresh(scope), way = scope.way = { marks: new Map(), loops: new Map(), runs: [] };
+  let ordinary;
+  const usual = () => type === 'forof' ? genForOf(scope, plain) : genLoop(scope, plain, type, L);
+  // (made small: it is there for what the fast way leaves)
+  scope.cold = !process.env.PORF_NO_COLD;
+  try { ordinary = collect(scope, usual); } finally { scope.way = null; scope.cold = false; }
+  // the ordinary turns have no runs of their own
+  for (const { list, from, to, usual } of way.runs.reverse()) list.splice(from, to - from, ...usual);
+  marksIn(way, ordinary);
+  const fast = way.loops.has(plain.body) ? fastWay(scope, plain, type, way, way.loops.get(plain.body).brk ?? L) : null;
+  // (loops inside may have one of their own)
+  if (!wayWorth(scope, type, way, fast)) return (type === 'for' ? genFloatLoop(scope, plain) : null) ?? (type === 'forof' ? genForOf(scope, plain) : genLoop(scope, plain, type));
+  const [ first, code ] = fast, l = way.loops.get(plain.body).loop ?? ordinary.at(-1);
+  markStores(code.at(-2), way.stored.map(name => JvPtr(makeString(scope, name))));
+  l[N_C].unshift(...code);
+  wayDone(way);
+  for (const x of [ ...first, ...ordinary ]) stmt(scope, x);
+  return valUndefined();
 };
 
 // a loop of numbers, made twice (PORF_NO_NUMBER_LOOPS)
@@ -6051,7 +7360,7 @@ const genNumberLoop = (scope, decl, type) => {
   if (globalThis.precompile || process.env.PORF_NO_NUMBER_RUNS || process.env.PORF_NO_NUMBER_LOOPS || Prefs.d || pendingLabels.length > 0 || scope.asUsual || scope.loopTypes || runsOnce(scope)) return null;
   if (decl.init) genStmt(scope, decl.init);
   const loop = decl.init ? { ...decl, init: null } : decl, plan = numberRun(scope, null, 0, { decl: loop, type });
-  if (!plan?.places || plan.places.size === 0 && [ ...plan.vars ].every(([ name, v ]) => v.inner || !v.set || scope.locals[name]?.type !== T.jsval)) return type === 'for' ? genFloatLoop(scope, loop) ?? genLoop(scope, loop, type) : genLoop(scope, loop, type);
+  if (!plan?.places || plan.places.size === 0 && [ ...plan.vars ].every(([ name, v ]) => v.inner || !v.set || scope.locals[name]?.type !== T.jsval)) return genWay(scope, loop, type) ?? (type === 'for' ? genFloatLoop(scope, loop) : null) ?? genLoop(scope, loop, type);
   genNumberRun(scope, null, plan);
   return valUndefined();
 };
@@ -6063,24 +7372,24 @@ const awaitValue = (scope, value) => {
   return Await(builtinCall(scope, '__Porffor_promise_awaitValue', [ value ]));
 };
 
-const generateForOf = (scope, decl) => {
-  const root = tmp(scope, T.jsval, coerceValue(generate(scope, decl.right), T.jsval));
+const generateForOf = (scope, decl) => genWay(scope, decl, 'forof') ?? genForOf(scope, decl);
+const genForOf = (scope, decl) => {
+  // (its fast way has the same)
+  const { way } = scope, id = way ? fresh(scope) : '', hold = (what, type, x) => { const l = way ? local(scope, '#of' + what + id, type) : tmp(scope, type); if (x) assign(scope, l, x); return l; };
+  const root = hold('r', T.jsval, coerceValue(generate(scope, decl.right), T.jsval));
   const rootKnown = knownType(scope, getNodeType(scope, decl.right));
   const isAwait = decl.await === true;
   // unknown iterables step arrays inline, the rest through their record
   const shared = !isAwait && rootKnown == null && !(globalThis.precompile && /^__(TypedArray_prototype|Porffor_typedArray|Porffor_iterator)_/.test(scope.name));
-  const rec = iteratorRecord(scope, root, rootKnown, shared ? [ TYPES.array ] : [ TYPES.array, TYPES.set, TYPES.map, TYPES.string, TYPES.bytestring ], isAwait ? '__Porffor_iterator_getAsync' : '__Porffor_iterator_get', !shared);
+  let rec = iteratorRecord(scope, root, rootKnown, shared ? [ TYPES.array ] : [ TYPES.array, TYPES.set, TYPES.map, TYPES.string, TYPES.bytestring ], isAwait ? '__Porffor_iterator_getAsync' : '__Porffor_iterator_get', !shared);
+  if (way && rec) rec = hold('i', T.jsval, rec);
 
   if (decl.left.type === 'Identifier' && !isIdentAssignable(scope, decl.left.name))
     return internalThrow(scope, 'ReferenceError', `${decl.left.name} is not defined`);
 
-  const counter = tmp(scope, T.i32);
-  const pointer = tmp(scope, T.u32);
-  const length = tmp(scope, T.i32);
-  assign(scope, counter, Const(T.i32, 0));
-
-  assign(scope, pointer, JvPtr(root));
-  assign(scope, length, LenGet(pointer));
+  const counter = hold('c', T.i32, Const(T.i32, 0));
+  const pointer = hold('p', T.u32, JvPtr(root));
+  const length = hold('l', T.i32, LenGet(pointer));
 
   // a set's or map's order: told that it is walked, it takes another when its entries move
   let order = null;
@@ -6106,6 +7415,8 @@ const generateForOf = (scope, decl) => {
   const d = { type: 'forof', brk: L, cont: L, contViaBreak: false };
   consumePendingLabels(scope, d);
   const fin = rec ? finallyStart(scope) : null;
+  const head = way && BlockStmt([], freshRare(scope));
+  if (way) way.loops.set(decl.body, { head, next: head, id, root, counter, pointer, length, rec, pend: fin?.pend, brk: L });
   depth.push(d);
   inferLoopStart(scope);
 
@@ -6152,6 +7463,7 @@ const generateForOf = (scope, decl) => {
 
   const valName = tmp(scope, T.jsval)[N_A];
   const body = collect(scope, () => {
+    if (way) stmt(scope, head);
     const recordStep = () => {
       const v = tmp(scope, T.jsval);
       const step = () => {
@@ -6245,6 +7557,7 @@ const generateForOf = (scope, decl) => {
     setLocalWithType(scope, valName, false, nextVal);
     const visit = () => {
       generateLoopBinding(scope, decl.left, identNode(valName));
+      if (decl.body.type !== 'BlockStatement') wayMark(scope, decl.body);
       genStmt(scope, decl.body);
     };
     // for-in skips keys deleted before they are visited; what it goes over may be a string, so no TypeError here
@@ -6255,6 +7568,7 @@ const generateForOf = (scope, decl) => {
   inferLoopEnd(scope);
   depth.pop();
   const loop = Loop(null, null, body, L);
+  if (way) way.loops.get(decl.body).loop = loop;
   if (!fin) {
     stmt(scope, loop);
     return valUndefined();
@@ -7826,7 +9140,7 @@ const generateMember = (scope, decl, objValue = null) => {
         assign(scope, res, arrayIndexGet(scope, ptr, idx));
         if (decl._prefetch) prefetchAhead(scope, res, ptr, Bin('+', T.u32, idx, Const(T.u32, PREFETCH_AHEAD)));
       }, shared);
-    }, () => emitIf(scope, Bin('&&', T.i32, isPlainTypedArray(t), JvIsNum(k)), () => assign(scope, res, typedArrayGetAny(scope, o, k, t)), rest));
+    }, scope.cold ? shared : () => emitIf(scope, Bin('&&', T.i32, isPlainTypedArray(t), JvIsNum(k)), () => assign(scope, res, typedArrayGetAny(scope, o, k, t)), rest));
     markIndexed(scope, o, k, res, null, true, decl._prefetch);
     return res;
   }
@@ -9279,28 +10593,41 @@ const generateBlock = (scope, decl) => {
       names.splice(i, 0, names.splice(j, 1)[0]);
     }
   }
-  let tried = 0;
-  for (let i = 0; i < decl.body.length; i++) {
-    const run = thisAddRun(scope, decl.body, i);
+  genList(scope, decl.body);
+  inferBranchEnd(scope);
+  return scope.inEval ? completion(scope) : valUndefined();
+};
+const genList = (scope, list) => {
+  let tried = 0, stretched = 0;
+  for (let i = 0; i < list.length; i++) {
+    wayMark(scope, list[i]);
+    const run = thisAddRun(scope, list, i);
     if (run > 1) {
-      genThisAdds(scope, decl.body.slice(i, i + run));
+      genThisAdds(scope, list.slice(i, i + run));
       i += run - 1;
       continue;
     }
-    const numbers = i < tried ? null : numberRun(scope, decl.body, i);
+    const numbers = i < tried ? null : numberRun(scope, list, i);
+    if (i >= stretched) {
+      const n = stretchFrom(scope, list, i);
+      stretched = i + Math.max(n, 1);
+      // (all but a return is one run of numbers: that asks less)
+      if (n > 0 && !(numbers?.places && numbers.n >= n - 1) && genStretch(scope, list.slice(i, i + n))) {
+        i += n - 1;
+        continue;
+      }
+    }
     if (numbers?.places) {
-      genNumberRun(scope, decl.body.slice(i, i + numbers.n), numbers);
+      genNumberRun(scope, list.slice(i, i + numbers.n), numbers);
       i += numbers.n - 1;
     } else {
       if (numbers) tried = i + numbers.n;
-      if (!isEmptyNode(decl.body[i])) genStmt(scope, decl.body[i]);
+      if (!isEmptyNode(list[i])) genStmt(scope, list[i]);
     }
-    if (scope.hoistedGenerates && decl.body[i + 1]?.type !== 'FunctionDeclaration') {
+    if (scope.hoistedGenerates && list[i + 1]?.type !== 'FunctionDeclaration') {
       for (const func of scope.hoistedGenerates.splice(0)) func.generate?.();
     }
   }
-  inferBranchEnd(scope);
-  return scope.inEval ? completion(scope) : valUndefined();
 };
 
 // this.a = x; this.b = []; ...: a constructor's run of field adds whose values run no code and read nothing the adds

@@ -945,6 +945,14 @@ return sign * (i64)((((u64)*(u32*)(MEM + ptr + 4)) << 32) + (u64)*(u32*)(MEM + p
   comptime('__Porffor_array_new', TYPES.array, (scope, decl, { generate }) =>
     Box(Call('porf_arr_new', [ Const(T.i32, 0), rawI32(generate(scope, decl.arguments[0])) ], T.u32), Const(T.i32, TYPES.array)));
 
+  // a list only the builtin has, and elements that are there: as they are stored
+  comptime('__Porffor_array_at', undefined, (scope, decl, { generate }) =>
+    Call('porf_arr_at', [ rawPtr(generate(scope, decl.arguments[0])), rawI32(generate(scope, decl.arguments[1])) ], T.jsval));
+  for (const [ name, func ] of [ [ '__Porffor_array_move', 'porf_arr_move' ], [ '__Porffor_array_moveDown', 'porf_arr_move_down' ] ]) comptime(name, TYPES.undefined, (scope, decl, { generate, exprStmt }) => {
+    exprStmt(scope, Call(func, decl.arguments.map((x, i) => i === 0 || func === 'porf_arr_move' && i === 2 ? rawPtr(generate(scope, x)) : rawI32(generate(scope, x))), T.none));
+    return JvConst(TYPES.undefined, 0);
+  });
+
   comptime('__Porffor_array_ensure', TYPES.number, (scope, decl, { generate }) =>
     Call('porf_arr_grow', [ rawPtr(generate(scope, decl.arguments[0])), rawI32(generate(scope, decl.arguments[1])) ], T.u32));
 

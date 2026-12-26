@@ -2209,9 +2209,9 @@ export const __Porffor_array_mergeSort = (items: any[], len: i32, comparefn: any
   while (lo < len) {
     let hi: i32 = lo + 1;
     if (hi < len) {
-      if (ecma262.CompareArrayElements(items[hi], items[lo], comparefn) < 0) {
+      if (ecma262.CompareArrayElements(Porffor.array.at(items, hi), Porffor.array.at(items, lo), comparefn) < 0) {
         hi++;
-        while (hi < len && ecma262.CompareArrayElements(items[hi], items[hi - 1], comparefn) < 0) hi++;
+        while (hi < len && ecma262.CompareArrayElements(Porffor.array.at(items, hi), Porffor.array.at(items, hi - 1), comparefn) < 0) hi++;
         let ra: i32 = lo;
         let rb: i32 = hi - 1;
         while (ra < rb) {
@@ -2223,22 +2223,21 @@ export const __Porffor_array_mergeSort = (items: any[], len: i32, comparefn: any
         }
       } else {
         hi++;
-        while (hi < len && !(ecma262.CompareArrayElements(items[hi], items[hi - 1], comparefn) < 0)) hi++;
+        while (hi < len && !(ecma262.CompareArrayElements(Porffor.array.at(items, hi), Porffor.array.at(items, hi - 1), comparefn) < 0)) hi++;
       }
     }
     let end: i32 = lo + 32;
     if (end > len) end = len;
     while (hi < end) {
-      const x: any = items[hi];
+      const x: any = Porffor.array.at(items, hi);
       let l: i32 = lo;
       let r: i32 = hi;
       while (l < r) {
         const m: i32 = (l + r) >> 1;
-        if (ecma262.CompareArrayElements(x, items[m], comparefn) < 0) r = m;
+        if (ecma262.CompareArrayElements(x, Porffor.array.at(items, m), comparefn) < 0) r = m;
           else l = m + 1;
       }
-      for (let k: i32 = hi; k > l; k--) items[k] = items[k - 1];
-      items[l] = x;
+      Porffor.array.moveDown(items, hi, l);
       hi++;
     }
     runs[nRuns++] = lo;
@@ -2256,17 +2255,27 @@ export const __Porffor_array_mergeSort = (items: any[], len: i32, comparefn: any
       if (ri + 1 < nRuns) {
         const mid: i32 = runs[ri + 1];
         const stop: i32 = runs[ri + 2];
-        if (ecma262.CompareArrayElements(items[mid], items[mid - 1], comparefn) < 0) {
+        if (ecma262.CompareArrayElements(Porffor.array.at(items, mid), Porffor.array.at(items, mid - 1), comparefn) < 0) {
           const leftLen: i32 = mid - start;
-          for (let k: i32 = 0; k < leftLen; k++) left[k] = items[start + k];
+          for (let k: i32 = 0; k < leftLen; k++) Porffor.array.move(left, k, items, start + k);
           let i: i32 = 0;
           let j: i32 = mid;
           let k: i32 = start;
           while (i < leftLen && j < stop) {
-            if (ecma262.CompareArrayElements(items[j], left[i], comparefn) < 0) items[k++] = items[j++];
-              else items[k++] = left[i++];
+            if (ecma262.CompareArrayElements(Porffor.array.at(items, j), Porffor.array.at(left, i), comparefn) < 0) {
+              Porffor.array.move(items, k, items, j);
+              j++;
+            } else {
+              Porffor.array.move(items, k, left, i);
+              i++;
+            }
+            k++;
           }
-          while (i < leftLen) items[k++] = left[i++];
+          while (i < leftLen) {
+            Porffor.array.move(items, k, left, i);
+            i++;
+            k++;
+          }
         }
       }
       runs[w++] = start;

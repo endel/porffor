@@ -17,7 +17,9 @@ const named = o => nKind(o) === K.Local || nKind(o) === K.Global;
 export const markRead = (node, o, key) => { const id = keyId(key); if (!off && id != null && named(o)) reads.set(node, { o, id }); return node; };
 export const markStore = (node, o, key, v) => { const id = keyId(key); if (!off && node != null) stores.set(node, { o: named(o) ? o : null, id, v }); return node; };
 // a statement that stores more than one: these properties of any object, or whatever it may be
-export const markStores = (node, keys = null) => { if (!off && node != null) stores.set(node, { o: null, id: null, ids: keys?.map(keyId) }); };
+export const markStores = (node, keys = null) => { if (!off && node != null) stores.set(node, { o: null, id: null, ids: keys?.map(keyId) }); return node; };
+// blocks that something from elsewhere jumps to the end of: what was looked up before them was not on that way
+export const joined = new WeakSet();
 
 const pure = x => (nFx(x) & (FX.call | FX.writeLocal)) === 0;
 // node: the statement that reads element index (an i64) of o into res, or stores v there (and in res, when there is one).
@@ -242,6 +244,7 @@ export const shareReads = (func, body, ownCall) => {
           break;
         }
         case K.Block:
+          if (joined.has(s) && plan === null) { dropAll(); for (const l of loops) l.calls = true; }
           if (stores.has(s) && plan === null) dropAll();
           if (s[N_B] == null) walk(s[N_A]); else block(() => walk(s[N_A]));
           break;
@@ -283,7 +286,11 @@ export const shareReads = (func, body, ownCall) => {
           arms(s[N_C]); if (plan === null) dropAll();
           break;
         case K.RawC: if (plan === null) dropAll(); break;
-        default: put(step(s, true));
+        default: {
+          const st = plan === null ? stores.get(s) : null;
+          put(step(s, true));
+          if (st) { if (st.ids) st.ids.forEach(dropKey); else if (st.id == null) dropAll(); else dropKey(st.id); }
+        }
       }
     }
   };

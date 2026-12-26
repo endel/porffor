@@ -1133,7 +1133,9 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
           }
           return calls(out);
         };
-        if (short(thenS) && short(elseS)) {
+        // clang takes each test for even odds: after a few dozen it would spill in the fast way, not beside it
+        if (elseS == null && /goto L\d+x_b;\n[\s}]*$/.test(thenS)) head = `__builtin_expect(!!(${cond}), 0)`;
+          else if (short(thenS) && short(elseS)) {
           const ct = topCalls(thenS), ce = elseS != null && topCalls(elseS);
           if (ce && !ct) head = `__builtin_expect(!!(${cond}), 1)`;
             else if (ct && !ce) head = `__builtin_expect(!!(${cond}), 0)`;
@@ -5790,9 +5792,20 @@ ${sti}jsbits porf_arr_pack(jsval v) {
 static inline void porf_arr_holes(u32 at, u32 n) { jsbits* e = (jsbits*)(MEM + at); for (u32 i = 0; i < n; i++) e[i] = JV_HOLE_BITS; }
 // an element's store: a number straight from its register, as an integer register's way there takes longer than all else
 // (as jsbits, never as a double: strict aliasing would let the C compiler move it past a load of jsbits)
+#if defined(__clang__) || defined(__GNUC__) && !defined(__TINYC__)
+#define PORF_APART __asm__ volatile("")
+#else
+#define PORF_APART
+#endif
+// (the asm keeps the two stores apart: as one it would be of a value chosen in integer registers. A NaN is chosen between
+// doubles, without a branch, so that stores in a row can be done two at a time)
+#define PORF_NAN porf_bits_to_f64(0x7FF8000000000000ull)
 static inline void porf_arr_put(u64 at, jsval v) {
-  if (v.type == ${TYPES.number} && v.val == v.val) *(jsbits*)(MEM + at) = porf_f64_to_bits(v.val);
-    else *(jsbits*)(MEM + at) = porf_arr_pack(v);
+  if (__builtin_expect(v.type == ${TYPES.number}, 1)) *(porf_vf64*)(MEM + at) = v.val == v.val ? v.val : PORF_NAN;
+  else {
+    PORF_APART;
+    *(jsbits*)(MEM + at) = porf_arr_pack(v);
+  }
 }
 ${st}PORF_NOINLINE jsval porf_unpack_bigint(jsbits b) {
   return (jsval){(f64)(u32)b + 2251799813685248.0, ${TYPES.bigint}};
@@ -6015,8 +6028,19 @@ static inline f64 porf_trunc(f64 d) { return fabs(d) < 4503599627370496.0 ? copy
 static inline f64 porf_round(f64 d) { f64 r = porf_floor(d); if (d - r >= 0.5) r += 1.0; return copysign(r, d); }
 static inline f64 porf_nearest(f64 d) { f64 r = round(d); if (fabs(d - trunc(d)) == 0.5 && ((i64)r & 1)) r -= d < 0 ? -1.0 : 1.0; return r; }
 // Math.min and Math.max of two: NaN if either is, and -0 below +0
+// (a jump on which of the two it is is guessed wrong half the time where a value is clamped)
+#if defined(__clang__) && defined(__has_builtin) && !defined(__TINYC__)
+#if __has_builtin(__builtin_elementwise_maximum)
+#define PORF_MATH_MAX
+#endif
+#endif
+#ifdef PORF_MATH_MAX
+static inline f64 porf_math_min(f64 a, f64 b) { return __builtin_elementwise_minimum(a, b); }
+static inline f64 porf_math_max(f64 a, f64 b) { return __builtin_elementwise_maximum(a, b); }
+#else
 static inline f64 porf_math_min(f64 a, f64 b) { return a != a || b != b ? NAN : a < b ? a : b < a ? b : signbit(a) ? a : b; }
 static inline f64 porf_math_max(f64 a, f64 b) { return a != a || b != b ? NAN : a > b ? a : b > a ? b : signbit(a) ? b : a; }
+#endif
 // Math's libm functions called in place (builtins.js InlineCalls, and ** on numbers): C pow() gives 1 where JS gives NaN
 static inline f64 porf_math_pow(f64 b, f64 e) {
   // as V8 does these two: a libm's pow can be a digit off
@@ -6442,11 +6466,39 @@ static inline f64 porf_num_both(f64 a, f64 b) { return a + b; }
 #endif
 // an object there (0: none), or what else elements or fields may be taken from (undefined: a number)
 static inline u32 porf_object_at(u32 at, i64 i) { const jsbits b = *(jsbits*)(MEM + at + ((u64)i << 3)); return (b >> 43) == ((JV_PATTERN >> 43) | ${TYPES.object}) ? (u32)b : 0; }
-static inline jsval porf_place_at(u32 at, i64 i) { const jsbits b = *(jsbits*)(MEM + at + ((u64)i << 3)); return (b & JV_PATTERN) == JV_PATTERN ? porf_box((f64)(u32)b, (i32)((b >> 43) & 0xff)) : JV_UNDEFINED; }
+#define porf_place_at(at, i) ({ \\
+  const jsbits pb_ = *(jsbits*)(MEM + (at) + ((u64)(i) << 3)); \\
+  const i32 is_ = (pb_ & JV_PATTERN) == JV_PATTERN; \\
+  (jsval){ .val = is_ ? (f64)(u32)pb_ : 0, .type = is_ ? (pb_ >> 43) & 0xff : 0 }; \\
+})
+// whatever is there (undefined: a hole too)
+#define porf_any_at(at, i) ({ \\
+  const jsbits ab_ = *(jsbits*)(MEM + (at) + ((u64)(i) << 3)); \\
+  const i32 an_ = ab_ < JV_PATTERN, as_ = (ab_ & JV_TYPE_MASK) != 0; \\
+  (jsval){ .val = an_ ? porf_bits_to_f64(ab_) : as_ ? (f64)(u32)ab_ : 0, .type = an_ ? ${TYPES.number} : as_ ? (ab_ >> 43) & 0xff : 0 }; \\
+})
+// v, whatever it is, stored as element i of a, whose elements are at at, or in a field of o: the collector is told
+static PORF_NOINLINE void porf_any_put_other(u32 a, u32 at, i64 i, jsval v) {
+  porf_arr_put((u64)at + ((u64)i << 3), v);
+  if (!porf_jv_is_num(v) && porf_gc_type_can_reference((i32)porf_jv_type(v))) { if (at != a + 16u) porf_gc_barrier_slot(a, at, at + ((u32)i << 3)); else porf_gc_barrier(a, ${TYPES.array}); }
+}
+static inline __attribute__((always_inline)) void porf_any_put(u32 a, u32 at, i64 i, jsval v) {
+  if (__builtin_expect(porf_jv_type(v) == ${TYPES.number} && v.val == v.val, 1)) *(jsbits*)(MEM + at + ((u64)i << 3)) = porf_f64_to_bits(v.val);
+    else porf_any_put_other(a, at, i, v);
+}
+static inline void porf_any_stored(u32 o, jsval v) { if (!porf_jv_is_num(v) && porf_gc_type_can_reference((i32)porf_jv_type(v))) porf_gc_barrier(o, ${TYPES.object}); }
+${process.env.WAYSTAT ? `static u32 porf_way_n[1 << 20];
+static void porf_way_print(void) { for (u32 i = 0; i < 1 << 20; i++) if (porf_way_n[i] > 0) fprintf(stderr, "TAKEN %u %u\\n", porf_way_n[i], i); }
+static void porf_way_count(i32 i) { static int on; if (!on) { on = 1; atexit(porf_way_print); } porf_way_n[i]++; }
+` : ''}// whether a shape (0: none) is one of four, an i16 each (0xffff: not one yet). No call: values in registers stay there
+static inline i32 porf_way_has(i64 four, u32 shape) {
+  const u64 one = 0x0001000100010001ull, x = (u64)four ^ (shape * one);
+  return ((x - one) & ~x & (one << 15)) != 0;
+}
 // eight fields' types (a byte each): those under the mask numbers, or as in want
 static inline i32 porf_types_numbers(i64 types, i64 mask) { return ((types ^ 0x0101010101010101ll) & mask) == 0; }
 static inline i32 porf_types_are(i64 types, i64 mask, i64 want) { return ((types ^ want) & mask) == 0; }
-static inline void porf_num_put(u32 at, i64 i, f64 v) { porf_arr_put(at + ((u64)i << 3), porf_box_num(v)); }
+static inline void porf_num_put(u32 at, i64 i, f64 v) { *(porf_vf64*)(MEM + at + ((u64)i << 3)) = v == v ? v : PORF_NAN; }
 #define PORF_SURE(sure, room, open) (__builtin_expect(!!(sure), 1) ? room : open)
 #define PORF_GET(v, at, n, i) ({ i32 q_ = 0; if (__builtin_expect(!!((u64)(i) < (u64)(n)), 1)) { \\
     const jsbits b_ = *(jsbits*)(MEM + (at) + ((u64)(i) << 3)); \\
@@ -6472,6 +6524,26 @@ ${st}u32 porf_arr_new(i32 len, i32 cap) {
   if (cap == 4) { jsbits *const h = (jsbits*)(MEM + a + 16); h[0] = h[1] = h[2] = h[3] = JV_HOLE_BITS; }
     else porf_arr_holes(PORF_ARR_ENT(a), (u32)cap);
   return a;
+}
+
+// elements of a list only its builtin has, as they are stored
+${sti}jsval porf_arr_at(u32 a, i32 i) { const jsbits b = ((jsbits*)(MEM + PORF_ARR_ENT(a)))[i]; return __builtin_expect(b < JV_PATTERN, 1) ? porf_box_num(porf_bits_to_f64(b)) : porf_unpack(b); }
+${st}PORF_NOINLINE void porf_arr_moved(u32 a, i32 i, i32 n) {
+  for (u32 at = PORF_ARR_ENT(a) + ((u32)i << 3), end = at + ((u32)n << 3); at < end; at = (at | 511u) + 1u) porf_gc_barrier_slot(a, PORF_ARR_ENT(a), at);
+}
+// one element from one list to another
+${sti}void porf_arr_move(u32 to, i32 i, u32 from, i32 j) {
+  const jsbits b = ((jsbits*)(MEM + PORF_ARR_ENT(from)))[j];
+  ((jsbits*)(MEM + PORF_ARR_ENT(to)))[i] = b;
+  if (b >= JV_PATTERN) porf_arr_moved(to, i, 1);
+}
+// element i to place l before it, those from there on one up
+${sti}void porf_arr_move_down(u32 a, i32 i, i32 l) {
+  if (i == l) return;
+  jsbits *const e = (jsbits*)(MEM + PORF_ARR_ENT(a)); const jsbits b = e[i];
+  memmove(e + l + 1, e + l, (size_t)(i - l) << 3);
+  e[l] = b;
+  if (b >= JV_PATTERN || e[l + 1] >= JV_PATTERN) porf_arr_moved(a, l, i - l + 1);
 }
 
 ${st}u32 porf_arr_new_raw(i32 cap) {
@@ -6650,7 +6722,7 @@ ${st}void porf_arr_set_len(u32 a, u32 new_len) {
   // guarded, and longer than there can be room for: as an array that isn't
   if (PORF_ARR_CAP(a) < 0 && new_len > (1u << 24)) PORF_ARR_CAP(a) = (i32)PORF_ARR_ROOM(a);
   // past that, a = []; a.length = 1e9 stays without
-  if (new_len > old_len && new_len <= (1u << 24)) porf_arr_grow(a, (i32)new_len);
+  if (new_len > old_len) porf_arr_grow(a, new_len <= (1u << 24) ? new_len : 4);
   if (new_len < old_len) {
     const u32 cap = (u32)PORF_ARR_CAP(a);
     const u32 clear = old_len < cap ? old_len : cap;

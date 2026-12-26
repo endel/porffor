@@ -3153,8 +3153,10 @@ export const __Porffor_object_methodsLearn = (_obj: any, entry: i32): void => {
 
 // Where an object of _obj's shape has the fields a run of numbers uses (codegen.js, genNumberRun). entry: that shape (-1
 // for none), where the two words are that hold their types (u16s, from the object's values), a mask and what is to be
-// under it for each, how often another shape came by, how many fields (u8) and words asked (u8), and from 48 on for each field its hash,
-// where its value and its type are (u16s), the type it must have (0: any) and whether the run stores it
+// under it for each, how often another shape came by, how many fields (u8) and words asked (u8, 3: two and
+// the rest one by one), whether there is such a rest (u8), and from 48 on for each field its hash,
+// where its value and its type are (u16s, 0 for one that may be missing and is), the type it must have (0: any), whether the
+// run stores it, whether it may be missing and the only place that will do (from 1, 0: any)
 export const __Porffor_object_fieldsLearn = (_obj: any, entry: i32): void => {
   if (Porffor.type(_obj) != Porffor.TYPES.object) return;
   if (Porffor.IR.ptr(_obj) == 0) return;
@@ -3165,21 +3167,45 @@ export const __Porffor_object_fieldsLearn = (_obj: any, entry: i32): void => {
   const n: i32 = Porffor.IR.loadU8(entry, 44);
   let first: i32 = -1;
   let second: i32 = -1;
+  let each: i32 = 0;
   for (let k: i32 = 0; k < n; k++) {
     const field: i32 = entry + 48 + k * 12;
     const i: i32 = __Porffor_object_shapeFind(shape, Porffor.IR.loadI32(field, 0)) - 1;
-    if (i < 0) return;
-    const flags: i32 = __Porffor_object_slotFlags(_obj, i);
-    if ((flags & 0b0001) != 0) return;
-    if (Porffor.IR.loadU8(field, 9) != 0) if ((flags & 0b1000) == 0) return;
-
-    const group: i32 = i >> 3;
-    if (first == -1) first = group;
-    if (group != first) {
-      if (Porffor.IR.loadU8(entry, 45) == 1) return;
-      if (second == -1) second = group;
-      if (group != second) return;
+    // (one that may be missing has no place then)
+    const optional: i32 = Porffor.IR.loadU8(field, 10);
+    // the code has its place as a constant: this one, counted from 1
+    const placed: i32 = Porffor.IR.loadU8(field, 11);
+    if (placed != 0) if (i != placed - 1) return;
+    if (i < 0) {
+      if (optional == 0) return;
+      continue;
     }
+    const flags: i32 = __Porffor_object_slotFlags(_obj, i);
+    let usable: i32 = 1;
+    if ((flags & 0b0001) != 0) usable = 0;
+    if (Porffor.IR.loadU8(field, 9) != 0) if ((flags & 0b1000) == 0) usable = 0;
+    if (usable == 0) {
+      if (optional == 0) return;
+      continue;
+    }
+
+    // (one that may be of any type is in neither word)
+    if (Porffor.IR.loadU8(field, 8) != 0) {
+      const group: i32 = i >> 3;
+      if (first == -1) first = group;
+      if (group != first) {
+        if (Porffor.IR.loadU8(entry, 45) == 1) return;
+        if (second == -1) second = group;
+        if (group != second) {
+          if (Porffor.IR.loadU8(entry, 45) != 3) return;
+          each = 1;
+        }
+      }
+    }
+  }
+  if (Porffor.IR.loadU8(entry, 47) != 0) {
+    Porffor.IR.storeI32(entry, 0, shape);
+    return;
   }
   // (one of which only methods are asked)
   if (first == -1) first = 0;
@@ -3189,11 +3215,22 @@ export const __Porffor_object_fieldsLearn = (_obj: any, entry: i32): void => {
   for (let k: i32 = 0; k < n; k++) {
     const field: i32 = entry + 48 + k * 12;
     const i: i32 = __Porffor_object_shapeFind(shape, Porffor.IR.loadI32(field, 0)) - 1;
+    if (Porffor.IR.loadU8(field, 10) != 0) {
+      let usable: i32 = 0;
+      if (i >= 0) {
+        const flags: i32 = __Porffor_object_slotFlags(_obj, i);
+        if ((flags & 0b0001) == 0) if (Porffor.IR.loadU8(field, 9) == 0 || (flags & 0b1000) != 0) usable = 1;
+      }
+      if (usable == 0) {
+        Porffor.IR.storeU16(field, 4, 0);
+        continue;
+      }
+    }
     const group: i32 = i >> 3;
     Porffor.IR.storeU16(field, 4, 8 + i * 8 + group * 8);
     Porffor.IR.storeU16(field, 6, i + group * 64);
     const type: i32 = Porffor.IR.loadU8(field, 8);
-    if (type != 0) {
+    if (type != 0) if (group == first || group == second) {
       let word: i32 = 8;
       if (group != first) word = 24;
       Porffor.IR.storeU8(entry + word + (i & 7), 0, 255);
@@ -3202,7 +3239,34 @@ export const __Porffor_object_fieldsLearn = (_obj: any, entry: i32): void => {
   }
   Porffor.IR.storeU16(entry, 4, first * 72);
   Porffor.IR.storeU16(entry, 6, second * 72);
+  Porffor.IR.storeU8(entry, 46, each);
   Porffor.IR.storeI32(entry, 0, shape);
+};
+
+// a fast way (codegen.js) met an object of another shape than the one it knows: learnt at the first miss, the second, the
+// fourth, the eighth, so that the shape most often there stays longest. Where the code has the places as constants
+// (entry + 47), every shape that has the fields there will do: four are kept from 8 on, u16s (porf_way_has)
+export const __Porffor_object_wayMiss = (_obj: any, entry: i32): void => {
+  const missed: i32 = Porffor.IR.loadI32(entry, 40) + 1;
+  Porffor.IR.storeI32(entry, 40, missed);
+  if ((missed & (missed - 1)) != 0) return;
+  if (Porffor.type(_obj) != Porffor.TYPES.object) return;
+  if (Porffor.IR.ptr(_obj) == 0) return;
+  const shape: i32 = Porffor.IR.loadU16(_obj, 6);
+  __Porffor_object_fieldsLearn(_obj, entry);
+  if (Porffor.fastAnd(shape != 0, Porffor.IR.loadI32(entry, 0) == shape, Porffor.IR.loadU8(entry, 47) != 0)) {
+    // (does not count as one that will not do)
+    Porffor.IR.storeI32(entry, 40, missed - 1);
+    const next: i32 = Porffor.IR.loadU8(entry, 46);
+    Porffor.IR.storeU16(entry + 8 + next * 2, 0, shape);
+    Porffor.IR.storeU8(entry, 46, (next + 1) & 3);
+  }
+};
+
+export const __Porffor_object_wayMethodMiss = (_obj: any, entry: i32): void => {
+  const missed: i32 = Porffor.IR.loadI32(entry, 12) + 1;
+  Porffor.IR.storeI32(entry, 12, missed);
+  if ((missed & (missed - 1)) == 0) __Porffor_object_methodsLearn(_obj, entry);
 };
 
 // site's key hash, cached past its entries (0: not yet)
