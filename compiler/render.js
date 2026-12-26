@@ -821,6 +821,11 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
           if (unsigned(want) && have === T.i32) l = `(u32)${rx(node[N_B], P_CAST)}`;
             else if (want === T.i32 && unsigned(have)) l = `(i32)${rx(node[N_B], P_CAST)}`;
         }
+        // (a length is unsigned in C, and so would be what is made of it: -5 | list.length)
+        if ((op === '|' || op === '^' || op === '&') && nType(node) === T.i32 && [ lhs, rhs ].some(x => nType(x) === T.u32 || nType(x) === T.ptr || nKind(x) === K.Load)) {
+          exprPrec = P_CAST;
+          return `(i32)(${l} ${op} ${r})`;
+        }
         // shifts: C UB on overshift; IR guarantees masked shift via codegen
         exprPrec = prec;
         return `${l} ${op} ${r}`;
