@@ -320,21 +320,37 @@ const storageExpressionType = node => {
 
 // a step a counter can take without ever leaving an i64's (and a double's) exact integers: 2^43 of them reach 2^47
 const smallStep = node => node?.type === 'Literal' && Number.isInteger(node.value) && node.value >= 0 && node.value <= 16 && !Object.is(node.value, -0);
-const noWideInts = !!process.env.PORF_NO_WIDE_INTS;
+const noWideInts = !!process.env.PORF_NO_WIDE_INTS, noLinearInts = !!process.env.PORF_NO_LINEAR_INTS;
+// what `x + 1` or `x - 2` steps; any other sum, difference or product is linear: `i * 3`, `y * 64 + x`
+const steppedBy = node => node.operator === '*' ? null : smallStep(node.right) ? node.left : node.operator === '+' && smallStep(node.left) ? node.right : null;
+const isLinear = node => {
+  if (node.type !== 'BinaryExpression' || (node.operator !== '+' && node.operator !== '-' && node.operator !== '*')) return false;
+  const x = steppedBy(node);
+  return x == null || x.type === 'Literal' || isLinear(x);
+};
+// deps.operands: the locals of a linear expression, which can't depend on what it is stored in (see linearFits)
+const linearInt = (node, deps) => {
+  if (node.type === 'BinaryExpression' && (node.operator === '+' || node.operator === '-' || node.operator === '*')) return linearInt(node.left, deps) && linearInt(node.right, deps);
+  const from = [];
+  if (!storageExpressionInt(node, from)) return false;
+  deps.push(...from);
+  (deps.operands ??= []).push(...from);
+  return true;
+};
 
-// always an int32 when a number: locals only written these can live in an i32. deps.wide: an int32 or one stepped by
-// small literals (a loop's counter), which lives in an i64
+// always an int32 when a number: locals only written these can live in an i32. deps.wide: an int32, one stepped by
+// small literals (a loop's counter) or a linear expression of such, which lives in an i64
 const storageExpressionInt = (node, deps) => {
   if (!globalThis.precompile && !noWideInts) {
     if (node.type === 'UpdateExpression' && node.argument.type === 'Identifier') {
       deps.wide = true;
       return storageExpressionInt(node.argument, deps);
     }
-    if (node.type === 'BinaryExpression' && (node.operator === '+' || node.operator === '-')) {
-      const step = smallStep(node.right) ? node.left : node.operator === '+' && smallStep(node.left) ? node.right : null;
-      if (step == null || step.type === 'Literal') return false;
+    if (node.type === 'BinaryExpression' && (node.operator === '+' || node.operator === '-' || node.operator === '*')) {
       deps.wide = true;
-      return storageExpressionInt(step, deps);
+      if (!isLinear(node)) return storageExpressionInt(steppedBy(node), deps);
+      deps.linear = true;
+      return !noLinearInts && linearInt(node, deps);
     }
   }
   if (node.type === 'Literal') return typeof node.value === 'number' && (node.value | 0) === node.value && !Object.is(node.value, -0);
@@ -362,7 +378,7 @@ export const storageInt = (node, seen = new Set()) => {
   if (node._storageInt !== true || node._storageType !== TYPES.number) return false;
   if (seen.has(node)) return true;
   seen.add(node);
-  if (node._storageIntDeps.every(x => storageInt(x, seen))) return true;
+  if (node._storageIntDeps.every(x => storageInt(x, seen)) && linearFits(node)) return true;
   node._storageInt = false;
   return false;
 };
@@ -402,8 +418,45 @@ const writeBits = (value, node) => {
   if (stepped == null) return 32;
   return value._stepLoop && stepped._resolvedVariable?.node === node ? testBits(value._stepLoop.test, node, value.operator[0] === '+') : WIDE_BITS;
 };
+// the locals a local's integers come from; itself among them when another one's come from it
+const storageSources = node => {
+  const seen = new Set(), add = x => {
+    for (const y of x._storageIntDeps ?? []) if (!seen.has(y) && !(x === node && y === node)) { seen.add(y); add(y); }
+  };
+  add(node);
+  return seen;
+};
+const fromLinear = (node, sources = storageSources(node)) => !!node._storageIntDeps?.linear || [ ...sources ].some(x => x._storageIntDeps?.linear);
+// a linear expression would grow without end where it feeds itself, and has to stay a double's exact integer
+const linearFits = node => {
+  const sources = storageSources(node);
+  return !fromLinear(node, sources) || (!sources.has(node) && !node._storageIntDeps.operands?.includes(node) && storageBits(node) <= 52);
+};
+const stepsItself = (value, node) => value.type === 'Identifier' ? value._resolvedVariable?.node === node
+  : value.type === 'UpdateExpression' ? stepsItself(value.argument, node)
+  : value.type === 'AssignmentExpression' ? value.operator === '=' && stepsItself(value.right, node)
+  : value.type === 'SequenceExpression' ? stepsItself(value.expressions.at(-1), node)
+  : value.type === 'BinaryExpression' && (value.operator === '+' || value.operator === '-') && !isLinear(value) && stepsItself(steppedBy(value), node);
+// the largest it can be, either side of 0. Infinity for a product that can be -0: 0 times something below it
+const magnitude = value => {
+  const known = knownValue(value);
+  if (typeof known === 'number') return Number.isInteger(known) && !Object.is(known, -0) ? Math.abs(known) : Infinity;
+  if (value.type === 'Identifier') { const x = value._resolvedVariable?.node; return x == null ? Infinity : 2 ** (storageWide(x) ? storageBits(x) : 31); }
+  if (value.type === 'UpdateExpression') return magnitude(value.argument) + 1;
+  if (value.type === 'AssignmentExpression' && value.operator === '=') return magnitude(value.right);
+  if (value.type === 'SequenceExpression') return magnitude(value.expressions.at(-1));
+  if (value.type !== 'BinaryExpression') return 2 ** 31;
+  if (value.operator === '+' || value.operator === '-') return exactSum(magnitude(value.left) + magnitude(value.right));
+  if (value.operator === '*') return [ value.left, value.right ].some(x => typeof knownValue(x) === 'number' && knownValue(x) > 0) ? exactSum(magnitude(value.left) * magnitude(value.right)) : Infinity;
+  return 2 ** 31;
+};
+const exactSum = x => x <= 2 ** 53 ? x : Infinity;
 export const storageBits = node => {
   if (node._storageBits) return node._storageBits;
+  if (fromLinear(node)) {
+    const writes = node._storageWrites, set = writes.filter(x => !stepsItself(x, node)), bits = bitsOf(Math.max(...set.map(magnitude)));
+    return node._storageBits = set.length < writes.length ? Math.max(bits, WIDE_BITS) + 1 : bits;
+  }
   node._storageBits = WIDE_BITS; // what a copy of itself finds
   const writes = node._storageWrites ?? [ null ];
   let bits = 4 + Math.ceil(Math.log2(writes.length)); // room for a step of 16 at each
