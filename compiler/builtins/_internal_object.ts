@@ -2396,16 +2396,7 @@ export const __Porffor_object_setPrimitive = (base: any, key: any, value: any, s
   return value;
 };
 
-// a store to where the string key was found last in the object, as o[k] = (o[k] ?? 0) + 1 has just done (porf_found,
-// render.js); the object isn't null
-export const __Porffor_object_setFound = (obj: any, key: any, value: any): boolean => {
-  const op: i32 = Porffor.IR.ptr(obj), kp: i32 = Porffor.IR.ptr(key);
-  let seen: i32 = 0;
-  Porffor.c`${seen} = porf_found((u32)${kp}, (u32)${op});`;
-  if (seen == 0) return false;
-  __Porffor_object_slotWrite(obj, seen - 1, value);
-  return true;
-};
+// the object isn't null (porf_found_note, render.js)
 export const __Porffor_object_noteFound = (obj: any, key: any, i: i32): void => {
   if (i > 0xffff) return;
   const op: i32 = Porffor.IR.ptr(obj), kp: i32 = Porffor.IR.ptr(key);
@@ -2416,7 +2407,14 @@ export const __Porffor_object_set = (_obj: any, key: any, value: any): any => {
   let obj: any = _obj;
   const trueType: i32 = Porffor.type(obj);
   if (Porffor.fastAnd(trueType == Porffor.TYPES.object, Porffor.IR.ptr(_obj) != 0, (Porffor.type(key) | 0b10000000) == Porffor.TYPES.bytestring)) {
-    if (__Porffor_object_setFound(_obj, key, value)) return value;
+    // where a read has just found it, as in o[k] = (o[k] ?? 0) + 1
+    const op: i32 = Porffor.IR.ptr(_obj), kp: i32 = Porffor.IR.ptr(key);
+    let seen: i32 = 0;
+    Porffor.c`${seen} = porf_found((u32)${kp}, (u32)${op});`;
+    if (seen != 0) {
+      __Porffor_object_slotWrite(_obj, seen - 1, value);
+      return value;
+    }
   }
   if (Porffor.fastAnd(trueType >= Porffor.TYPES.uint8clampedarray, trueType <= Porffor.TYPES.float64array)) {
     key = ecma262.ToPropertyKey(key);
@@ -2675,7 +2673,14 @@ export const __Porffor_object_setIndexProto = (_obj: any, key: any, hash: i32, v
 export const __Porffor_object_setStrict = (_obj: any, key: any, value: any): any => {
   const trueType: i32 = Porffor.type(_obj);
   if (Porffor.fastAnd(trueType == Porffor.TYPES.object, Porffor.IR.ptr(_obj) != 0, (Porffor.type(key) | 0b10000000) == Porffor.TYPES.bytestring)) {
-    if (__Porffor_object_setFound(_obj, key, value)) return value;
+    // where a read has just found it, as in o[k] = (o[k] ?? 0) + 1
+    const op: i32 = Porffor.IR.ptr(_obj), kp: i32 = Porffor.IR.ptr(key);
+    let seen: i32 = 0;
+    Porffor.c`${seen} = porf_found((u32)${kp}, (u32)${op});`;
+    if (seen != 0) {
+      __Porffor_object_slotWrite(_obj, seen - 1, value);
+      return value;
+    }
     const hash: i32 = __Porffor_object_hash(key);
     let slot: i32 = __Porffor_object_find(_obj, key, hash);
     if (slot != 0) {
