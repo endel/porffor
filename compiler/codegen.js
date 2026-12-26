@@ -4061,6 +4061,12 @@ const unwrittenIn = (ident, from, to) => {
 // x @= y reads x before y, which may reassign it (x += (x = 1))
 const readBeforeRight = (scope, cur, right, target = null) => runsNoCode(scope, right) || unwrittenIn(target, right.start, right.end) ? cur : snapshot(scope, cur);
 
+// x += y extends x's string in place: code that y runs may have done so to the one read before it
+const heldBefore = (scope, cur, right) => {
+  const length = tmp(scope, T.u32, Call('porf_str_length', [ cur ], T.u32)), value = reuse(scope, right());
+  return [ Call('porf_str_was', [ cur, length ], T.jsval), value ];
+};
+
 // copy reads a later argument may change (f(x, x++))
 const generateArgs = (scope, args) => {
   let last = args.length - 1;
@@ -4193,9 +4199,10 @@ const generateAssign = (scope, decl, valueUnused = false) => {
     const slot = decl.left._closureSlot - 1;
     const env = reuse(scope, generate(scope, decl.left.object));
     const previous = op === '=' ? null : reuse(scope, generateMember(scope, decl.left, env));
-    const right = generate(scope, decl.right);
+    const appended = op === '+' && decl._appended, held = appended && !runsNoCode(scope, decl.right) ? heldBefore(scope, previous, () => generate(scope, decl.right)) : null;
+    const right = held?.[1] ?? generate(scope, decl.right);
     const value = reuse(scope, coerceValue(op === '=' ? right
-      : op === '+' && decl._appended ? appendOp(scope, previous, right, null, getNodeType(scope, decl.right))
+      : appended ? appendOp(scope, held?.[0] ?? previous, right, null, getNodeType(scope, decl.right))
       : performOp(scope, op, previous, right, null, getNodeType(scope, decl.right)), T.jsval));
     stmt(scope, Store('f64', JvPtr(env), 8 + slot * 16, JvNum(value)));
     stmt(scope, Store('u8', JvPtr(env), 16 + slot * 16, JvType(value)));
@@ -4469,10 +4476,14 @@ const generateAssign = (scope, decl, valueUnused = false) => {
   }
 
   // compound assignment: left @= right -> left = left @ right
-  const cur = readBeforeRight(scope, isGlobal ? Global(name, globals[name]?.type ?? T.jsval) : Local(name, scope.locals[name]?.type ?? T.jsval), decl.right, decl.left);
+  const now = isGlobal ? Global(name, globals[name]?.type ?? T.jsval) : Local(name, scope.locals[name]?.type ?? T.jsval);
+  let cur = readBeforeRight(scope, now, decl.right, decl.left), right = null;
   const appended = op === '+' && decl.left._resolvedVariable?.node._appended;
+  // (what the right side stores may be of another type)
   const leftType = getType(scope, name), resultType = getNodeType(scope, decl);
-  const right = generateOperand(scope, decl.right, as), rightType = getNodeType(scope, decl.right);
+  if (appended && cur !== now && nType(cur) === T.jsval) [ cur, right ] = heldBefore(scope, cur, () => generate(scope, decl.right));
+  const rightType = getNodeType(scope, decl.right);
+  right ??= generateOperand(scope, decl.right, as);
   const newVal = appended
     ? appendOp(scope, cur, right, leftType, rightType)
     : performOp(scope, op, cur, right, leftType, rightType);

@@ -6717,6 +6717,17 @@ ${sti}jsval porf_str_seal(jsval v) {
   return v;
 }
 
+// the string a value is as it was when it had that length (0 for any other value)
+${sti}u32 porf_str_length(jsval v) { return v.type == ${TYPES.string} || v.type == ${TYPES.bytestring} ? *(u32*)(MEM + (u32)v.val) : 0; }
+${st}PORF_NOINLINE jsval porf_str_cut(jsval v, u32 length) {
+  volatile u32 keep = (u32)v.val;
+  const u32 wide = v.type == ${TYPES.string}, s = porf_alloc(4 + (length << wide), (i32)v.type);
+  *(u32*)(MEM + s) = length;
+  memcpy(MEM + s + 4, MEM + keep + 4, (size_t)length << wide);
+  return porf_box((f64)s, (i32)v.type);
+}
+${sti}jsval porf_str_was(jsval v, u32 length) { return __builtin_expect(porf_str_length(v) != length, 0) ? porf_str_cut(v, length) : v; }
+
 ${sti}__attribute__((always_inline)) jsval porf_str_concat(jsval a, jsval b) {
   volatile u32 keep_a = (u32)a.val, keep_b = (u32)b.val;
   const u32 pa = keep_a, pb = keep_b;
