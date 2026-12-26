@@ -5747,6 +5747,12 @@ ${sti}jsbits porf_arr_pack(jsval v) {
   const jsbits b = porf_pack(v);
   return b == 0 ? JV_ZERO_BITS : b;
 }
+// an element's store: a number straight from its register, as an integer register's way there takes longer than all else
+// (as jsbits, never as a double: strict aliasing would let the C compiler move it past a load of jsbits)
+static inline void porf_arr_put(u64 at, jsval v) {
+  if (v.type == ${TYPES.number} && (v.val < 0 || v.val > 0)) *(jsbits*)(MEM + at) = porf_f64_to_bits(v.val);
+    else *(jsbits*)(MEM + at) = porf_arr_pack(v);
+}
 ${st}PORF_NOINLINE jsval porf_unpack_bigint(jsbits b) {
   return (jsval){(f64)(u32)b + 2251799813685248.0, ${TYPES.bigint}};
 }
@@ -6378,7 +6384,7 @@ ${st}void porf_idle_sleep(f64 ms) {
       if (b_ & (1ull << 42)) v = porf_unpack_bigint(b_); else v = (jsval){(f64)(u32)b_, (i32)((b_ >> 43) & 0xFF)}; } } q_; })
 #define PORF_PUT(v, at, n, i) ({ i32 q_ = 0; if (__builtin_expect(!!((u64)(i) < (u64)(n)), 1)) { const jsval w_ = (v); \\
     if (__builtin_expect(!!(porf_jv_is_num(w_) || !porf_gc_type_can_reference((i32)porf_jv_type(w_))), 1)) { \\
-      *(jsbits*)(MEM + (at) + ((u64)(i) << 3)) = porf_arr_pack(w_); q_ = 1; } } q_; })
+      porf_arr_put((u64)(at) + ((u64)(i) << 3), w_); q_ = 1; } } q_; })
 
 PORF_NORETURN ${st}void porf_arr_oom(u64 slots) {
   fprintf(stderr, "porffor: out of memory (array of %llu elements)\\n", (unsigned long long)slots);
@@ -6406,7 +6412,7 @@ ${st}u32 porf_arr_new_raw(i32 cap) {
 
 // fresh arrays only: entries inline after the header
 ${sti}void porf_arr_init(u32 a, u32 i, jsval v) {
-  *(jsbits*)(MEM + a + 16 + ((u64)i << 3)) = porf_arr_pack(v);
+  porf_arr_put((u64)a + 16 + ((u64)i << 3), v);
   PORF_ARR_LEN(a) = (i32)i + 1;
 }
 ${st}PORF_NOINLINE void porf_arr_init_v(u32 a, u32 i, jsval v) { porf_arr_init(a, i, v); }
@@ -6481,7 +6487,7 @@ ${arrAsk ? `  // an element that is there can be written unless frozen
   }
 ` : ''}  const u32 ent = porf_arr_grow(a, i + 1u);
   if (i >= (u32)PORF_ARR_LEN(a)) PORF_ARR_LEN(a) = (i32)i + 1;
-  *(jsbits*)(MEM + ent + ((u64)i << 3)) = porf_arr_pack(v);
+  porf_arr_put(ent + ((u64)i << 3), v);
   if (porf_gc_type_can_reference(v.type)) {
     if (ent != a + 16u) porf_gc_barrier_slot(a, ent, ent + (i << 3));
       else porf_gc_barrier(a, ${TYPES.array});
@@ -6493,7 +6499,7 @@ ${sti}__attribute__((always_inline)) void porf_arr_store(u32 a, u32 i, jsval v, 
   if ((i32)i >= PORF_ARR_CAP(a)) { porf_arr_set_slow(a, i, v, strict); return; }
   if (i >= (u32)PORF_ARR_LEN(a)) PORF_ARR_LEN(a) = (i32)i + 1;
   const u32 ent = PORF_ARR_ENT(a);
-  *(jsbits*)(MEM + ent + ((u64)i << 3)) = porf_arr_pack(v);
+  porf_arr_put(ent + ((u64)i << 3), v);
   // separate entries take the slot's card, the header's would rescan every element
   if (porf_gc_type_can_reference(v.type)) {
     if (ent != a + 16u) porf_gc_barrier_slot(a, ent, ent + (i << 3));
@@ -6638,7 +6644,7 @@ ${st}jsval porf_arr_push(u32 a, jsval v) {
   const i32 len = PORF_ARR_LEN(a);
   if (len >= PORF_ARR_CAP(a)) { porf_arr_set_slow(a, (u32)len, v, 1); return porf_box_num((f64)(u32)PORF_ARR_LEN(a)); }
   const u32 ent = PORF_ARR_ENT(a);
-  *(jsbits*)(MEM + ent + ((u64)len << 3)) = porf_arr_pack(v);
+  porf_arr_put(ent + ((u64)len << 3), v);
   PORF_ARR_LEN(a) = len + 1;
   if (porf_gc_type_can_reference(v.type)) {
     if (ent != a + 16u) porf_gc_barrier_slot(a, ent, ent + ((u32)len << 3));
