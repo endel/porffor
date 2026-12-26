@@ -248,7 +248,20 @@ const numberCall = node => {
 
 // a number or a BigInt
 const NUMERIC = -1;
-const NEVER_BIGINT = [ TYPES.number, TYPES.boolean, TYPES.undefined, TYPES.string, TYPES.bytestring ];
+// a number or undefined: what a number finds in a typed array of numbers
+const ELEMENT = -2;
+const numberLists = new Set([ 'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array' ]);
+// what gives a typed array of the kind it is called on
+export const typedArraySameTypeMethods = [ 'copyWithin', 'fill', 'filter', 'map', 'reverse', 'slice', 'sort', 'subarray', 'toReversed', 'toSorted', 'with' ];
+const isNumberList = node => {
+  if (node.type !== 'Identifier') return false;
+  const variable = node._resolvedVariable ?? resolveVariable(node.name);
+  let init = variable?.kind === 'const' ? variable.node?._declarator?.init : null;
+  while (init?.type === 'CallExpression' && !init.optional && init.callee.type === 'MemberExpression' && !init.callee.computed && !init.callee.optional &&
+    typedArraySameTypeMethods.includes(init.callee.property.name)) init = init.callee.object;
+  return init?.type === 'NewExpression' && init.callee.type === 'Identifier' && numberLists.has(init.callee.name) && !(init.callee._resolvedVariable ?? resolveVariable(init.callee.name));
+};
+const NEVER_BIGINT = [ ELEMENT, TYPES.number, TYPES.boolean, TYPES.undefined, TYPES.string, TYPES.bytestring ];
 // what arithmetic gives: a number once one operand is known to be no BigInt (mixing throws). A binding's own value counts
 // as one: it stays a number only if all its other writes are numbers
 const arithmeticType = (operands, types) => !bigints || types.some((t, i) => NEVER_BIGINT.includes(t) ||
@@ -293,6 +306,7 @@ const storageExpressionType = node => {
     if (l === TYPES.bigint || r === TYPES.bigint) return TYPES.bigint;
     if (node.operator !== '+') return arithmeticType([ node.left, node.right ], [ l, r ]);
     if (l === TYPES.number && r === TYPES.number) return TYPES.number;
+    if ((l === ELEMENT || l === TYPES.number) && (r === ELEMENT || r === TYPES.number)) return TYPES.number;
     if ((l === NUMERIC || l === TYPES.number) && (r === NUMERIC || r === TYPES.number)) return l === r ? NUMERIC : TYPES.number;
     if (l === TYPES.string || r === TYPES.string) return TYPES.string;
     if (l === TYPES.bytestring && r === TYPES.bytestring) return TYPES.bytestring;
@@ -310,6 +324,7 @@ const storageExpressionType = node => {
   }
 
   if (node.type === 'SequenceExpression') return storageExpressionType(node.expressions.at(-1));
+  if (node.type === 'MemberExpression') return node.computed && !node.optional && isNumberList(node.object) && storageExpressionType(node.property) === TYPES.number ? ELEMENT : null;
   if (node.type === 'CallExpression' && numberCall(node)) return TYPES.number;
   if (node.type === 'TemplateLiteral') return TYPES.bytestring;
   if (node.type === 'ObjectExpression') return TYPES.object;

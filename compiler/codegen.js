@@ -11,7 +11,7 @@ import {
 import { BuiltinFuncs, BuiltinVars, InlineCalls, fullPrototypes } from './builtins.js';
 import { TYPES, TYPE_FLAGS, TYPE_NAMES, TYPED_ARRAY_TYPES, ITERATOR_TYPES } from './types.js';
 import { markRead, markStore, markStores, markElement, markTyped, shareReads } from './rereads.js';
-import semantic, { knownValue, unknownValue, storageInt, storageWide, storageBits, WIDE_BITS, numberMathName } from './semantic.js';
+import semantic, { knownValue, unknownValue, storageInt, storageWide, storageBits, WIDE_BITS, numberMathName, typedArraySameTypeMethods } from './semantic.js';
 import parse from './parse.js';
 import { patternNames } from './modules.js';
 import temporalPolyfillSource from './intl/temporal.js';
@@ -2078,7 +2078,9 @@ const getNodeType = (scope, node) => {
         }
 
         // v + (v = 2): v's type now is not the one it was read with
-        const known = written !== null && n.type === 'Identifier' && written.has(n.name) && (scope.locals[n.name]?.type ?? T.jsval) === T.jsval ? null : getNodeType(scope, n);
+        const known = written !== null && n.type === 'Identifier' && written.has(n.name) && (scope.locals[n.name]?.type ?? T.jsval) === T.jsval ? null
+          // a number or undefined, which count the same here
+          : !globalThis.precompile && numberElement(scope, n) ? TYPES.undefined : getNodeType(scope, n);
         if (known === TYPES.bigint) anyBigint = true;
         if (known != null) anyKnown = true;
           else anyUnknown = true;
@@ -2256,7 +2258,6 @@ const protoOwnerTypes = owner => {
   return t == null ? [] : [ t ];
 };
 
-const typedArraySameTypeMethods = [ 'copyWithin', 'fill', 'filter', 'map', 'reverse', 'slice', 'sort', 'subarray', 'toReversed', 'toSorted', 'with' ];
 
 const aliasPrimObjsBC = bc => {
   const add = (x, y) => {
@@ -4471,7 +4472,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
   const cur = readBeforeRight(scope, isGlobal ? Global(name, globals[name]?.type ?? T.jsval) : Local(name, scope.locals[name]?.type ?? T.jsval), decl.right, decl.left);
   const appended = op === '+' && decl.left._resolvedVariable?.node._appended;
   const leftType = getType(scope, name), resultType = getNodeType(scope, decl);
-  const right = generate(scope, decl.right), rightType = getNodeType(scope, decl.right);
+  const right = generateOperand(scope, decl.right, as), rightType = getNodeType(scope, decl.right);
   const newVal = appended
     ? appendOp(scope, cur, right, leftType, rightType)
     : performOp(scope, op, cur, right, leftType, rightType);
