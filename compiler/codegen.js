@@ -1857,7 +1857,11 @@ const includeBuiltin = (scope, builtin) => {
 
   const func = asmFunc(builtin, builtinFuncs[builtin]);
   // dynamic calls of proxies go through their apply/construct traps
-  if (builtin === 'Proxy') includeBuiltin(scope, '__Porffor_proxy_call').indirect = true;
+  if (builtin === 'Proxy') {
+    includeBuiltin(scope, '__Porffor_proxy_call').indirect = true;
+    // Proxy returns any, and typeof's case for them is only made for types in use
+    typeUsed(scope, TYPES.proxy);
+  }
   // porf_throw hands uncaught errors to it
   if (builtin === '__Porffor_setFatalHook') includeBuiltin(scope, '__Porffor_fatal');
   // what stores into a guarded array ask
