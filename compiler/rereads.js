@@ -249,12 +249,13 @@ export const shareReads = (func, body, ownCall) => {
           head(step(s[N_A], false));
           if (others.length === 0) { if (s[N_C]) walk(s[N_C]); break; }
           arms(...others);
-          // the default's reads hold after it too: where another case ran, the flag is cleared
+          // the default's reads hold after it too: where another case ran, the flag is cleared (at its end, since what the
+          // case kept for itself may have set it)
           let kept = [], names = [];
           if (s[N_C]) block(() => { walk(s[N_C]); kept = [ ...top().seen ]; names = [ ...top().set ].map(x => [ x, vn.get(x) ]); });
           if (plan === null) for (const [ key, e ] of kept) { top().seen.set(key, e); (e.split ??= []).push(at); }
           for (const [ name, id ] of names) if (id !== undefined) vn.set(name, id);
-          if (plan?.split.has(at)) for (const x of others) x.unshift(Assign(sure, Const(T.i32, 0)));
+          if (plan?.split.has(at)) for (const x of others) x.push(Assign(sure, Const(T.i32, 0)));
           break;
         }
         case K.Loop: {
