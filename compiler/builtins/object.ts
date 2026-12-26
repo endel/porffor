@@ -212,7 +212,7 @@ export const __Object_hasOwn = (obj: any, prop: any): boolean => {
 };
 
 export const __Porffor_object_in = (obj: any, prop: any): boolean => {
-  // todo: throw if obj is not an object
+  // the operator has thrown where obj is no object; for-in asks about strings too
   if (Porffor.comptime.flag`hasFunc.Proxy`) {
     if (Porffor.type(obj) == Porffor.TYPES.proxy) return __Porffor_proxy_has(obj, ecma262.ToPropertyKey(prop));
   }

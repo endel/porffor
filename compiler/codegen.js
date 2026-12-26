@@ -1613,7 +1613,10 @@ const generateBinaryExp = (scope, decl) => {
   if (decl.operator === 'in') {
     // the builtin takes the object first, but the key is evaluated first
     const key = snapshot(scope, coerceValue(generate(scope, decl.left), T.jsval));
-    return builtinCall(scope, '__Porffor_object_in', [ generate(scope, decl.right), key ]);
+    if (decl._forIn || globalThis.precompile) return builtinCall(scope, '__Porffor_object_in', [ generate(scope, decl.right), key ]);
+    const obj = reuse(scope, coerceValue(generate(scope, decl.right), T.jsval));
+    emitIf(scope, Un('!', T.i32, jvIsObject(obj, JvType(obj))), () => internalThrow(scope, 'TypeError', "Cannot use 'in' operator on a value that is not an object"));
+    return builtinCall(scope, '__Porffor_object_in', [ obj, key ]);
   }
 
   // opt: x == null|undefined -> nullish(x)
@@ -5136,8 +5139,8 @@ const generateForOf = (scope, decl) => {
       generateLoopBinding(scope, decl.left, identNode(valName));
       genStmt(scope, decl.body);
     };
-    // for-in skips keys deleted before they are visited
-    if (decl._forInObject) emitIf(scope, truthy(scope, generate(scope, { type: 'BinaryExpression', operator: 'in', left: identNode(valName), right: identNode(decl._forInObject) })), visit);
+    // for-in skips keys deleted before they are visited; what it goes over may be a string, so no TypeError here
+    if (decl._forInObject) emitIf(scope, truthy(scope, generate(scope, { type: 'BinaryExpression', operator: 'in', left: identNode(valName), right: identNode(decl._forInObject), _forIn: true })), visit);
       else visit();
   });
 
