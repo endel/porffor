@@ -47,6 +47,9 @@ const numberIf = n => {
   return null;
 };
 
+// (a variable of whole numbers is kept as one)
+const asNum = v => nType(v) === T.jsval ? JvNum(v) : nType(v) === T.f64 ? v : Convert(T.f64, v);
+
 // a relation of two values at hand tests for numbers itself: its tests, for the flag to be cleared only where they fail
 const relationTests = n => {
   if (nKind(n) !== K.Cmp || !n[N_C]) return null;
@@ -121,7 +124,7 @@ export const shareReads = (func, body, ownCall) => {
     if (!isIrNode(n)) { let m = null; for (let i = 0; i < n.length; i++) { const x = clearing(n[i]); if (x !== n[i]) (m ??= n.slice())[i] = x; } return m ?? n; }
     if ((nFx(n) & FX.call) === 0) return n;
     const tests = relationTests(n);
-    if (tests) return Select(tests.reduce((m, x) => Bin('&&', T.i32, m, x)), Bin(n[N_C], T.f64, JvNum(n[N_A]), JvNum(n[N_B])), Call('PORF_DROP', [ sure, n ], T.i32));
+    if (tests) return Select(tests.reduce((m, x) => Bin('&&', T.i32, m, x)), Bin(n[N_C], T.f64, asNum(n[N_A]), asNum(n[N_B])), Call('PORF_DROP', [ sure, n ], T.i32));
     let m = null;
     for (let i = N_A; i < n.length; i++) { const x = clearing(n[i]); if (x !== n[i]) (m ??= n.slice())[i] = x; }
     const kind = nKind(n), loud = kind === K.Call ? !quiet(n[N_A]) : kind === K.CallDynamic || kind === K.StrJoin ||
