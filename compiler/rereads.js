@@ -24,9 +24,10 @@ const pure = x => (nFx(x) & (FX.call | FX.writeLocal)) === 0;
 export const markElement = (node, o, index, res, v = null, twoWays = false, after = null) => {
   if (!noRooms && node != null && named(o) && pure(index) && (v == null || pure(v))) elements.set(node, { o, index, res, v, kind: '', twoWays, after });
 };
-// o: a typed array of that type; inRange(where its data is): the statements that do it for an index in range
-export const markTyped = (node, o, index, type, inRange) => {
-  if (!noRooms && node != null && named(o) && pure(index)) elements.set(node, { o, index, kind: type, inRange });
+// o: a typed array of that type; inRange(where its data is): the statements that do it for an index in range. fixed: it
+// has a length of its own, so what the statement does for one out of range is all that is left
+export const markTyped = (node, o, index, type, inRange, fixed = false) => {
+  if (!noRooms && node != null && named(o) && pure(index)) elements.set(node, { o, index, kind: type, inRange, fixed });
 };
 const opened = (e, o = e.o) => Call(e.kind !== '' ? 'PORF_OPEN_TYPED' : e.stores ? 'PORF_OPEN_STORES' : 'PORF_OPEN', [ e.seen, o, ...(e.kind === '' ? [] : [ Const(T.i32, e.kind) ]) ], T.u32);
 
@@ -207,6 +208,7 @@ export const shareReads = (func, body, ownCall) => {
         }
         if (el.inRange) {
           const inside = Bin('<', T.u64, Convert(T.u64, el.index, 0), Convert(T.u64, e.room, 0));
+          if (el.fixed && nKind(was[was.length - 1]) === K.If) was.splice(-1, 1, ...(was[was.length - 1][N_C] ?? []));
           list.splice(i, 1, ...before, If(inside, el.inRange(e.seen), was));
           i += before.length;
           continue;

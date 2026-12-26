@@ -1553,6 +1553,8 @@ const numberSum = (scope, node) => numberElement(scope, node) || (node.type === 
 const elementAs = (scope, op, left, right) => {
   if (globalThis.precompile || process.env.PORF_NO_ELEMENT_AS) return null;
   if (BITWISE.has(op)) return T.i32;
+  if (op === '<' || op === '>' || op === '<=' || op === '>=') return T.f64;
+  if (op === '===' || op === '!==' || op === '==' || op === '!=') return [ left, right ].some(x => !numberElement(scope, x) && getNodeType(scope, x) === TYPES.number) ? T.f64 : null;
   return op === '-' || op === '*' || op === '/' || op === '%' || (op === '+' && numberSum(scope, left) && numberSum(scope, right)) ? T.f64 : null;
 };
 const generateOperand = (scope, node, as) => {
@@ -4570,6 +4572,7 @@ const generateUnary = (scope, decl) => {
   switch (decl.operator) {
     case '+':
       if (knownType(scope, getNodeType(scope, decl.argument)) === TYPES.number) return generate(scope, decl.argument);
+      if (!globalThis.precompile && numberElement(scope, decl.argument)) return generateOperand(scope, decl.argument, T.f64);
       return generate(scope, { type: 'CallExpression', callee: { type: 'Identifier', name: '__ecma262_ToNumber' }, arguments: [ decl.argument ] });
 
     case '-':
@@ -4579,6 +4582,7 @@ const generateUnary = (scope, decl) => {
         if (typeof decl.argument.value === 'number')
           return generate(scope, { type: 'Literal', value: -decl.argument.value });
       }
+      if (!globalThis.precompile && numberElement(scope, decl.argument)) return valNumber(Un('neg', T.f64, numValue(generateOperand(scope, decl.argument, T.f64))));
       {
         const argType = knownType(scope, getNodeType(scope, decl.argument));
         if (argType === TYPES.bigint) return builtinCall(scope, '__Porffor_bigint_arith', [ Const(T.i32, 1), Const(T.f64, 0), generate(scope, decl.argument) ]);
@@ -5008,7 +5012,9 @@ const genFloatLoop = (scope, decl) => {
   const loop = { ...decl, init: null }, names = float32Names(scope, loop);
   if (names === null) return genLoop(scope, loop, 'for');
   typeUsed(scope, TYPES.float32array);
-  emitIf(scope, names.map(x => Bin('==', T.i32, JvType(local(scope, x, T.jsval)), Const(T.i32, TYPES.float32array))).reduce((a, b) => Bin('&&', T.i32, a, b)), () => {
+  // -1: a view that works its length out, which takes a call. A view stays what it was made as
+  const fits = x => Bin('&&', T.i32, Bin('==', T.i32, JvType(local(scope, x, T.jsval)), Const(T.i32, TYPES.float32array)), Bin('!=', T.i32, LenGet(JvPtr(local(scope, x, T.jsval))), Const(T.i32, -1)));
+  emitIf(scope, names.map(fits).reduce((a, b) => Bin('&&', T.i32, a, b)), () => {
     scope.loopTypes = new Map(names.map(x => [ x, TYPES.float32array ]));
     try { genLoop(scope, loop, 'for'); } finally { scope.loopTypes = null; }
   }, () => genLoop(scope, loop, 'for'));
@@ -5734,8 +5740,11 @@ const toPropertyKey = (scope, key, computed = false) =>
 const sharesTypedArrays = (scope, known) => known == null && !/^#shared_/.test(scope.name) &&
   !(globalThis.precompile && /^__(TypedArray_prototype|Porffor_typedArray)_/.test(scope.name));
 
+// one with a length of its own: the loop was only made for those (genFloatLoop)
+const fixedView = (scope, obj) => nKind(obj) === K.Local && !!scope.loopTypes?.has(obj[N_A]);
 // views on resizable buffers have length -1 and compute it from their buffer
 const typedArrayLength = (scope, obj, slow = '__Porffor_typedArray_length') => {
+  if (fixedView(scope, obj)) return LenGet(JvPtr(obj));
   const len = reuse(scope, LenGet(JvPtr(obj)));
   return Select(Bin('==', T.i32, len, Const(T.i32, -1)), builtinCall(scope, slow, [ obj ], T.i32), len);
 };
@@ -5800,8 +5809,9 @@ const typedArrayLoad = (scope, obj, idx, t) => {
 
 // the statement just made is for element i of a typed array known to be a t; inRange: what it does where i is in range
 const markTypedIndex = (scope, obj, i, t, inRange) => {
+  // 64 bits: base and index are one addressing mode then
   if (i && !globalThis.precompile && !runsOnce(scope) && t !== TYPES.float16array && typedArrayElements[t][0] !== 'i64')
-    markTyped(curBlock(scope).at(-1), obj, i, t, at => inRange(Bin('+', T.u32, at, typedArrayElements[t][1] === 1 ? Convert(T.u32, i, 0) : Bin('*', T.u32, Convert(T.u32, i, 0), Const(T.u32, typedArrayElements[t][1])))));
+    markTyped(curBlock(scope).at(-1), obj, i, t, at => inRange(Bin('+', T.u64, Convert(T.u64, at, 0), typedArrayElements[t][1] === 1 ? Convert(T.u64, i, 0) : Bin('*', T.u64, Convert(T.u64, i, 0), Const(T.u64, typedArrayElements[t][1])))), fixedView(scope, obj));
 };
 
 // isT: obj is known to be one, not in a case for it
