@@ -5475,7 +5475,7 @@ const generateThrow = (scope, decl) => {
     }
   }
 
-  stmt(scope, Throw(generate(scope, decl.argument)));
+  stmt(scope, Throw(coerceValue(generate(scope, decl.argument), T.jsval)));
 };
 
 // exits inside a try with a finalizer record themselves in #fin_pend and jump to the finalizer, which then completes them
