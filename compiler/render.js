@@ -5943,7 +5943,12 @@ static inline f64 porf_nearest(f64 d) { f64 r = round(d); if (fabs(d - trunc(d))
 static inline f64 porf_math_min(f64 a, f64 b) { return a != a || b != b ? NAN : a < b ? a : b < a ? b : signbit(a) ? a : b; }
 static inline f64 porf_math_max(f64 a, f64 b) { return a != a || b != b ? NAN : a > b ? a : b > a ? b : signbit(a) ? b : a; }
 // Math's libm functions called in place (builtins.js InlineCalls, and ** on numbers): C pow() gives 1 where JS gives NaN
-static inline f64 porf_math_pow(f64 b, f64 e) { return e != e || ((b == 1.0 || b == -1.0) && isinf(e)) ? NAN : pow(b, e); }
+static inline f64 porf_math_pow(f64 b, f64 e) {
+  // as V8 does these two: a libm's pow can be a digit off
+  if (e == 2.0) return b * b;
+  if (e == 0.5 && b > 0.0) return sqrt(b);
+  return e != e || ((b == 1.0 || b == -1.0) && isinf(e)) ? NAN : pow(b, e);
+}
 static inline f64 porf_math_atan2(f64 y, f64 x) { return atan2(y, x); }
 // Math.hypot the way V8 computes it, so a result has the bits it has in node and a browser: every magnitude divided
 // by the largest, the squares added with Kahan's compensation, the root scaled back. Infinity wins over NaN
