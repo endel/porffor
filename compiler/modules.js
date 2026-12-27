@@ -1812,8 +1812,10 @@ export default (entrySource, entryFile, opts = {}) => {
       renamePending();
     }
 
-    // only programs naming a signal link this, stdout's 'resize' is SIGWINCH
-    if ([ ...modules.values() ].some(mod => !mod.file.startsWith(RUNTIME_ROOT) && /\bSIG(?!N)[A-Z12]+\b|['"`]resize['"`]/.test(mod.src))) {
+    // only programs naming a signal link this, stdout's 'resize' is SIGWINCH (a window's isn't, nor is SIGGRAPH one)
+    const mentions = re => [ ...modules.values() ].some(mod => !mod.file.startsWith(RUNTIME_ROOT) && re.test(mod.src));
+    if (mentions(/\bSIG(HUP|INT|QUIT|ILL|TRAP|ABRT|IOT|EMT|BUS|FPE|KILL|USR[12]|SEGV|PIPE|ALRM|TERM|STKFLT|CHLD|CONT|STOP|TSTP|BREAK|TTIN|TTOU|URG|XCPU|XFSZ|VTALRM|PROF|WINCH|IO|INFO|POLL|PWR|LOST|SYS|UNUSED)\b/) ||
+      mentions(/['"`]resize['"`]/) && mentions(/[.{,]\s*std(out|err)\b|\btty\b/)) {
       entryMod.deps.unshift(load(RUNTIME_ROOT + '/node/internal/signals.js'));
       renamePending();
     }
