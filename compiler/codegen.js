@@ -5414,12 +5414,13 @@ const numberRun = (scope, body, from, loop = null) => {
     const all = [ ...places.values() ], before = all.slice(0, had);
     return all.slice(had).every(p => !p.of || before.some(q => q.of === p.of && q.name === p.name && q.key === p.key));
   };
-  // n, n !== null: of a variable that has objects, or of a field, whatever it has
+  // n, n !== null: of a variable that has objects, or of a field, whatever it has. (Not of const o = list[i]: that
+  // variable is only set once the turn is through)
   const isThere = x => {
     if (x.type === 'UnaryExpression' && x.operator === '!') return isThere(x.argument);
     const y = x.type === 'BinaryExpression' && RUN_EQUAL.has(x.operator) ? isNothing(x.right) ? x.left : isNothing(x.left) ? x.right : null : x.type === 'Identifier' ? x : null;
     if (y?.type === 'MemberExpression') return !y.computed && y.property.name !== 'length' && member(y, RUN_TRUTH);
-    return y?.type === 'Identifier' && !here.gone.has(y.name) && !vars.has(y.name) && plain(y) && (places.has(y.name) && !places.get(y.name).of || !!loop?.objects.has(y.name)) && add(asIs, x);
+    return y?.type === 'Identifier' && !here.gone.has(y.name) && !vars.has(y.name) && plain(y) && (places.has(y.name) ? !places.get(y.name).of : !!loop?.objects.has(y.name)) && add(asIs, x);
   };
   const number = x => {
     switch (x?.type) {
