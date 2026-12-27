@@ -319,6 +319,9 @@ export const __Porffor_promise_runReactions = (): void => {
 
 export const __Porffor_promise_runJobs = (): void => {
   __Porffor_promise_runReactions();
+  if (Porffor.comptime.flag`hasFunc.FinalizationRegistry`) {
+    if (__Porffor_finalization_run()) __Porffor_promise_runReactions();
+  }
 
   while (pendingRejections.length > 0) {
     const hooked: boolean = Porffor.type(rejectionHook) == Porffor.TYPES.function;
@@ -334,6 +337,10 @@ export const __Porffor_promise_runJobs = (): void => {
       Porffor.c`
 #endif`;
     }
+  }
+
+  if (Porffor.comptime.flag`hasFunc.WeakRef`) {
+    Porffor.c`porf_weak_job_end();`;
   }
 };
 
@@ -700,14 +707,26 @@ export const __Porffor_fatal = (e: any): any => {
   return undefined;
 };
 
+export const __Porffor_promise_awaitValue = (value: any): any => {
+  if (__ecma262_IsPromise(value) && value.constructor === Promise) return value;
+
+  const obj: Promise = __Porffor_promise_create();
+  __Porffor_promise_resolve(value, obj);
+  return obj;
+};
+
 export const __Porffor_promise_awaitSync = (value: any): any => {
-  if (Porffor.type(value) != Porffor.TYPES.promise) return value;
+  const promise: any = __Porffor_promise_awaitValue(value);
+  __Porffor_promise_setHandled(promise);
 
-  __Porffor_promise_setHandled(value);
-
-  let state: i32 = __Porffor_promise_state(value);
-  if (state == 0) {
-    while (__Porffor_promise_state(value) == 0) {
+  // jobs queued before ours run first
+  let queued: i32 = 0;
+  Porffor.c`${queued} = (i32)porf_promise_job_len;`;
+  if (Porffor.fastOr(queued != 0, __Porffor_promise_state(promise) == 0)) {
+    const resumed: Promise = __Porffor_promise_create();
+    __Porffor_promise_setHandled(resumed);
+    __Porffor_then(promise, __Porffor_promise_newReaction(undefined, resumed, 0), __Porffor_promise_newReaction(undefined, resumed, 1));
+    while (__Porffor_promise_state(resumed) == 0) {
       const reaction: i32 = __Porffor_promise_dequeueReaction();
       if (reaction == 0) {
         if (Porffor.type(idleHook) == Porffor.TYPES.function && idleHook()) continue;
@@ -715,18 +734,9 @@ export const __Porffor_promise_awaitSync = (value: any): any => {
       }
       __Porffor_promise_runOne(reaction);
     }
-    state = __Porffor_promise_state(value);
   }
 
-  const result: any = __Porffor_promise_result(value);
-  if (state == 1) return result;
+  const result: any = __Porffor_promise_result(promise);
+  if (__Porffor_promise_state(promise) == 1) return result;
   throw result;
-};
-
-export const __Porffor_promise_awaitValue = (value: any): any => {
-  if (__ecma262_IsPromise(value) && value.constructor === Promise) return value;
-
-  const obj: Promise = __Porffor_promise_create();
-  __Porffor_promise_resolve(value, obj);
-  return obj;
 };

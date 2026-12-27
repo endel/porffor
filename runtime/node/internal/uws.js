@@ -2,27 +2,31 @@
 import '../c-helpers.js';
 import './uv.js';
 import { drain, reportUncaught } from './loop.js';
+import { decodeLatin1 } from './bytes.js';
 
 Porffor.link`uws`;
 
 Porffor.c`
-int porf_uws_app_new(void *uv_loop, int buffer_bodies, int ssl);
-void porf_uws_max_header_size(double size);
-int porf_uws_listen(int app, const char *host, int port, const char *path);
+int porf_uws_app_new(void *uv_loop, int whole_bodies, int ssl);
+void porf_uws_max_header_size(int app, double size);
+int porf_uws_listen(int app, const char *host, int port, const char *path, int flags, int backlog, int fd);
 void porf_uws_close(int app);
 void porf_uws_ref(int app, int ref);
 void porf_uws_release(int slot);
-void porf_uws_end(int slot, const char *status, size_t status_len, const char **headers, const size_t *header_lens, int header_count, const char *body, size_t body_len, int no_body, double reported, int close);
-void porf_uws_write_head(int slot, const char *status, size_t status_len, const char **headers, const size_t *header_lens, int header_count, double total, int has_body);
+int porf_uws_end(int slot, const char *status, size_t status_len, const char **headers, const size_t *header_lens, int header_count, const char *body, size_t body_len, int no_body, double reported, int close, int date);
+void porf_uws_write_head(int slot, const char *status, size_t status_len, const char **headers, const size_t *header_lens, int header_count, double total, int has_body, int date);
 int porf_uws_write(int slot, const char *data, size_t len, double total);
-void porf_uws_finish(int slot, const char *data, size_t len, double total, int close);
+int porf_uws_finish(int slot, const char *data, size_t len, double total, int close);
 void porf_uws_write_continue(int slot);
 void porf_uws_pause(int slot, int pause);
-void porf_uws_conn_write(int conn, const char *data, size_t len);
+int porf_uws_conn_write(int conn, const char *data, size_t len);
+double porf_uws_buffered(int conn);
 void porf_uws_conn_close(int conn, int end);
-int porf_uws_detach(int slot, const char **head, size_t *head_len);
+int porf_uws_conn_of(int slot);
+int porf_uws_detach(int slot, const char **head, size_t *head_len, void **ssl);
 double porf_uws_receiving(int conn);
-size_t porf_uws_remote(int conn, char *buf, size_t cap, int *port);
+size_t porf_uws_address(int id, int which, char *buf, size_t cap, int *port);
+double porf_uws_bytes_read(int conn);
 
 jsval porf_uws_request_fn;
 jsval porf_uws_event_fn;
@@ -123,13 +127,13 @@ static void porf_uws_pairs_free(porf_uws_pairs *p) {
 }
 `;
 
-const DATA = 1, ABORTED = 2, WRITABLE = 3, OPEN = 4, CLOSE = 5, CLIENT_ERROR = 6;
+const DATA = 1, ABORTED = 2, WRITABLE = 3, OPEN = 4, CLOSE = 5, CLIENT_ERROR = 6, SNI = 7, TRAILERS = 8;
 
 // per app: the server, with _uwsRequest(socket, slot, method, url, headers, flags, body, host) and _uwsConnection(conn)
 const apps = [], contexts = [];
-// per slot: the response, with _uwsData(chunk, last), _uwsAborted() and _uwsWritable()
+// per slot: the response, with _uwsData(chunk, last), _uwsTrailers(text), _uwsAborted() and _uwsWritable()
 const owners = [];
-// per connection: its socket, with _uwsClose() and _uwsClientError(err)
+// per connection: its socket, with _uwsClose(handshakeFailed), _uwsWritable() and _uwsClientError(err)
 const conns = [];
 
 // js calling in can have uWebSockets call back (a connection closing): the outer js drains after
@@ -153,14 +157,18 @@ const onEvent = (kind, id, ptr, length, extra) => {
       else if (kind === CLOSE) {
         const socket = conns[id];
         conns[id] = undefined;
-        socket._uwsClose();
+        socket._uwsClose(extra === 1);
       } else if (kind === CLIENT_ERROR) conns[id]._uwsClientError(extra);
+      else if (kind === WRITABLE) {
+        conns[id]._uwsWritable();
+        if (extra >= 0) owners[extra]?._uwsWritable();
+      } else if (kind === SNI) conns[id]._uwsSni();
       else {
         const owner = owners[id];
         if (!owner) return;
         if (kind === DATA) owner._uwsData(copyBytes(ptr, length), extra === 1);
+          else if (kind === TRAILERS) owner._uwsTrailers(decodeLatin1(copyBytes(ptr, length), 0, length));
           else if (kind === ABORTED) owner._uwsAborted();
-          else if (kind === WRITABLE) owner._uwsWritable();
       }
   } catch (err) {
     reportUncaught(err);
@@ -183,11 +191,11 @@ porf_gc_native_root_add(porf_jv_val(${request}), porf_jv_type(${request}));
 porf_gc_native_root_add(porf_jv_val(${event}), porf_jv_type(${event}));`;
 };
 
-// bufferBodies: whole bodies come with the request, else they stream to the slot's owner
-export const createApp = (bufferBodies, server, ssl = false) => {
+// wholeBodies gives a body that came with the head along
+export const createApp = (wholeBodies, server, ssl = false) => {
   if (apps.length === 0) init();
   let id = 0;
-  Porffor.c`${id} = porf_uws_app_new(porf_uv_loop, (int)porf_jv_val(${bufferBodies}), (int)porf_jv_val(${ssl}));`;
+  Porffor.c`${id} = porf_uws_app_new(porf_uv_loop, (int)porf_jv_val(${wholeBodies}), (int)porf_jv_val(${ssl}));`;
   adopt(id, server);
   return id;
 };
@@ -198,25 +206,28 @@ export const adopt = (app, server) => {
   contexts[app] = server === undefined ? undefined : __Porffor_promise_getContext();
 };
 
-export const maxHeaderSize = size => {
-  Porffor.c`porf_uws_max_header_size(porf_jv_val(${size}));`;
+export const maxHeaderSize = (app, size) => {
+  Porffor.c`porf_uws_max_header_size((int)porf_jv_val(${app}), porf_jv_val(${size}));`;
 };
 
-// the bound port (0 for a path), or a uv error
-export const listen = (app, host, port, path = '') => {
-  let bound = 0;
+// 0 or a uv error; flags: 1 ipv6Only, 2 reusePort
+export const listen = (app, host, port, path = '', flags = 0, backlog = 511, fd = -1) => {
+  let err = 0;
   Porffor.c`{
   char *h = porf_node_bytes(${host}, NULL), *p = porf_node_bytes(${path}, NULL);
-  ${bound} = porf_uws_listen((int)porf_jv_val(${app}), h, (int)porf_jv_val(${port}), *p ? p : NULL);
+  ${err} = porf_uws_listen((int)porf_jv_val(${app}), h, (int)porf_jv_val(${port}), *p ? p : NULL, (int)porf_jv_val(${flags}), (int)porf_jv_val(${backlog}), (int)porf_jv_val(${fd}));
 #ifdef PORF_PGO_PORT_FILE
   // --pgo training finds the server here
-  FILE *o = ${bound} > 0 ? fopen(PORF_PGO_PORT_FILE, "w") : NULL;
-  if (o) { fprintf(o, "%d", (int)${bound}); fclose(o); }
+  char address[64];
+  int bound = 0;
+  if (${err} == 0) porf_uws_address((int)porf_jv_val(${app}), 2, address, sizeof(address), &bound);
+  FILE *o = bound > 0 ? fopen(PORF_PGO_PORT_FILE, "w") : NULL;
+  if (o) { fprintf(o, "%d", bound); fclose(o); }
 #endif
   free(h);
   free(p);
 }`;
-  return bound;
+  return err;
 };
 
 export const close = app => {
@@ -236,9 +247,10 @@ export const release = slot => {
   Porffor.c`porf_uws_release((int)porf_jv_val(${slot}));`;
 };
 
-// noBody: none sent (head, 204, 304), with reported as its length unless -1
-export const end = (slot, status, headers, body, noBody, reported, closeConnection) => {
+// noBody: none sent, reported is its length unless -1. false if still buffered
+export const end = (slot, status, headers, body, noBody, reported, closeConnection, date) => {
   const length = typeof body === 'string' ? 0 : body.byteLength;
+  let ok = 1;
   nested++;
   Porffor.c`{
   size_t status_len, body_len = (size_t)porf_jv_val(${length});
@@ -247,29 +259,30 @@ export const end = (slot, status, headers, body, noBody, reported, closeConnecti
   const char *body_data = porf_uws_text(${body}, &body_len, &body_owned, 1);
   porf_uws_pairs pairs;
   porf_uws_pairs_of(${headers}, &pairs);
-  porf_uws_end((int)porf_jv_val(${slot}), status_text, status_len, pairs.ptrs, pairs.lens, pairs.n, body_data, body_len, (int)porf_jv_val(${noBody}), porf_jv_val(${reported}), (int)porf_jv_val(${closeConnection}));
+  ${ok} = porf_uws_end((int)porf_jv_val(${slot}), status_text, status_len, pairs.ptrs, pairs.lens, pairs.n, body_data, body_len, (int)porf_jv_val(${noBody}), porf_jv_val(${reported}), (int)porf_jv_val(${closeConnection}), (int)porf_jv_val(${date}));
   porf_uws_pairs_free(&pairs);
   free(status_owned);
   free(body_owned);
 }`;
   nested--;
+  return ok !== 0;
 };
 
 // total: content-length or -1 for chunked
-export const writeHead = (slot, status, headers, total, hasBody) => {
+export const writeHead = (slot, status, headers, total, hasBody, date) => {
   Porffor.c`{
   size_t status_len;
   char *status_owned = NULL;
   const char *status_text = porf_uws_text(${status}, &status_len, &status_owned, 0);
   porf_uws_pairs pairs;
   porf_uws_pairs_of(${headers}, &pairs);
-  porf_uws_write_head((int)porf_jv_val(${slot}), status_text, status_len, pairs.ptrs, pairs.lens, pairs.n, porf_jv_val(${total}), (int)porf_jv_val(${hasBody}));
+  porf_uws_write_head((int)porf_jv_val(${slot}), status_text, status_len, pairs.ptrs, pairs.lens, pairs.n, porf_jv_val(${total}), (int)porf_jv_val(${hasBody}), (int)porf_jv_val(${date}));
   porf_uws_pairs_free(&pairs);
   free(status_owned);
 }`;
 };
 
-// total: content-length or -1 for chunked, false on backpressure until a WRITABLE event
+// total: content-length or -1 for chunked, false as for end
 export const write = (slot, chunk, total) => {
   const length = typeof chunk === 'string' ? 0 : chunk.byteLength;
   let ok = 1;
@@ -285,15 +298,17 @@ export const write = (slot, chunk, total) => {
 
 export const finish = (slot, chunk, total, closeConnection) => {
   const length = typeof chunk === 'string' ? 0 : chunk.byteLength;
+  let ok = 1;
   nested++;
   Porffor.c`{
   size_t len = (size_t)porf_jv_val(${length});
   char *data_owned = NULL;
   const char *data = porf_uws_text(${chunk}, &len, &data_owned, 1);
-  porf_uws_finish((int)porf_jv_val(${slot}), data, len, porf_jv_val(${total}), (int)porf_jv_val(${closeConnection}));
+  ${ok} = porf_uws_finish((int)porf_jv_val(${slot}), data, len, porf_jv_val(${total}), (int)porf_jv_val(${closeConnection}));
   free(data_owned);
 }`;
   nested--;
+  return ok !== 0;
 };
 
 export const writeContinue = slot => {
@@ -308,16 +323,25 @@ export const ownConn = (conn, socket) => {
   conns[conn] = socket;
 };
 
-// raw bytes onto a connection
+// raw bytes, false as for end
 export const connWrite = (conn, chunk) => {
   const length = typeof chunk === 'string' ? 0 : chunk.byteLength;
+  let ok = 1;
   Porffor.c`{
   size_t len = (size_t)porf_jv_val(${length});
   char *data_owned = NULL;
   const char *data = porf_uws_text(${chunk}, &len, &data_owned, 1);
-  porf_uws_conn_write((int)porf_jv_val(${conn}), data, len);
+  ${ok} = porf_uws_conn_write((int)porf_jv_val(${conn}), data, len);
   free(data_owned);
 }`;
+  return ok !== 0;
+};
+
+// unsent bytes
+export const buffered = conn => {
+  let n = 0;
+  Porffor.c`${n} = porf_uws_buffered((int)porf_jv_val(${conn}));`;
+  return n;
 };
 
 // end: send a fin after what was written, else close at once
@@ -327,20 +351,28 @@ export const connClose = (conn, end) => {
   nested--;
 };
 
-// the connection's fd and what was read past the request, taken from uWebSockets (null for tls)
+export const connOf = slot => {
+  let conn = 0;
+  Porffor.c`${conn} = porf_uws_conn_of((int)porf_jv_val(${slot}));`;
+  return conn;
+};
+
+// takes the fd, bytes past the request and SSL (0 without tls)
 export const detach = slot => {
   owners[slot] = undefined;
-  let fd = 0, ptr = 0, length = 0;
+  let fd = 0, ptr = 0, length = 0, ssl = 0;
   nested++;
   Porffor.c`{
   const char *head = NULL;
   size_t len = 0;
-  ${fd} = porf_uws_detach((int)porf_jv_val(${slot}), &head, &len);
+  void *tls = NULL;
+  ${fd} = porf_uws_detach((int)porf_jv_val(${slot}), &head, &len, &tls);
+  ${ssl} = (f64)(u64)tls;
   ${ptr} = (f64)(u64)head;
   ${length} = len;
 }`;
   nested--;
-  return fd < 0 ? null : { fd, head: copyBytes(ptr, length) };
+  return { fd, ssl, head: copyBytes(ptr, length) };
 };
 
 // ms since the connection's next request started arriving, or -1
@@ -350,14 +382,21 @@ export const receiving = conn => {
   return ms;
 };
 
-export const remote = conn => {
+// a connection's local (0) or remote (1) address, or an app's (2)
+export const address = (id, which) => {
   let address, port = 0;
   Porffor.c`{
   char buf[64];
   int p = 0;
-  const size_t n = porf_uws_remote((int)porf_jv_val(${conn}), buf, sizeof(buf), &p);
+  const size_t n = porf_uws_address((int)porf_jv_val(${id}), (int)porf_jv_val(${which}), buf, sizeof(buf), &p);
   ${address} = porf_bstr_of(buf, (u32)n);
   ${port} = p;
 }`;
-  return { address, port };
+  return address === '' ? {} : { address, family: address.includes(':') ? 'IPv6' : 'IPv4', port };
+};
+
+export const bytesRead = conn => {
+  let n = 0;
+  Porffor.c`${n} = porf_uws_bytes_read((int)porf_jv_val(${conn}));`;
+  return n;
 };

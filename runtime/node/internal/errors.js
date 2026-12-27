@@ -94,6 +94,9 @@ export const errMissingArgs = (...names) => {
   return make(TypeError, 'ERR_MISSING_ARGS', `The ${list} must be specified`);
 };
 export const errMethodNotImplemented = method => make(Error, 'ERR_METHOD_NOT_IMPLEMENTED', `The ${method} method is not implemented`);
+export const errInvalidThis = type => make(TypeError, 'ERR_INVALID_THIS', `Value of "this" must be of type ${type}`);
+export const errDirClosed = () => make(Error, 'ERR_DIR_CLOSED', 'Directory handle was closed');
+export const errDirConcurrentOperation = () => make(Error, 'ERR_DIR_CONCURRENT_OPERATION', 'Cannot do synchronous work on directory handle with concurrent asynchronous operations');
 export const errMultipleCallback = () => make(Error, 'ERR_MULTIPLE_CALLBACK', 'Callback called multiple times');
 export const errStreamPushAfterEof = () => make(Error, 'ERR_STREAM_PUSH_AFTER_EOF', 'stream.push() after EOF');
 export const errStreamUnshiftAfterEnd = () => make(Error, 'ERR_STREAM_UNSHIFT_AFTER_END_EVENT', 'stream.unshift() after end event');
@@ -114,6 +117,7 @@ export const validatePort = (port, name = 'Port', allowZero = true) => {
 };
 export const errInvalidIpAddress = ip => make(TypeError, 'ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${ip}`);
 export const errInvalidBufferSize = bits => make(RangeError, 'ERR_INVALID_BUFFER_SIZE', `Buffer size must be a multiple of ${bits}-bits`);
+export const errBufferTooLarge = size => make(RangeError, 'ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${size} bytes`);
 export const errBufferOutOfBounds = name => make(RangeError, 'ERR_BUFFER_OUT_OF_BOUNDS', name ? `"${name}" is outside of buffer bounds` : 'Attempt to access memory outside buffer bounds');
 // info is { errno, code, message, syscall } of the failed call
 export const systemError = (code, prefix, info) => {
@@ -130,6 +134,7 @@ export const errSocketAlreadyBound = () => make(Error, 'ERR_SOCKET_ALREADY_BOUND
 export const errSocketBadType = () => make(TypeError, 'ERR_SOCKET_BAD_TYPE', 'Bad socket type specified. Valid types are: udp4, udp6');
 export const errSocketBadBufferSize = () => make(TypeError, 'ERR_SOCKET_BAD_BUFFER_SIZE', 'Buffer size must be a positive integer');
 export const errSocketBufferSize = info => systemError('ERR_SOCKET_BUFFER_SIZE', 'Could not get or set buffer size', info);
+export const errTtyInitFailed = info => systemError('ERR_TTY_INIT_FAILED', 'TTY initialization failed', info);
 export const errSocketDgramIsConnected = () => make(Error, 'ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
 export const errSocketDgramNotConnected = () => make(Error, 'ERR_SOCKET_DGRAM_NOT_CONNECTED', 'Not connected');
 export const errSocketDgramNotRunning = () => make(Error, 'ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
@@ -145,6 +150,8 @@ export const errHttpRequestTimeout = () => make(Error, 'ERR_HTTP_REQUEST_TIMEOUT
 export const errHttpInvalidStatusCode = code => make(RangeError, 'ERR_HTTP_INVALID_STATUS_CODE', `Invalid status code: ${code}`);
 export const errInvalidProtocol = (protocol, expected) => make(TypeError, 'ERR_INVALID_PROTOCOL', `Protocol "${protocol}" not supported. Expected "${expected}"`);
 export const errIpcChannelClosed = () => make(Error, 'ERR_IPC_CHANNEL_CLOSED', 'Channel closed');
+export const errChildProcessStdioMaxBuffer = stdio => make(RangeError, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', `${stdio} maxBuffer length exceeded`);
+export const errIpcSyncFork = () => make(Error, 'ERR_IPC_SYNC_FORK', 'IPC cannot be used with synchronous forks');
 export const errUnknownSignal = signal => make(TypeError, 'ERR_UNKNOWN_SIGNAL', `Unknown signal: ${signal}`);
 export const errInvalidState = (message, Base = Error) => make(Base, 'ERR_INVALID_STATE', `Invalid state: ${message}`);
 export const errIllegalConstructor = () => make(TypeError, 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
@@ -154,6 +161,7 @@ export const errParseArgsUnexpectedPositional = value => make(TypeError, 'ERR_PA
 export const errParseArgsUnknownOption = (option, allowPositionals) => make(TypeError, 'ERR_PARSE_ARGS_UNKNOWN_OPTION',
   `Unknown option '${option}'${allowPositionals ? `. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- ${JSON.stringify(option)}` : ''}`);
 export const errUseAfterClose = name => make(Error, 'ERR_USE_AFTER_CLOSE', `${name} was closed`);
+export const errIpBlocked = ip => make(Error, 'ERR_IP_BLOCKED', `IP(${ip}) is blocked by net.BlockList`);
 export const errSocketClosedBeforeConnection = () => make(Error, 'ERR_SOCKET_CLOSED_BEFORE_CONNECTION', 'Socket closed before the connection was established');
 export const errUnhandledRejection = reason => make(Error, 'ERR_UNHANDLED_REJECTION', `This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${reason}".`);
 export const errWorkerUnserializableError = () => make(Error, 'ERR_WORKER_UNSERIALIZABLE_ERROR', 'Serializing an uncaught exception failed');
@@ -170,6 +178,7 @@ export const errFalsyValueRejection = reason => Object.assign(make(Error, 'ERR_F
 export const errThrottled = () => make(Error, 'ERR_THROTTLED', 'The call was dropped by the throttled function');
 export const errUncaughtExceptionCaptureAlreadySet = () => make(Error, 'ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET',
   '`process.setupUncaughtExceptionCapture()` was called while a capture callback was already active');
+export const errTrailingJunkAfterStreamEnd = () => make(TypeError, 'ERR_TRAILING_JUNK_AFTER_STREAM_END', 'Trailing junk found after the end of the compressed stream');
 export const errZlibInitializationFailed = (message = 'Initialization failed') => make(Error, 'ERR_ZLIB_INITIALIZATION_FAILED', message);
 
 export const abortError = (cause, message = 'The operation was aborted') => {

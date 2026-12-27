@@ -1,5 +1,5 @@
-import { encodeUtf8, encodeLatin1, utf8Length, utf8DecodedLength, decodeUtf8, decodeLatin1, decodeAscii, decodeUtf16le, normalizeEncoding, isUtf8Bytes, findBytes } from './internal/bytes.js';
-import { errBufferOutOfBounds, errInvalidArgType, errInvalidBufferSize, errInvalidArgValue, errOutOfRange, errStringTooLong, errUnknownEncoding } from './internal/errors.js';
+import { base64ByteLength, decodeBase64, encodeUtf8, writeUtf8, encodeLatin1, encodeUtf16le, utf8Length, utf8DecodedLength, decodeUtf8, decodeLatin1, decodeAscii, decodeUtf16le, normalizeEncoding, isUtf8Bytes, findBytes, repeatBytes, swapBytes, compareAt, readIntAt, writeIntAt, readFloatAt, writeFloatAt } from './internal/bytes.js';
+import { codedError, errBufferOutOfBounds, errInvalidArgType, errInvalidBufferSize, errInvalidArgValue, errOutOfRange, errStringTooLong, errUnknownEncoding } from './internal/errors.js';
 import { validateInteger, validateNumber, validateString } from './internal/validators.js';
 import { Blob, File } from './internal/blob.js';
 import { DOMException } from './internal/domexception.js';
@@ -18,35 +18,11 @@ const bytesOf = view => view instanceof Uint8Array ? view : new Uint8Array(view.
 
 class FastBuffer extends Uint8Array {}
 
-// node's lenient base64: either alphabet, junk skipped, padding optional, stops at the first =
-const decodeBase64 = s => {
-  const pad = s.indexOf('=');
-  let clean = (pad === -1 ? s : s.slice(0, pad)).replace(/[^A-Za-z0-9+/\-_]/g, '').replace(/-/g, '+').replace(/_/g, '/');
-  if (clean.length % 4 === 1) clean = clean.slice(0, -1);
-  return Uint8Array.fromBase64(clean, { lastChunkHandling: 'loose' });
-};
-
 // hex decoding stops at the first invalid pair
 const decodeHex = s => {
   const bad = /[^0-9a-fA-F]/.exec(s);
   const n = bad ? bad.index : s.length;
   return Uint8Array.fromHex(s.slice(0, n - n % 2));
-};
-
-const encodeUtf16le = s => {
-  const out = new Uint8Array(s.length * 2);
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    out[i * 2] = c & 0xff;
-    out[i * 2 + 1] = c >> 8;
-  }
-  return out;
-};
-
-const base64ByteLength = (str, bytes) => {
-  if (str.charCodeAt(bytes - 1) === 0x3D) bytes--;
-  if (bytes > 1 && str.charCodeAt(bytes - 1) === 0x3D) bytes--;
-  return (bytes * 3) >>> 2;
 };
 
 // encode: string -> bytes, unit: bytes per code unit when writing (utf16le never splits one)
@@ -55,8 +31,8 @@ const encodingOps = {
   utf16le: { encoding: 'utf16le', byteLength: s => s.length * 2, encode: encodeUtf16le, unit: 2 },
   latin1: { encoding: 'latin1', byteLength: s => s.length, encode: encodeLatin1, unit: 1 },
   ascii: { encoding: 'ascii', byteLength: s => s.length, encode: encodeLatin1, unit: 1 },
-  base64: { encoding: 'base64', byteLength: s => base64ByteLength(s, s.length), encode: decodeBase64, unit: 1 },
-  base64url: { encoding: 'base64url', byteLength: s => base64ByteLength(s, s.length), encode: decodeBase64, unit: 1 },
+  base64: { encoding: 'base64', byteLength: s => base64ByteLength(s), encode: decodeBase64, unit: 1 },
+  base64url: { encoding: 'base64url', byteLength: s => base64ByteLength(s), encode: decodeBase64, unit: 1 },
   hex: { encoding: 'hex', byteLength: s => s.length >>> 1, encode: decodeHex, unit: 1 }
 };
 
@@ -93,13 +69,15 @@ const slice = (buf, encoding, start, end) => {
 
 // writes whole characters only, returning the bytes written
 const writeString = (buf, string, offset, length, ops) => {
+  if (typeof string !== 'string') throw codedError(TypeError, 'ERR_INVALID_ARG_TYPE', 'argument must be a string');
   if (offset < 0 || offset > buf.byteLength) throw errBufferOutOfBounds('offset');
   if (length < 0 || length > buf.byteLength - offset) throw errBufferOutOfBounds('length');
+
+  if (ops.encoding === 'utf8') return writeUtf8(buf, string, offset, length);
 
   const bytes = ops.encode(string);
   let n = Math.min(bytes.length, length);
   if (ops.unit === 2) n -= n % 2;
-    else if (ops.encoding === 'utf8' && n < bytes.length) while (n > 0 && (bytes[n] & 0xc0) === 0x80) n--;
   buf.set(bytes.subarray(0, n), offset);
   return n;
 };
@@ -208,13 +186,16 @@ Buffer.isBuffer = function isBuffer(b) {
 
 const compareBytes = (a, aStart, aEnd, b, bStart, bEnd) => {
   const n = Math.min(aEnd - aStart, bEnd - bStart);
-  for (let i = 0; i < n; i++) {
-    if (a[aStart + i] !== b[bStart + i]) return a[aStart + i] < b[bStart + i] ? -1 : 1;
-  }
-  return aEnd - aStart > bEnd - bStart ? 1 : aEnd - aStart < bEnd - bStart ? -1 : 0;
+  return Math.sign(compareAt(a, aStart, b, bStart, n) || (aEnd - aStart) - (bEnd - bStart));
+};
+
+const validateBytes = (value, name) => {
+  if (!(value instanceof Uint8Array)) throw errInvalidArgType(name, [ 'Buffer', 'Uint8Array' ], value);
 };
 
 Buffer.compare = function compare(buf1, buf2) {
+  validateBytes(buf1, 'buf1');
+  validateBytes(buf2, 'buf2');
   return compareBytes(buf1, 0, buf1.length, buf2, 0, buf2.length);
 };
 
@@ -292,7 +273,8 @@ proto.toString = function toString(encoding, start, end) {
 };
 
 proto.equals = function equals(otherBuffer) {
-  return this === otherBuffer || compareBytes(this, 0, this.length, otherBuffer, 0, otherBuffer.length) === 0;
+  validateBytes(otherBuffer, 'otherBuffer');
+  return this.length === otherBuffer.length && compareAt(this, 0, otherBuffer, 0, this.length) === 0;
 };
 
 let INSPECT_MAX_BYTES = 50;
@@ -303,10 +285,15 @@ proto[Symbol.for('nodejs.util.inspect.custom')] = function inspect() {
   return `<${this.constructor.name} ${str}>`;
 };
 
-proto.compare = function compare(target, targetStart = 0, targetEnd = target.length, sourceStart = 0, sourceEnd = this.length) {
+proto.compare = function compare(target, targetStart = 0, targetEnd = target?.length, sourceStart = 0, sourceEnd = this.length) {
+  validateBytes(target, 'target');
+  validateOffset(targetStart, 'targetStart');
+  validateOffset(targetEnd, 'targetEnd', 0, target.length);
+  validateOffset(sourceStart, 'sourceStart');
+  validateOffset(sourceEnd, 'sourceEnd', 0, this.length);
   if (sourceStart >= sourceEnd) return targetStart >= targetEnd ? 0 : -1;
   if (targetStart >= targetEnd) return 1;
-  return compareBytes(this, sourceStart, Math.min(sourceEnd, this.length), target, targetStart, Math.min(targetEnd, target.length));
+  return compareBytes(this, sourceStart, sourceEnd, target, targetStart, targetEnd);
 };
 
 // node's IndexOfOffset: where a search of needleLength bytes starts, -1 for none
@@ -395,7 +382,7 @@ const _fill = (buf, value, offset = 0, end = buf.length, encoding = undefined) =
   }
   if (bytes.length === 0) throw errInvalidArgValue('value', value);
   if (bytes.length === 1) return Uint8Array.prototype.fill.call(buf, bytes[0], offset, end);
-  for (let i = offset; i < end; i++) buf[i] = bytes[(i - offset) % bytes.length];
+  repeatBytes(buf, offset, end, bytes, bytes.length);
   return buf;
 };
 
@@ -439,13 +426,7 @@ proto.toJSON = function toJSON() {
 
 const swap = (buf, size) => {
   if (buf.length % size !== 0) throw errInvalidBufferSize(size * 8);
-  for (let i = 0; i < buf.length; i += size) {
-    for (let a = i, b = i + size - 1; a < b; a++, b--) {
-      const byte = buf[a];
-      buf[a] = buf[b];
-      buf[b] = byte;
-    }
-  }
+  swapBytes(buf, buf.length, size);
   return buf;
 };
 
@@ -496,12 +477,11 @@ for (const [ name, encoding ] of [ [ 'ascii', 'ascii' ], [ 'base64', 'base64' ],
 }
 
 const checkBounds = (buf, offset, size) => {
+  if (offset >= 0 && offset + size <= buf.length && Math.floor(offset) === offset) return;
   validateNumber(offset, 'offset');
-  if (!Number.isInteger(offset)) throw errOutOfRange('offset', 'an integer', offset);
-  if (offset < 0 || offset + size > buf.length) {
-    if (buf.length < size) throw errBufferOutOfBounds();
-    throw errOutOfRange('offset', `>= 0 and <= ${buf.length - size}`, offset);
-  }
+  if (Math.floor(offset) !== offset) throw errOutOfRange('offset', 'an integer', offset);
+  if (buf.length < size) throw errBufferOutOfBounds();
+  throw errOutOfRange('offset', `>= 0 and <= ${buf.length - size}`, offset);
 };
 
 const checkInt = (value, min, max, buf, offset, size) => {
@@ -511,24 +491,15 @@ const checkInt = (value, min, max, buf, offset, size) => {
 
 const view = buf => new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
 
-// up to 6 byte integers, as node reads them
-const readUInt = (buf, offset, size, little) => {
+const readInt = (buf, offset, size, little, signed) => {
   checkBounds(buf, offset, size);
-  let out = 0;
-  for (let i = 0; i < size; i++) out += buf[offset + (little ? i : size - 1 - i)] * 2 ** (8 * i);
-  return out;
-};
-
-const readInt = (buf, offset, size, little) => {
-  const out = readUInt(buf, offset, size, little);
-  return out >= 2 ** (size * 8 - 1) ? out - 2 ** (size * 8) : out;
+  return readIntAt(buf, offset, size, little, signed);
 };
 
 const writeInt = (buf, value, offset, size, little, min, max) => {
   value = +value;
   checkInt(value, min, max, buf, offset, size);
-  const hi = Math.floor(value * 2 ** -32);
-  for (let i = 0; i < size; i++) buf[offset + (little ? i : size - 1 - i)] = i < 4 ? value >>> (8 * i) : hi >>> (8 * (i - 4));
+  writeIntAt(buf, value, offset, size, little);
   return offset + size;
 };
 
@@ -539,11 +510,11 @@ const checkByteLength = byteLength => {
 for (const [ suffix, little ] of [ [ 'LE', true ], [ 'BE', false ] ]) {
   proto['readUInt' + suffix] = function (offset, byteLength) {
     checkByteLength(byteLength);
-    return readUInt(this, offset, byteLength, little);
+    return readInt(this, offset, byteLength, little, false);
   };
   proto['readInt' + suffix] = function (offset, byteLength) {
     checkByteLength(byteLength);
-    return readInt(this, offset, byteLength, little);
+    return readInt(this, offset, byteLength, little, true);
   };
   proto['writeUInt' + suffix] = function (value, offset, byteLength) {
     checkByteLength(byteLength);
@@ -555,66 +526,80 @@ for (const [ suffix, little ] of [ [ 'LE', true ], [ 'BE', false ] ]) {
   };
 
   for (const size of [ 2, 4 ]) {
+    const range = 2 ** (size * 8), half = range / 2;
     proto[`readUInt${size * 8}${suffix}`] = function (offset = 0) {
-      return readUInt(this, offset, size, little);
+      return readInt(this, offset, size, little, false);
     };
     proto[`readInt${size * 8}${suffix}`] = function (offset = 0) {
-      return readInt(this, offset, size, little);
+      return readInt(this, offset, size, little, true);
     };
     proto[`writeUInt${size * 8}${suffix}`] = function (value, offset = 0) {
-      return writeInt(this, value, offset, size, little, 0, 2 ** (size * 8) - 1);
+      return writeInt(this, value, offset, size, little, 0, range - 1);
     };
     proto[`writeInt${size * 8}${suffix}`] = function (value, offset = 0) {
-      return writeInt(this, value, offset, size, little, -(2 ** (size * 8 - 1)), 2 ** (size * 8 - 1) - 1);
+      return writeInt(this, value, offset, size, little, -half, half - 1);
     };
   }
 
   proto['readFloat' + suffix] = function (offset = 0) {
     checkBounds(this, offset, 4);
-    return view(this).getFloat32(offset, little);
+    return readFloatAt(this, offset, 4, little);
   };
   proto['readDouble' + suffix] = function (offset = 0) {
     checkBounds(this, offset, 8);
-    return view(this).getFloat64(offset, little);
+    return readFloatAt(this, offset, 8, little);
   };
   proto['writeFloat' + suffix] = function (value, offset = 0) {
     value = +value;
     checkBounds(this, offset, 4);
-    view(this).setFloat32(offset, value, little);
+    writeFloatAt(this, value, offset, 4, little);
     return offset + 4;
   };
   proto['writeDouble' + suffix] = function (value, offset = 0) {
     value = +value;
     checkBounds(this, offset, 8);
-    view(this).setFloat64(offset, value, little);
-    return offset + 8;
-  };
-
-  proto['readBigUInt64' + suffix] = function (offset = 0) {
-    checkBounds(this, offset, 8);
-    return view(this).getBigUint64(offset, little);
-  };
-  proto['readBigInt64' + suffix] = function (offset = 0) {
-    checkBounds(this, offset, 8);
-    return view(this).getBigInt64(offset, little);
-  };
-  proto['writeBigUInt64' + suffix] = function (value, offset = 0) {
-    checkInt(value, 0n, 0xffffffffffffffffn, this, offset, 8);
-    view(this).setBigUint64(offset, value, little);
-    return offset + 8;
-  };
-  proto['writeBigInt64' + suffix] = function (value, offset = 0) {
-    checkInt(value, -0x8000000000000000n, 0x7fffffffffffffffn, this, offset, 8);
-    view(this).setBigInt64(offset, value, little);
+    writeFloatAt(this, value, offset, 8, little);
     return offset + 8;
   };
 }
 
+const readBigUInt64 = little => function (offset = 0) {
+  checkBounds(this, offset, 8);
+  return view(this).getBigUint64(offset, little);
+};
+const writeBigUInt64 = little => function (value, offset = 0) {
+  checkInt(value, 0n, 0xffffffffffffffffn, this, offset, 8);
+  view(this).setBigUint64(offset, value, little);
+  return offset + 8;
+};
+const readBigInt64 = little => function (offset = 0) {
+  checkBounds(this, offset, 8);
+  return view(this).getBigInt64(offset, little);
+};
+const writeBigInt64 = little => function (value, offset = 0) {
+  checkInt(value, -0x8000000000000000n, 0x7fffffffffffffffn, this, offset, 8);
+  view(this).setBigInt64(offset, value, little);
+  return offset + 8;
+};
+// one statement each so programs without them have no BigInts, which slow arithmetic
+proto.readBigUInt64LE = /* @__PURE__ */ readBigUInt64(true);
+proto.readBigUInt64BE = /* @__PURE__ */ readBigUInt64(false);
+proto.readBigInt64LE = /* @__PURE__ */ readBigInt64(true);
+proto.readBigInt64BE = /* @__PURE__ */ readBigInt64(false);
+proto.writeBigUInt64LE = /* @__PURE__ */ writeBigUInt64(true);
+proto.writeBigUInt64BE = /* @__PURE__ */ writeBigUInt64(false);
+proto.writeBigInt64LE = /* @__PURE__ */ writeBigInt64(true);
+proto.writeBigInt64BE = /* @__PURE__ */ writeBigInt64(false);
+proto.readBigUint64LE = Buffer.prototype.readBigUInt64LE;
+proto.readBigUint64BE = Buffer.prototype.readBigUInt64BE;
+proto.writeBigUint64LE = Buffer.prototype.writeBigUInt64LE;
+proto.writeBigUint64BE = Buffer.prototype.writeBigUInt64BE;
+
 proto.readUInt8 = function (offset = 0) {
-  return readUInt(this, offset, 1, true);
+  return readInt(this, offset, 1, true, false);
 };
 proto.readInt8 = function (offset = 0) {
-  return readInt(this, offset, 1, true);
+  return readInt(this, offset, 1, true, true);
 };
 proto.writeUInt8 = function (value, offset = 0) {
   return writeInt(this, value, offset, 1, true, 0, 0xff);
@@ -624,6 +609,8 @@ proto.writeInt8 = function (value, offset = 0) {
 };
 
 // node's lowercase Uint aliases
+proto.readUint8 = Buffer.prototype.readUInt8;
+proto.writeUint8 = Buffer.prototype.writeUInt8;
 for (const name of Object.getOwnPropertyNames(proto)) {
   if (name.includes('UInt')) proto[name.replace('UInt', 'Uint')] = proto[name];
 }

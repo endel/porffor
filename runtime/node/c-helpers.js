@@ -177,27 +177,6 @@ static char *porf_node_slurp(FILE *f, size_t *len) {
   return buf;
 }
 
-static i32 porf_node_rm(const char *path, i32 recursive) {
-  struct stat st;
-  if (lstat(path, &st) != 0) return errno;
-  if (!S_ISDIR(st.st_mode)) return unlink(path) != 0 ? errno : 0;
-  if (!recursive) return EISDIR;
-
-  DIR *dir = opendir(path);
-  if (!dir) return errno;
-  struct dirent *e;
-  i32 err = 0;
-  while (!err && (e = readdir(dir))) {
-    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    char *child = malloc(strlen(path) + strlen(e->d_name) + 2);
-    sprintf(child, "%s/%s", path, e->d_name);
-    err = porf_node_rm(child, 1);
-    free(child);
-  }
-  closedir(dir);
-  return err ? err : rmdir(path) != 0 ? errno : 0;
-}
-
 // in the order of signalNames (internal/bytes.js)
 static const i32 porf_node_signals[] = {
   SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGKILL, SIGUSR1, SIGSEGV, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM,
@@ -270,7 +249,19 @@ static const porf_node_error porf_node_errors[] = {
   { ECANCELED, "ECANCELED", "operation canceled" },
   { EILSEQ, "EILSEQ", "illegal byte sequence" },
   { ENODATA, "ENODATA", "no data available" },
-  { EPROTO, "EPROTO", "protocol error" }
+  { EPROTO, "EPROTO", "protocol error" },
+#ifdef EFTYPE
+  { EFTYPE, "EFTYPE", "inappropriate file type or format" },
+#endif
+#ifdef ENONET
+  { ENONET, "ENONET", "machine is not on the network" },
+#endif
+#ifdef EREMOTEIO
+  { EREMOTEIO, "EREMOTEIO", "remote I/O error" },
+#endif
+#ifdef EUNATCH
+  { EUNATCH, "EUNATCH", "protocol driver not attached" },
+#endif
 };
 
 static const porf_node_error *porf_node_errinfo(i32 err) {

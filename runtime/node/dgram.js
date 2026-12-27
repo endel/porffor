@@ -4,10 +4,11 @@ import dns from './dns.js';
 import { nextTick } from './internal/loop.js';
 import {
   errInvalidArgType, errInvalidArgValue, errMissingArgs, errBufferOutOfBounds, errInvalidFdType, errSocketAlreadyBound, errSocketBadType,
-  errSocketBadBufferSize, errSocketBufferSize, errSocketDgramIsConnected, errSocketDgramNotConnected, errSocketDgramNotRunning, validatePort
+  errSocketBadBufferSize, errSocketBufferSize, errSocketDgramIsConnected, errSocketDgramNotConnected, errSocketDgramNotRunning, errIpBlocked, validatePort
 } from './internal/errors.js';
 import { validateFunction, validateNumber, validateObject, validateString, validateUint32 } from './internal/validators.js';
 import { isIP } from './internal/ip.js';
+import { validateBlockList } from './internal/blocklist.js';
 import * as uv from './internal/uv.js';
 
 const UNBOUND = 0, BINDING = 1, BOUND = 2;
@@ -34,10 +35,12 @@ export function Socket(type, listener) {
   this.type = options.type;
   this._family = options.type === 'udp4' ? 4 : 6;
   this._lookup = options.lookup ?? defaultLookup;
+  this._receiveBlockList = validateBlockList(options.receiveBlockList, 'options.receiveBlockList');
+  this._sendBlockList = validateBlockList(options.sendBlockList, 'options.sendBlockList');
   this._handle = uv.udpNew(uv.register((kind, status, data, rinfo) => {
     if (kind !== uv.RECV || !this._handle) return;
     if (status < 0) this.emit('error', uv.uvException(status, 'recvmsg'));
-      else this.emit('message', Object.setPrototypeOf(data, Buffer.prototype), rinfo);
+      else if (!this._receiveBlockList?.check(rinfo.address, rinfo.family)) this.emit('message', Object.setPrototypeOf(data, Buffer.prototype), rinfo);
   }));
   this._bindState = UNBOUND;
   this._connectState = DISCONNECTED;
@@ -71,6 +74,8 @@ const healthCheck = socket => {
 const lookup = (socket, address, callback) => {
   socket._lookup(address || (socket._family === 4 ? '127.0.0.1' : '::1'), socket._family, callback);
 };
+
+const sendBlocked = (socket, ip) => socket._sendBlockList?.check(ip, `ipv${isIP(ip)}`);
 
 const startReceiving = socket => {
   uv.udpRecvStart(socket._handle);
@@ -172,6 +177,7 @@ const connect = (socket, port, address, callback) => {
   if (callback) socket.once('connect', callback);
   lookup(socket, address, (err, ip) => {
     if (!socket._handle) return;
+    if (!err && sendBlocked(socket, ip)) err = errIpBlocked(ip);
     if (!err) {
       const status = isIP(ip) === socket._family ? uv.udpConnect(socket._handle, ip, port) : uv.EINVAL;
       if (status) err = uv.uvException(status, 'connect', address, port);
@@ -218,6 +224,7 @@ S.connectSync = function (port, address) {
   if (this._bindState === UNBOUND) this.bindSync();
     else if (this._bindState !== BOUND) throw errSocketAlreadyBound();
 
+  if (sendBlocked(this, address)) throw errIpBlocked(address);
   const err = isIP(address) === this._family ? uv.udpConnect(this._handle, address, port) : uv.EINVAL;
   if (err) throw uv.uvException(err, 'connect', address, port);
   this._connectState = CONNECTED;
@@ -328,6 +335,10 @@ const doSend = (socket, err, ip, list, address, port, callback) => {
     return;
   }
   if (!socket._handle) return;
+  if (ip && sendBlocked(socket, ip)) {
+    if (callback) nextTick(callback, errIpBlocked(ip));
+    return;
+  }
 
   const bytes = list.length === 1 ? list[0] : Buffer.concat(list);
   const id = uv.register((kind, status) => {

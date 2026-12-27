@@ -8,8 +8,8 @@ import { clearTimeout } from './timers.js';
 import { nextTick } from './internal/loop.js';
 import { adoptBytes } from './internal/bytes.js';
 import { isIP } from './internal/ip.js';
-import { codedError, errSocketClosed } from './internal/errors.js';
-import { validateOneOf } from './internal/validators.js';
+import { codedError, errSocketClosed, errInvalidArgValue } from './internal/errors.js';
+import { validateOneOf, validateFunction, validateInt32, validateString } from './internal/validators.js';
 
 Porffor.link`static openssl`;
 
@@ -17,6 +17,7 @@ Porffor.c`
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/pkcs12.h>
 
 typedef struct {
   SSL *ssl;
@@ -24,6 +25,10 @@ typedef struct {
   // a server's alpn protocols, in wire format
   unsigned char *alpn;
   unsigned int alpn_len;
+  // the handshake waits for a context from SNICallback
+  i32 sni;
+  // a client got a session it could resume
+  i32 session;
 } porf_tls;
 
 static char porf_tls_message[256], porf_tls_reason[128];
@@ -46,8 +51,29 @@ static inline void porf_tls_take_error(void) {
 
 static inline i32 porf_tls_alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen, void *arg) {
   porf_tls *t = SSL_get_app_data(ssl);
-  if (!t->alpn) return SSL_TLSEXT_ERR_NOACK;
+  // uWebSockets' connections have none
+  if (!t || !t->alpn) return SSL_TLSEXT_ERR_NOACK;
   return SSL_select_next_proto((unsigned char**)out, outlen, t->alpn, t->alpn_len, in, inlen) == OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+static inline porf_tls *porf_tls_new(SSL *ssl) {
+  porf_tls *t = calloc(1, sizeof(porf_tls));
+  t->ssl = ssl;
+  t->rbio = BIO_new(BIO_s_mem());
+  t->wbio = BIO_new(BIO_s_mem());
+  SSL_set_app_data(ssl, t);
+  SSL_set_bio(ssl, t->rbio, t->wbio);
+  return t;
+}
+
+static inline i32 porf_tls_cert_wait(SSL *ssl, void *arg) {
+  porf_tls *t = arg;
+  return t->sni && SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name) ? -1 : 1;
+}
+
+static inline i32 porf_tls_new_session(SSL *ssl, SSL_SESSION *session) {
+  ((porf_tls*)SSL_get_app_data(ssl))->session = !SSL_is_server(ssl);
+  return 0;
 }
 
 // openssl's default paths (SSL_CERT_FILE, SSL_CERT_DIR)
@@ -91,6 +117,15 @@ ${reason} = porf_bstr_of(porf_tls_reason, strlen(porf_tls_reason));`;
   return err;
 };
 
+// a failed https handshake's, whose peer may just have left
+export const _handshakeError = () => {
+  let queued = 0;
+  Porffor.c`${queued} = ERR_peek_error() != 0;`;
+  if (queued === 0) return codedError(Error, 'ECONNRESET', 'socket hang up');
+  Porffor.c`porf_tls_take_error();`;
+  return sslError();
+};
+
 const toBuffer = (p, n) => Object.setPrototypeOf(adoptBytes(p, n), Buffer.prototype);
 
 const pemOf = x => typeof x === 'string' ? Buffer.from(x) : x;
@@ -108,84 +143,183 @@ const ctxNew = () => {
   SSL_CTX *c = SSL_CTX_new(TLS_method());
   SSL_CTX_set_mode(c, SSL_MODE_RELEASE_BUFFERS);
   SSL_CTX_set_alpn_select_cb(c, porf_tls_alpn_select, NULL);
-  SSL_CTX_set_session_id_context(c, (const unsigned char*)"porffor", 7);
+  SSL_CTX_set_session_cache_mode(c, SSL_SESS_CACHE_BOTH | SSL_SESS_CACHE_NO_INTERNAL);
+  SSL_CTX_sess_set_new_cb(c, porf_tls_new_session);
   ${ctx} = (f64)(u64)c;
 }`;
   return ctx;
 };
 
-const ctxVersions = (ctx, server, min, max, secureOptions) => {
+const ctxOptions = (ctx, min, max, secureOptions, serverOrder, sessionTimeout, partialChain) => {
   Porffor.c`{
   SSL_CTX *c = (SSL_CTX*)(u64)porf_jv_val(${ctx});
   SSL_CTX_set_min_proto_version(c, (i32)porf_jv_val(${min}));
   SSL_CTX_set_max_proto_version(c, (i32)porf_jv_val(${max}));
-  SSL_CTX_set_options(c, SSL_OP_NO_COMPRESSION | (u64)porf_jv_val(${secureOptions}) | (porf_jv_val(${server}) ? SSL_OP_CIPHER_SERVER_PREFERENCE : 0));
+  SSL_CTX_set_options(c, SSL_OP_NO_COMPRESSION | (u64)porf_jv_val(${secureOptions}) | (porf_jv_val(${serverOrder}) ? SSL_OP_CIPHER_SERVER_PREFERENCE : 0));
+  SSL_CTX_set_timeout(c, (long)porf_jv_val(${sessionTimeout}));
+  if (porf_jv_val(${partialChain})) X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(c), X509_V_FLAG_PARTIAL_CHAIN);
 }`;
 };
 
-// shared by contexts without their own ca
-const ctxUseRoots = ctx => {
+// contexts without their own ca share a store
+const ctxUseRoots = (ctx, shared) => {
   Porffor.c`{
-  if (!porf_tls_roots) porf_tls_load_roots(porf_tls_roots = X509_STORE_new(), 1, 1);
-  X509_STORE_up_ref(porf_tls_roots);
-  SSL_CTX_set_cert_store((SSL_CTX*)(u64)porf_jv_val(${ctx}), porf_tls_roots);
+  SSL_CTX *c = (SSL_CTX*)(u64)porf_jv_val(${ctx});
+  if (porf_jv_val(${shared})) {
+    if (!porf_tls_roots) porf_tls_load_roots(porf_tls_roots = X509_STORE_new(), 1, 1);
+    X509_STORE_up_ref(porf_tls_roots);
+    SSL_CTX_set_cert_store(c, porf_tls_roots);
+  } else porf_tls_load_roots(SSL_CTX_get_cert_store(c), 1, 1);
 }`;
 };
 
-// which: 0 trusted cas, 1 the certificate then its chain, 2 the private key, 3 the cipher list, 4 tls 1.3 cipher suites
+const CIPHERS = 0, CIPHER_SUITES = 1, GROUPS = 2, SIGALGS = 3, SESSION_ID_CONTEXT = 4;
+
+const ctxSetText = (ctx, which, value) => {
+  let ok = 1;
+  Porffor.c`{
+  SSL_CTX *c = (SSL_CTX*)(u64)porf_jv_val(${ctx});
+  size_t len;
+  char *s = porf_node_bytes(${value}, &len);
+  switch ((i32)porf_jv_val(${which})) {
+    case 0: ${ok} = SSL_CTX_set_cipher_list(c, s); break;
+    case 1: ${ok} = SSL_CTX_set_ciphersuites(c, s); break;
+    case 2: ${ok} = SSL_CTX_set1_groups_list(c, s); break;
+    case 3: ${ok} = SSL_CTX_set1_sigalgs_list(c, s); break;
+    case 4: ${ok} = SSL_CTX_set_session_id_context(c, (const unsigned char*)s, (unsigned int)len); break;
+  }
+  free(s);
+  if (${ok} != 1) porf_tls_take_error();
+}`;
+  if (ok !== 1) throw sslError();
+};
+
+// CERT: the certificate then its chain, PFX: those, its cas and the private key
+const CA = 0, CERT = 1, KEY = 2, CRL = 3, DHPARAM = 4, PFX = 5;
+
 const ctxSet = (ctx, which, value, passphrase) => {
   let ok = 1;
   Porffor.c`{
   SSL_CTX *c = (SSL_CTX*)(u64)porf_jv_val(${ctx});
-  const i32 w = (i32)porf_jv_val(${which});
-  if (w >= 3) {
-    char *s = porf_node_bytes(${value}, NULL);
-    ${ok} = w == 3 ? SSL_CTX_set_cipher_list(c, s) : SSL_CTX_set_ciphersuites(c, s);
-    free(s);
-  } else {
-    BIO *b = BIO_new_mem_buf(porf_node_u8(${value}), (i32)*(u32*)(MEM + porf_jv_ptr(${value})));
-    X509 *cert;
-    if (w == 0) {
+  X509_STORE *store = SSL_CTX_get_cert_store(c);
+  BIO *b = BIO_new_mem_buf(porf_node_u8(${value}), (i32)*(u32*)(MEM + porf_jv_ptr(${value})));
+  char *pass = porf_jv_type(${passphrase}) == 0 ? NULL : porf_node_bytes(${passphrase}, NULL);
+  X509 *cert = NULL;
+  EVP_PKEY *key = NULL;
+  switch ((i32)porf_jv_val(${which})) {
+    case 0:
       while ((cert = PEM_read_bio_X509_AUX(b, NULL, NULL, NULL))) {
-        X509_STORE_add_cert(SSL_CTX_get_cert_store(c), cert);
+        X509_STORE_add_cert(store, cert);
         SSL_CTX_add_client_CA(c, cert);
         X509_free(cert);
       }
       ERR_clear_error();
-    } else if (w == 1) {
+      break;
+    case 1:
       cert = PEM_read_bio_X509_AUX(b, NULL, NULL, NULL);
       ${ok} = cert && SSL_CTX_use_certificate(c, cert) == 1;
       X509_free(cert);
       while (${ok} && (cert = PEM_read_bio_X509(b, NULL, NULL, NULL))) SSL_CTX_add0_chain_cert(c, cert);
       if (${ok}) ERR_clear_error();
-    } else {
-      char *pass = porf_jv_type(${passphrase}) == 0 ? NULL : porf_node_bytes(${passphrase}, NULL);
-      EVP_PKEY *k = PEM_read_bio_PrivateKey(b, NULL, NULL, pass ? pass : (char*)"");
-      ${ok} = k && SSL_CTX_use_PrivateKey(c, k) == 1;
-      EVP_PKEY_free(k);
-      free(pass);
+      break;
+    case 2:
+      key = PEM_read_bio_PrivateKey(b, NULL, NULL, pass ? pass : (char*)"");
+      ${ok} = key && SSL_CTX_use_PrivateKey(c, key) == 1;
+      break;
+    case 3: {
+      X509_CRL *crl = PEM_read_bio_X509_CRL(b, NULL, NULL, NULL);
+      ${ok} = crl && X509_STORE_add_crl(store, crl) == 1;
+      X509_CRL_free(crl);
+      X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(c), X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
+      break;
     }
-    BIO_free(b);
+    case 4:
+      key = PEM_read_bio_Parameters(b, NULL);
+      ${ok} = key && SSL_CTX_set0_tmp_dh_pkey(c, key) == 1;
+      if (${ok}) key = NULL;
+      break;
+    case 5: {
+      PKCS12 *p12 = d2i_PKCS12_bio(b, NULL);
+      STACK_OF(X509) *cas = NULL;
+      ${ok} = p12 && PKCS12_parse(p12, pass ? pass : "", &key, &cert, &cas) == 1 && SSL_CTX_use_cert_and_key(c, cert, key, cas, 1) == 1;
+      for (i32 i = 0; ${ok} && i < sk_X509_num(cas); i++) {
+        X509_STORE_add_cert(store, sk_X509_value(cas, i));
+        SSL_CTX_add_client_CA(c, sk_X509_value(cas, i));
+      }
+      X509_free(cert);
+      sk_X509_pop_free(cas, X509_free);
+      PKCS12_free(p12);
+      break;
+    }
   }
+  EVP_PKEY_free(key);
+  free(pass);
+  BIO_free(b);
   if (${ok} != 1) porf_tls_take_error();
 }`;
   if (ok !== 1) throw sslError();
+};
+
+const ctxDhAuto = ctx => {
+  Porffor.c`SSL_CTX_set_dh_auto((SSL_CTX*)(u64)porf_jv_val(${ctx}), 1);`;
 };
 
 const ctxFree = ctx => {
   Porffor.c`SSL_CTX_free((SSL_CTX*)(u64)porf_jv_val(${ctx}));`;
 };
 
+const unsupportedOptions = [
+  'ALPNCallback', 'clientCertEngine', 'enableTrace', 'minDHSize', 'privateKeyEngine', 'privateKeyIdentifier', 'pskCallback', 'pskIdentityHint', 'requestOCSP', 'ticketKeys'
+];
+
+const checkSupported = options => {
+  for (const name of unsupportedOptions) if (options[name]) throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', `porffor: the tls option ${name} is not supported`);
+};
+
+// [ min, max ] of an openssl method name
+const protocolVersions = method => {
+  const name = /^(TLS|SSLv23|TLSv1|TLSv1_1|TLSv1_2)(?:_server|_client)?_method$/.exec(method)?.[1];
+  if (!name) throw codedError(TypeError, 'ERR_TLS_INVALID_PROTOCOL_METHOD', /^SSLv[23]_/.test(method) ? `${method.slice(0, 5)} methods disabled` : `Unknown method: ${method}`);
+  if (name === 'TLS') return [ 'TLSv1', 'TLSv1.3' ];
+  if (name === 'SSLv23') return [ 'TLSv1', 'TLSv1.2' ];
+  const version = name.replace('_', '.');
+  return [ version, version ];
+};
+
+const arrayOf = value => value ? [].concat(value) : [];
+
 // a tls context's or uWebSockets https app's SSL_CTX set up for the options
 export const _configureContext = (ctx, options, server) => {
-  ctxVersions(ctx, server ? 1 : 0, versionOf(options.minVersion ?? 'TLSv1.2', 'minimum'), versionOf(options.maxVersion ?? 'TLSv1.3', 'maximum'), options.secureOptions ?? 0);
-  if (options.ca) for (const ca of [].concat(options.ca)) ctxSet(ctx, 0, pemOf(ca));
-    else ctxUseRoots(ctx);
-  for (const cert of options.cert ? [].concat(options.cert) : []) ctxSet(ctx, 1, pemOf(cert));
-  for (const key of options.key ? [].concat(options.key) : []) ctxSet(ctx, 2, pemOf(key.pem ?? key), key.passphrase ?? options.passphrase);
-  const list = (options.ciphers ?? constants.defaultCipherList).split(':');
-  ctxSet(ctx, 3, list.filter(x => !x.startsWith('TLS_')).join(':'));
-  if (list.some(x => x.startsWith('TLS_'))) ctxSet(ctx, 4, list.filter(x => x.startsWith('TLS_')).join(':'));
+  checkSupported(options);
+  let { minVersion, maxVersion, ecdhCurve = 'auto', sigalgs, dhparam, sessionTimeout = 300 } = options;
+  if (options.secureProtocol) {
+    if (minVersion || maxVersion) throw codedError(TypeError, 'ERR_TLS_PROTOCOL_VERSION_CONFLICT', `TLS protocol version ${JSON.stringify(minVersion || maxVersion)} conflicts with secureProtocol ${JSON.stringify(options.secureProtocol)}`);
+    [ minVersion, maxVersion ] = protocolVersions(options.secureProtocol);
+  }
+  validateInt32(sessionTimeout, 'options.sessionTimeout', 0);
+  ctxOptions(ctx, versionOf(minVersion ?? 'TLSv1.2', 'minimum'), versionOf(maxVersion ?? 'TLSv1.3', 'maximum'), options.secureOptions ?? 0, options.honorCipherOrder ?? server,
+    sessionTimeout, options.allowPartialTrustChain);
+  ctxSetText(ctx, SESSION_ID_CONTEXT, options.sessionIdContext ?? 'porffor');
+
+  if (options.ca) for (const ca of arrayOf(options.ca)) ctxSet(ctx, CA, pemOf(ca));
+    else ctxUseRoots(ctx, !options.crl && !options.pfx);
+  for (const cert of arrayOf(options.cert)) ctxSet(ctx, CERT, pemOf(cert));
+  for (const key of arrayOf(options.key)) ctxSet(ctx, KEY, pemOf(key.pem ?? key), key.passphrase ?? options.passphrase);
+  for (const pfx of arrayOf(options.pfx)) ctxSet(ctx, PFX, pemOf(pfx.buf ?? pfx), pfx.passphrase ?? options.passphrase);
+  for (const crl of arrayOf(options.crl)) ctxSet(ctx, CRL, pemOf(crl));
+
+  const ciphers = (options.ciphers ?? constants.defaultCipherList).split(':');
+  ctxSetText(ctx, CIPHERS, ciphers.filter(x => !x.startsWith('TLS_')).join(':'));
+  if (ciphers.some(x => x.startsWith('TLS_'))) ctxSetText(ctx, CIPHER_SUITES, ciphers.filter(x => x.startsWith('TLS_')).join(':'));
+  validateString(ecdhCurve, 'options.ecdhCurve');
+  if (ecdhCurve !== 'auto') ctxSetText(ctx, GROUPS, ecdhCurve);
+  if (sigalgs != null) {
+    validateString(sigalgs, 'options.sigalgs');
+    if (sigalgs === '') throw errInvalidArgValue('options.sigalgs', sigalgs);
+    ctxSetText(ctx, SIGALGS, sigalgs);
+  }
+  if (dhparam === 'auto') ctxDhAuto(ctx);
+    else if (dhparam) ctxSet(ctx, DHPARAM, pemOf(dhparam));
 };
 
 const contextOf = (options, server) => {
@@ -199,19 +333,26 @@ const contextOf = (options, server) => {
   return ctx;
 };
 
+// connections keep references of their own
+const secureContexts = new FinalizationRegistry(ctxFree);
+
+class SecureContext {
+  constructor(options) {
+    this.context = contextOf(options, false);
+    secureContexts.register(this, this.context);
+  }
+}
+
+export const createSecureContext = (options = {}) => new SecureContext(options);
+
 // [ length-prefixed ] protocol names, the wire format
 const alpnWire = protocols => Buffer.concat(protocols.map(x => Buffer.concat([ Buffer.from([ Buffer.byteLength(x) ]), Buffer.from(x) ])));
 
 // a connection over a context (which it keeps a reference to); clients send servername and alpn, servers select from their alpn
-const connNew = (ctx, server, requestCert, rejectUnauthorized, servername, alpn) => {
+const connNew = (ctx, server, requestCert, rejectUnauthorized, servername, alpn, sni) => {
   let conn = 0;
   Porffor.c`{
-  porf_tls *t = calloc(1, sizeof(porf_tls));
-  t->ssl = SSL_new((SSL_CTX*)(u64)porf_jv_val(${ctx}));
-  SSL_set_app_data(t->ssl, t);
-  t->rbio = BIO_new(BIO_s_mem());
-  t->wbio = BIO_new(BIO_s_mem());
-  SSL_set_bio(t->ssl, t->rbio, t->wbio);
+  porf_tls *t = porf_tls_new(SSL_new((SSL_CTX*)(u64)porf_jv_val(${ctx})));
   // clients always verify, servers only when asked to
   const i32 mode = !porf_jv_val(${server}) ? SSL_VERIFY_PEER : porf_jv_val(${requestCert}) ? SSL_VERIFY_PEER | (porf_jv_val(${rejectUnauthorized}) ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0) : SSL_VERIFY_NONE;
   SSL_set_verify(t->ssl, mode, porf_tls_verify);
@@ -229,9 +370,26 @@ const connNew = (ctx, server, requestCert, rejectUnauthorized, servername, alpn)
       t->alpn_len = len;
     } else SSL_set_alpn_protos(t->ssl, (const unsigned char*)porf_node_u8(${alpn}), len);
   }
+  if (porf_jv_val(${sni})) {
+    t->sni = 1;
+    SSL_set_cert_cb(t->ssl, porf_tls_cert_wait, t);
+  }
   ${conn} = (f64)(u64)t;
 }`;
   return conn;
+};
+
+// a connection over an existing SSL
+const connAdopt = ssl => {
+  let conn = 0;
+  Porffor.c`${conn} = (f64)(u64)porf_tls_new((SSL*)(u64)porf_jv_val(${ssl}));`;
+  return conn;
+};
+
+const connSsl = conn => {
+  let ssl = 0;
+  Porffor.c`${ssl} = (f64)(u64)((porf_tls*)(u64)porf_jv_val(${conn}))->ssl;`;
+  return ssl;
 };
 
 const connFree = conn => {
@@ -247,7 +405,7 @@ const connFeed = (conn, data) => {
   Porffor.c`BIO_write(((porf_tls*)(u64)porf_jv_val(${conn}))->rbio, porf_node_u8(${data}), (i32)*(u32*)(MEM + porf_jv_ptr(${data})));`;
 };
 
-// 1 done, 0 needs more data, -1 failed
+// 1 done, 0 needs more data, 2 waits for SNICallback, -1 failed
 const connHandshake = conn => {
   let status = 0;
   Porffor.c`{
@@ -257,13 +415,40 @@ const connHandshake = conn => {
   if (r == 1) ${status} = 1;
   else {
     const i32 e = SSL_get_error(ssl, r);
-    if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) {
+    if (e == SSL_ERROR_WANT_X509_LOOKUP) ${status} = 2;
+    else if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) {
       ${status} = -1;
       porf_tls_take_error();
     }
   }
 }`;
   return status;
+};
+
+// whether a session came since the last call
+const connNewSession = conn => {
+  let got = 0;
+  Porffor.c`{
+  porf_tls *t = (porf_tls*)(u64)porf_jv_val(${conn});
+  ${got} = t->session;
+  t->session = 0;
+}`;
+  return got !== 0;
+};
+
+const connSniDone = conn => {
+  Porffor.c`((porf_tls*)(u64)porf_jv_val(${conn}))->sni = 0;`;
+};
+
+// SNICallback's context, with its cas
+const sslUseContext = (ssl, ctx) => {
+  Porffor.c`{
+  SSL *s = (SSL*)(u64)porf_jv_val(${ssl});
+  SSL_CTX *c = (SSL_CTX*)(u64)porf_jv_val(${ctx});
+  SSL_set_SSL_CTX(s, c);
+  SSL_set1_verify_cert_store(s, SSL_CTX_get_cert_store(c));
+  SSL_set_client_CA_list(s, SSL_dup_CA_list(SSL_CTX_get_client_CA_list(c)));
+}`;
 };
 
 // a record of plaintext, else 0 for more later, 1 when the peer closed, -1 failed
@@ -326,18 +511,19 @@ const connShutdown = conn => {
 };
 
 // the verify error code, 0 when verified: a peer without a certificate isn't
-const connVerify = conn => {
+const sslVerify = ssl => {
   let code = 0;
   Porffor.c`{
-  SSL *ssl = ((porf_tls*)(u64)porf_jv_val(${conn}))->ssl;
-  X509 *peer = SSL_get1_peer_certificate(ssl);
-  ${code} = peer ? SSL_get_verify_result(ssl) : X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT;
+  SSL *s = (SSL*)(u64)porf_jv_val(${ssl});
+  X509 *peer = SSL_get1_peer_certificate(s);
+  ${code} = peer ? SSL_get_verify_result(s) : X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT;
   X509_free(peer);
 }`;
   return code;
 };
 
-const verifyError = code => {
+const verifyError = ssl => {
+  const code = sslVerify(ssl);
   if (code === 0) return null;
   let message;
   Porffor.c`{
@@ -347,35 +533,36 @@ const verifyError = code => {
   return codedError(Error, verifyCodes[code] ?? 'UNSPECIFIED', message);
 };
 
-// 0 alpn, 1 protocol, 2 cipher name, 3 cipher standard name, 4 cipher version; null when none
-const connInfo = (conn, which) => {
+// 0 alpn, 1 protocol, 2 cipher name, 3 cipher standard name, 4 cipher version, 5 servername; null when none
+const sslInfo = (ssl, which) => {
   let out = null;
   Porffor.c`{
-  SSL *ssl = ((porf_tls*)(u64)porf_jv_val(${conn}))->ssl;
-  const SSL_CIPHER *c = SSL_get_current_cipher(ssl);
-  const char *s = NULL;
+  SSL *s = (SSL*)(u64)porf_jv_val(${ssl});
+  const SSL_CIPHER *c = SSL_get_current_cipher(s);
+  const char *text = NULL;
   const unsigned char *alpn;
   unsigned int len = 0;
   switch ((i32)porf_jv_val(${which})) {
     case 0:
-      SSL_get0_alpn_selected(ssl, &alpn, &len);
+      SSL_get0_alpn_selected(s, &alpn, &len);
       if (len) ${out} = porf_bstr_of((const char*)alpn, len);
       break;
-    case 1: s = SSL_get_version(ssl); break;
-    case 2: s = c ? SSL_CIPHER_get_name(c) : NULL; break;
-    case 3: s = c ? SSL_CIPHER_standard_name(c) : NULL; break;
-    case 4: s = c ? SSL_CIPHER_get_version(c) : NULL; break;
+    case 1: text = SSL_get_version(s); break;
+    case 2: text = c ? SSL_CIPHER_get_name(c) : NULL; break;
+    case 3: text = c ? SSL_CIPHER_standard_name(c) : NULL; break;
+    case 4: text = c ? SSL_CIPHER_get_version(c) : NULL; break;
+    case 5: text = SSL_get_servername(s, TLSEXT_NAMETYPE_host_name); break;
   }
-  if (s) ${out} = porf_bstr_of(s, strlen(s));
+  if (text) ${out} = porf_bstr_of(text, strlen(text));
 }`;
   return out;
 };
 
 // the peer's certificate as der, null when it sent none
-const connPeerCert = conn => {
+const sslPeerCert = ssl => {
   let p = 0, n = 0;
   Porffor.c`{
-  X509 *peer = SSL_get1_peer_certificate(((porf_tls*)(u64)porf_jv_val(${conn}))->ssl);
+  X509 *peer = SSL_get1_peer_certificate((SSL*)(u64)porf_jv_val(${ssl}));
   unsigned char *der = NULL;
   const i32 len = peer ? i2d_X509(peer, &der) : 0;
   if (len > 0) {
@@ -386,6 +573,39 @@ const connPeerCert = conn => {
   X509_free(peer);
 }`;
   return n > 0 ? toBuffer(p, n) : null;
+};
+
+// undefined without a session
+const sslSession = ssl => {
+  let p = 0, n = 0;
+  Porffor.c`{
+  SSL_SESSION *session = SSL_get_session((SSL*)(u64)porf_jv_val(${ssl}));
+  const i32 len = session ? i2d_SSL_SESSION(session, NULL) : 0;
+  if (len > 0) {
+    unsigned char *der = malloc(len);
+    ${p} = (f64)(u64)der;
+    ${n} = i2d_SSL_SESSION(session, &der);
+  }
+}`;
+  return n > 0 ? toBuffer(p, n) : undefined;
+};
+
+const sslSetSession = (ssl, der) => {
+  let ok = 0;
+  Porffor.c`{
+  const unsigned char *data = (const unsigned char*)porf_node_u8(${der});
+  SSL_SESSION *session = d2i_SSL_SESSION(NULL, &data, (long)*(u32*)(MEM + porf_jv_ptr(${der})));
+  ${ok} = session && SSL_set_session((SSL*)(u64)porf_jv_val(${ssl}), session) == 1;
+  SSL_SESSION_free(session);
+  if (!${ok}) porf_tls_take_error();
+}`;
+  if (!ok) throw sslError();
+};
+
+const sslSessionReused = ssl => {
+  let reused = 0;
+  Porffor.c`${reused} = SSL_session_reused((SSL*)(u64)porf_jv_val(${ssl}));`;
+  return reused !== 0;
 };
 
 // a name's "key=value" lines as node's object of them, repeated keys as arrays
@@ -432,12 +652,20 @@ export function TLSSocket(socket, options) {
   this.server = options.server ?? null;
   this._tlsOptions = options;
   this._secureEstablished = false;
+  this._selecting = false;
   this._pendingWrite = null;
 
-  const ctx = options.context ?? contextOf(options, server);
-  this._conn = connNew(ctx, server ? 1 : 0, options.requestCert ? 1 : 0, options.rejectUnauthorized ? 1 : 0, server ? undefined : options.servername || undefined,
-    options.ALPNProtocols ? alpnWire(options.ALPNProtocols) : undefined);
-  if (!options.context) ctxFree(ctx);
+  if (options.ssl) this._conn = connAdopt(options.ssl);
+  else {
+    const given = options.context ?? options.secureContext?.context;
+    const ctx = given ?? contextOf(options, server);
+    this._conn = connNew(ctx, server ? 1 : 0, options.requestCert ? 1 : 0, options.rejectUnauthorized ? 1 : 0, server ? undefined : options.servername || undefined,
+      options.ALPNProtocols ? alpnWire(options.ALPNProtocols) : undefined, options.SNICallback ? 1 : 0);
+    if (given === undefined) ctxFree(ctx);
+      else checkSupported(options);
+  }
+  this._ssl = connSsl(this._conn);
+  if (options.session) this.setSession(options.session);
   // node's server sockets always have an error listener, so their errors never go uncaught
   if (server) this.on('error', () => {});
 
@@ -467,10 +695,11 @@ T._cycle = function () {
     // alerts go out before the error
     this._flushCipher();
     if (status < 0) return this._onError(sslError());
+    if (status === 2) return this._selectContext();
     if (status === 0) return;
     this._secureEstablished = true;
     this.secureConnecting = false;
-    this.alpnProtocol = connInfo(this._conn, 0) ?? false;
+    this.alpnProtocol = sslInfo(this._ssl, 0) ?? false;
     if (this._tlsOptions.isServer) onServerSecure(this);
       else onClientSecure(this);
     if (!this._conn) return;
@@ -479,6 +708,17 @@ T._cycle = function () {
     if (pending) this._write(...pending);
   }
   this._readPlain();
+};
+
+T._selectContext = function () {
+  if (this._selecting) return;
+  this._selecting = true;
+  _callSni(this, this._tlsOptions.SNICallback, err => {
+    if (!this._conn) return;
+    if (err) return this._onError(err);
+    connSniDone(this._conn);
+    this._cycle();
+  });
 };
 
 T._onError = function (err) {
@@ -509,6 +749,7 @@ T._readPlain = function () {
   while (this._conn) {
     const data = connRead(this._conn);
     this._flushCipher();
+    if ((data === 0 || data === 1) && connNewSession(this._conn)) this.emit('session', this.getSession());
     if (data === 0) return;
     if (data === 1) {
       this.push(null);
@@ -570,25 +811,41 @@ T._destroy = function (err, callback) {
   this._pendingWrite = null;
   clearTimeout(this._timer);
   if (this._conn) connFree(this._conn);
-  this._conn = 0;
+  this._conn = this._ssl = 0;
   callback(err);
   this._parent.destroy();
   nextTick(() => this.emit('close', !!err));
 };
 
 T.getPeerCertificate = function () {
-  if (!this._conn) return null;
-  const der = connPeerCert(this._conn);
+  if (!this._ssl) return null;
+  const der = sslPeerCert(this._ssl);
   return der ? peerCertificate(der) : {};
 };
 
+T.getSession = function () {
+  return this._ssl ? sslSession(this._ssl) : undefined;
+};
+
+T.setSession = function (session) {
+  sslSetSession(this._ssl, typeof session === 'string' ? Buffer.from(session, 'latin1') : session);
+};
+
+T.isSessionReused = function () {
+  return this._ssl ? sslSessionReused(this._ssl) : false;
+};
+
+T._getServername = function () {
+  return this._ssl ? sslInfo(this._ssl, 5) : null;
+};
+
 T.getProtocol = function () {
-  return this._conn ? connInfo(this._conn, 1) : null;
+  return this._ssl ? sslInfo(this._ssl, 1) : null;
 };
 
 T.getCipher = function () {
-  if (!this._conn) return undefined;
-  return { name: connInfo(this._conn, 2), standardName: connInfo(this._conn, 3), version: connInfo(this._conn, 4) };
+  if (!this._ssl) return undefined;
+  return { name: sslInfo(this._ssl, 2), standardName: sslInfo(this._ssl, 3), version: sslInfo(this._ssl, 4) };
 };
 
 for (const name of [ 'setNoDelay', 'setKeepAlive', 'ref', 'unref' ]) {
@@ -606,12 +863,21 @@ for (const name of [ 'remoteAddress', 'remoteFamily', 'remotePort', 'localAddres
   Object.defineProperty(T, name, { get() { return this._parent[name]; }, configurable: true });
 }
 
+// an https connection's ssl over its raw socket
+export const _adopt = (raw, ssl, from) => {
+  const socket = new TLSSocket(raw, { isServer: true, server: from.server, ssl });
+  socket._secureEstablished = true;
+  socket.secureConnecting = false;
+  for (const name of [ 'authorized', 'authorizationError', 'alpnProtocol', 'servername' ]) socket[name] = from[name];
+  return socket;
+};
+
 function onClientSecure(socket) {
   const options = socket._tlsOptions;
-  let err = verifyError(connVerify(socket._conn));
+  let err = verifyError(socket._ssl);
   if (!err) {
     const hostname = options.servername || options.host || 'localhost';
-    err = options.checkServerIdentity ? options.checkServerIdentity(hostname, socket.getPeerCertificate()) : checkIdentity(hostname, connPeerCert(socket._conn));
+    err = options.checkServerIdentity ? options.checkServerIdentity(hostname, socket.getPeerCertificate()) : checkIdentity(hostname, sslPeerCert(socket._ssl));
   }
   if (err) {
     socket.authorizationError = err.code || err.message;
@@ -621,14 +887,30 @@ function onClientSecure(socket) {
   socket.emit('secureConnect');
 }
 
+// SNICallback's context onto the socket's ssl, then done(err)
+export const _callSni = (socket, callback, done) => {
+  callback.call(socket, socket._getServername(), (err, secureContext) => {
+    if (!err && secureContext) {
+      if (!(secureContext instanceof SecureContext)) err = codedError(TypeError, 'ERR_TLS_INVALID_CONTEXT', 'Invalid SNI context');
+        else if (socket._ssl) sslUseContext(socket._ssl, secureContext.context);
+    }
+    done(err);
+  });
+};
+
+// a server's view of its client's certificate
+export const _authorize = socket => {
+  const err = verifyError(socket._ssl);
+  if (err) socket.authorizationError = err.code;
+    else socket.authorized = true;
+};
+
 function onServerSecure(socket) {
   socket.setTimeout(0, onHandshakeTimeout);
+  socket.servername = socket._getServername() ?? false;
   if (socket._tlsOptions.requestCert) {
-    const err = verifyError(connVerify(socket._conn));
-    if (err) {
-      socket.authorizationError = err.code;
-      if (socket._tlsOptions.rejectUnauthorized) return socket.destroy();
-    } else socket.authorized = true;
+    _authorize(socket);
+    if (!socket.authorized && socket._tlsOptions.rejectUnauthorized) return socket.destroy();
   }
   socket.emit('secure');
   socket.server.emit('secureConnection', socket);
@@ -644,7 +926,7 @@ export const connect = (...args) => {
   let options = typeof args[0] === 'object' ? { ...args[0] } : { port: args[0], ...(typeof args[1] === 'string' ? { host: args[1], ...args[2] } : args[1]) };
   options = { rejectUnauthorized: process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', ...options, isServer: false };
   options.rejectUnauthorized = options.rejectUnauthorized !== false;
-  const socket = options.socket ?? net.connect(options.path ? { path: options.path } : { ...options, host: options.host ?? 'localhost' });
+  const socket = options.socket ?? net.connect(options.path ? { path: options.path } : { ...options, onread: undefined, host: options.host ?? 'localhost' });
   const tlsSocket = new TLSSocket(socket, options);
   if (callback) tlsSocket.once('secureConnect', callback);
   if (options.timeout) tlsSocket.setTimeout(options.timeout);
@@ -654,7 +936,8 @@ export const connect = (...args) => {
 
 function tlsConnectionListener(rawSocket) {
   const socket = new TLSSocket(rawSocket, {
-    isServer: true, server: this, context: this._context, requestCert: this.requestCert, rejectUnauthorized: this.rejectUnauthorized, ALPNProtocols: this.ALPNProtocols
+    isServer: true, server: this, context: this._context, requestCert: this.requestCert, rejectUnauthorized: this.rejectUnauthorized, ALPNProtocols: this.ALPNProtocols,
+    SNICallback: this._options.SNICallback
   });
   socket.setTimeout(this._handshakeTimeout, onHandshakeTimeout);
 }
@@ -666,6 +949,7 @@ export function Server(options, listener) {
     options = {};
   }
   options ??= {};
+  if (options.SNICallback) validateFunction(options.SNICallback, 'options.SNICallback');
   net.Server.call(this, options, tlsConnectionListener);
   this._options = options;
   this._context = contextOf(options, true);
@@ -735,18 +1019,22 @@ const caCertificates = (useSystem, useExtra) => {
   return list.split(/\n(?=-----BEGIN)/).filter(Boolean).map(pem => pem.trimEnd());
 };
 
-// no bundled store
-export const rootCertificates = Object.freeze(caCertificates(1, 0));
+// reading the system store takes milliseconds
+let roots;
+const loadRoots = () => roots ??= Object.freeze(caCertificates(1, 0));
+
+export const rootCertificates = /* @__PURE__ */ loadRoots();
 
 export const getCACertificates = (type = 'default') => {
   validateOneOf(type, 'type', [ 'default', 'system', 'bundled', 'extra' ]);
-  if (type === 'bundled') return rootCertificates;
+  if (type === 'bundled') return loadRoots();
   return caCertificates(type !== 'extra' ? 1 : 0, type !== 'system' ? 1 : 0);
 };
 
 export const DEFAULT_ECDH_CURVE = 'auto', DEFAULT_MIN_VERSION = 'TLSv1.2', DEFAULT_MAX_VERSION = 'TLSv1.3', DEFAULT_CIPHERS = constants.defaultCipherList;
 
 export default {
-  TLSSocket, Server, connect, createServer, checkServerIdentity, getCiphers, getCACertificates, rootCertificates, DEFAULT_ECDH_CURVE, DEFAULT_MIN_VERSION,
-  DEFAULT_MAX_VERSION, DEFAULT_CIPHERS
+  TLSSocket, Server, connect, createServer, createSecureContext, checkServerIdentity, getCiphers, getCACertificates, DEFAULT_ECDH_CURVE, DEFAULT_MIN_VERSION,
+  DEFAULT_MAX_VERSION, DEFAULT_CIPHERS,
+  get rootCertificates() { return loadRoots(); }
 };

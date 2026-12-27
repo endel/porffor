@@ -1,8 +1,10 @@
 import process from './process.js';
 import assert from './assert.js';
 import { inspect } from './util.js';
-import { setTimeout, clearTimeout } from './timers.js';
+import { setTimeout, clearTimeout, setImmediate } from './timers.js';
 import { AbortController } from './internal/event_target.js';
+import { errInvalidArgType } from './internal/errors.js';
+import { validateAbortSignal, validateUint32 } from './internal/validators.js';
 
 const counts = { tests: 0, suites: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0 };
 const failures = [];
@@ -125,7 +127,7 @@ class SuiteContext {
   }
 
   get signal() {
-    return (this._test.controller ??= new AbortController()).signal;
+    return this._test.controller.signal;
   }
 }
 
@@ -172,8 +174,11 @@ class TestContext extends SuiteContext {
     return this._test.subtest(name, options, fn, false);
   }
 
+  // subtests wait for this
   before(fn) {
-    this._test.hooks.before.push(fn);
+    const run = (async () => fn.call(this, this))();
+    run.catch(() => {});
+    this._test.beforeRuns.push(run);
   }
 
   after(fn) {
@@ -188,7 +193,9 @@ class TestContext extends SuiteContext {
     this._test.hooks.afterEach.push(fn);
   }
 
-  runOnly() {}
+  runOnly(value) {
+    this._test.runOnly = !!value;
+  }
 }
 
 const normalize = (name, options, fn) => {
@@ -207,8 +214,17 @@ const normalize = (name, options, fn) => {
   return [ String(name ?? fn?.name ?? '<anonymous>'), options ?? {}, fn ?? (() => {}) ];
 };
 
+const concurrencyOf = (option, parent) => {
+  if (option == null) return parent ? parent.concurrency : 1;
+  if (typeof option === 'boolean') return option ? Infinity : 1;
+  if (typeof option !== 'number') throw errInvalidArgType('options.concurrency', [ 'boolean', 'number' ], option);
+  validateUint32(option, 'options.concurrency', true);
+  return option;
+};
+
 class Test {
   constructor(name, options, fn, parent, suite) {
+    validateAbortSignal(options.signal, 'options.signal');
     this.name = name;
     this.options = options;
     this.fn = fn;
@@ -217,16 +233,25 @@ class Test {
     this.depth = parent ? parent.depth + 1 : -1;
     this.children = [];
     this.pending = [];
+    this.active = 0;
+    this.concurrency = concurrencyOf(options.concurrency, parent);
     this.hooks = { before: [], after: [], beforeEach: [], afterEach: [] };
+    this.beforeRuns = [];
     this.diagnostics = [];
     this.result = null;
+    this.only = options.only ?? (parent?.only && !parent.runOnly);
+    this.runOnly = false;
+    this.filtered = parent?.runOnly;
     this.todo = !!options.todo;
     this.message = typeof options.todo === 'string' ? options.todo : typeof options.skip === 'string' ? options.skip : undefined;
     this.error = null;
+    this.started = 0;
+    this.finished = false;
     this.duration = 0;
     this.plan = options.plan ?? null;
     this.assertions = 0;
-    this.controller = null;
+    this.controller = new AbortController();
+    this.reject = null;
     this.completion = new Promise(resolve => {
       this.complete = resolve;
     });
@@ -236,13 +261,27 @@ class Test {
     [ name, options, fn ] = normalize(name, options, fn);
     const test = new Test(name, options, fn, this, suite);
     this.children.push(test);
+    if (this.suite && options.only) onlyMode = true;
     if (suite) test.collect();
-    // tests in a suite wait their turn, a test's subtests start right away
-    if (this.suite) {
-      this.pending.push(test);
-      if (this === root) scheduleRoot();
-    } else test.run();
+    this.pending.push(test);
+    // a suite starts its tests once it runs
+    if (this === root) scheduleRoot();
+      else if (!this.suite) this.startPending();
     return test.completion;
+  }
+
+  startPending() {
+    while (this.active < this.concurrency && this.pending.length > 0) {
+      this.active++;
+      this.pending.shift().run().then(() => {
+        this.active--;
+        this.startPending();
+      });
+    }
+  }
+
+  childrenDone() {
+    return Promise.all(this.children.map(child => child.completion));
   }
 
   // a describe() body runs right away to register its tests
@@ -257,6 +296,10 @@ class Test {
     } finally {
       current = outer;
     }
+    // picked tests leave out the rest of an only suite
+    if (this.children.some(x => x.hasOnly())) {
+      for (const child of this.children) child.only = child.options.only;
+    }
   }
 
   async runHooks(kind, test) {
@@ -265,29 +308,39 @@ class Test {
       const chain = [];
       for (let t = this; t; t = t.parent) chain.unshift(t);
       if (kind === 'afterEach') chain.reverse();
-      for (const t of chain) for (const hook of t.hooks[kind]) await hook.call(context, context);
-    } else for (const hook of this.hooks[kind]) await hook.call(context, context);
+      for (const t of chain) for (const hook of t.hooks[kind]) await test.settle(hook.call(context, context));
+    } else for (const hook of this.hooks[kind]) await this.settle(hook.call(context, context));
   }
 
   async run() {
-    const started = performance.now();
-    const skip = this.options.skip || (onlyMode && !this.options.only && !this.hasOnly());
-    if (skip) this.result = 'skip';
-    else {
+    this.started = performance.now();
+    const skip = this.options.skip || ((onlyMode || this.filtered) && !this.only && !this.hasOnly());
+    if (skip) {
+      this.result = 'skip';
+      this.pending.length = 0;
+    } else {
+      const signal = this.options.signal;
+      const onAbort = () => this.cancel(signal.reason);
+      if (signal?.aborted) onAbort();
+        else signal?.addEventListener('abort', onAbort, { once: true });
       try {
+        if (this.result === 'cancelled') throw this.error;
         if (this.suite) {
-          if (this.collecting) await this.collecting;
+          if (this.collecting) await this.settle(this.collecting);
           if (this.error) throw this.error;
           await this.runHooks('before');
-          for (const test of this.pending) await test.run();
+          this.startPending();
+          await this.withTimeout(this.childrenDone());
           await this.runHooks('after');
         } else {
+          await this.settle(Promise.all(this.parent.beforeRuns));
           await this.parent.runHooks('beforeEach', this);
           const context = new TestContext(this);
           try {
             await this.withTimeout(this.call(context));
+            await this.settle(Promise.all(this.beforeRuns));
             // subtests left running are waited for
-            await Promise.all(this.children.map(child => child.completion));
+            await this.childrenDone();
           } finally {
             await this.runHooks('after');
             context.mock.restoreAll();
@@ -296,18 +349,26 @@ class Test {
           const planned = this.children.length + this.assertions;
           if (this.plan !== null && this.plan !== planned) throw `plan expected ${this.plan} assertions but received ${planned}`;
         }
-        const failed = this.children.filter(x => x.result === 'fail' && !x.todo).length;
+        const failed = this.children.filter(x => (x.result === 'fail' || x.result === 'cancelled') && !x.todo).length;
         if (this.result === null) this.result = failed > 0 ? 'fail' : 'pass';
-        if (failed > 0) {
+        if (this.result === 'fail') {
           this.subtestsFailed = true;
           this.error = new Error(`${failed} subtest${failed === 1 ? '' : 's'} failed`);
         }
       } catch (err) {
-        if (this.result !== 'cancelled') this.result = 'fail';
-        this.error = err;
+        if (this.result !== 'cancelled') {
+          this.result = 'fail';
+          this.error = err;
+        }
+        this.cancelChildren();
       }
+      this.startPending();
+      await this.childrenDone();
+      signal?.removeEventListener('abort', onAbort);
     }
-    this.duration = Math.round((performance.now() - started) * 1000) / 1000;
+    this.finished = true;
+    this.controller.abort();
+    this.duration = Math.round((performance.now() - this.started) * 1000) / 1000;
     report(this);
     this.complete();
   }
@@ -331,17 +392,42 @@ class Test {
 
   withTimeout(result) {
     const timeout = this.options.timeout;
-    if (!(timeout > 0 && timeout !== Infinity) || !result || typeof result.then !== 'function') return result;
-    let timer;
+    if (!(timeout > 0 && timeout !== Infinity) || typeof result?.then !== 'function') return this.settle(result);
+    const timer = setTimeout(() => this.cancel(`test timed out after ${timeout}ms`), timeout);
+    return this.settle(result).finally(() => clearTimeout(timer));
+  }
+
+  // waits for a result unless cancelled first
+  settle(result) {
+    if (typeof result?.then !== 'function') return result;
     return Promise.race([
       result,
       new Promise((resolve, reject) => {
-        timer = setTimeout(() => {
-          this.result = 'cancelled';
-          reject(`test timed out after ${timeout}ms`);
-        }, timeout);
+        this.reject = reject;
       })
-    ]).finally(() => clearTimeout(timer));
+    ]);
+  }
+
+  cancel(reason) {
+    if (this.finished) return;
+    if (this.result !== 'cancelled') {
+      this.result = 'cancelled';
+      this.error = reason;
+    }
+    this.cancelChildren();
+    this.controller.abort();
+    this.reject?.(reason);
+  }
+
+  cancelChildren() {
+    for (const child of this.children) child.cancel('test did not finish before its parent and was cancelled');
+  }
+
+  // what the others wait for
+  cancelStuck() {
+    const running = this.children.filter(x => x.started && !x.finished);
+    if (running.length === 0) this.cancel('Promise resolution is still pending but the event loop has already resolved');
+    for (const child of running) child.cancelStuck();
   }
 
   hasOnly() {
@@ -418,13 +504,17 @@ const summary = () => {
   }
 };
 
-process.on('beforeExit', summary);
+process.on('beforeExit', () => {
+  if (!rootRunning) return summary();
+  root.cancelStuck();
+  // back here once the remaining tests ran
+  setImmediate(() => {});
+});
 
 const define = suite => {
   const fn = (name, options, body) => current.subtest(name, options, body, suite);
   const flagged = flag => (name, options, body) => {
     [ name, options, body ] = normalize(name, options, body);
-    if (flag === 'only') onlyMode = true;
     return fn(name, { ...options, [flag]: true }, body);
   };
   fn.skip = flagged('skip');

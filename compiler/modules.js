@@ -28,14 +28,19 @@ const joinPath = (dir, rel) => {
 export const absolute = p => joinPath(toPosix(process.cwd()), p);
 const isFile = p => { try { return fs.statSync(p).isFile(); } catch { return false; } };
 const isDir = p => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
-const readJson = p => JSON.parse(fs.readFileSync(p, 'utf8'));
-
+let packages = new Map();
+const readPackage = dir => {
+  if (!packages.has(dir)) packages.set(dir, JSON.parse(fs.readFileSync(dir + '/package.json', 'utf8')));
+  return packages.get(dir);
+};
 
 export const hashId = str => {
   let h = 0x811c9dc5;
   for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 0x01000193);
   return (h >>> 0).toString(36);
 };
+
+export const buildDirOf = entry => `${process.env.HOME}/.cache/porffor/build/${hashId(entry)}`;
 
 // names (or dotted Object.member reads) from `names` referenced in an ast, ignoring keys and member properties
 export const usedNames = (node, names, out = new Set()) => {
@@ -70,9 +75,11 @@ export const usedNames = (node, names, out = new Set()) => {
   }
 
   if (node.type === 'VariableDeclarator') {
-    // const { crypto } = globalThis
-    if (node.init?.type === 'Identifier' && node.init.name === 'globalThis' && node.id.type === 'ObjectPattern') {
-      for (const p of node.id.properties) if (p.key?.type === 'Identifier' && !p.computed && names.has(p.key.name)) out.add(p.key.name);
+    // const { crypto } = globalThis, and '.x' in const { x } = y
+    if (node.id.type === 'ObjectPattern') for (const p of node.id.properties) {
+      if (p.key?.type !== 'Identifier' || p.computed) continue;
+      if (node.init?.type === 'Identifier' && node.init.name === 'globalThis' && names.has(p.key.name)) out.add(p.key.name);
+      if (names.has('.' + p.key.name)) out.add('.' + p.key.name);
     }
     return usedNames(node.init, names, out);
   }
@@ -99,7 +106,7 @@ const resolveFile = p => {
 };
 // a directory is its package.json "main", or its index
 const resolveDir = p => {
-  const main = isFile(p + '/package.json') ? readJson(p + '/package.json').main : null;
+  const main = isFile(p + '/package.json') ? readPackage(p).main : null;
   const index = dir => EXTENSIONS.map(ext => dir + '/index' + ext).find(isFile) ?? null;
   if (typeof main === 'string') {
     const m = joinPath(p, main);
@@ -180,7 +187,7 @@ const RUNTIME_ROOT = '/@porffor-runtime';
 const sideEffectFree = file => {
   if (file.startsWith('data:') || file.startsWith(RUNTIME_ROOT)) return false;
   const pkgDir = nearestPackage(dirname(file));
-  const sideEffects = pkgDir && readJson(pkgDir + '/package.json').sideEffects;
+  const sideEffects = pkgDir && readPackage(pkgDir).sideEffects;
   if (sideEffects === false) return true;
   if (!Array.isArray(sideEffects)) return false;
   const rel = file.slice(pkgDir.length + 1);
@@ -244,7 +251,7 @@ const resolve = (spec, from, cjs, runtime, aliased = false) => {
   if (spec[0] === '.' || isAbsolute(spec)) out = (/(?:^|[\\/])\.{0,2}$/.test(spec) ? resolveDir : resolveFile)(joinPath(dirname(from), spec));
   else if (spec[0] === '#') {
     const pkgDir = nearestPackage(dirname(from));
-    const target = pkgDir && resolveMap(readJson(pkgDir + '/package.json').imports ?? {}, spec, conditions);
+    const target = pkgDir && resolveMap(readPackage(pkgDir).imports ?? {}, spec, conditions);
     out = target ? resolveFile(joinPath(pkgDir, target)) : null;
   } else {
     const scoped = spec[0] === '@';
@@ -253,10 +260,10 @@ const resolve = (spec, from, cjs, runtime, aliased = false) => {
     const subpath = nameEnd === -1 ? '.' : '.' + spec.slice(nameEnd);
     // a package can import itself by name through its "exports"
     const own = nearestPackage(dirname(from));
-    const ownPkg = own && readJson(own + '/package.json');
+    const ownPkg = own && readPackage(own);
     const pkgDir = ownPkg?.name === name && ownPkg.exports != null ? own : findPackage(dirname(from), name);
     if (pkgDir) {
-      const pkg = isFile(pkgDir + '/package.json') ? readJson(pkgDir + '/package.json') : {};
+      const pkg = isFile(pkgDir + '/package.json') ? readPackage(pkgDir) : {};
       if (pkg.exports != null) {
         const target = resolveExports(pkg.exports, subpath, conditions);
         // no . .. or node_modules segments, the runtime resolver throws node's error
@@ -281,7 +288,7 @@ export const isEsmSource = (file, src) => {
   if (/\.m[jt]s$/.test(file) || file.startsWith('data:')) return true;
   if (/\.c[jt]s$/.test(file)) return false;
   const pkgDir = nearestPackage(dirname(file));
-  if (pkgDir && readJson(pkgDir + '/package.json').type === 'module') return true;
+  if (pkgDir && readPackage(pkgDir).type === 'module') return true;
   // like node, esm when only module syntax parses (import() is fine in cjs, a statement in a string is not a declaration)
   if (!/(?:^|[;}])\s*(?:import\b(?!\s*\()|export\b)/m.test(src) && !/\bimport\.meta\b|\bawait\b/.test(src)) return false;
   try {
@@ -949,7 +956,8 @@ const vmModule = (code, id) => {
 };
 
 export default (entrySource, entryFile, opts = {}) => {
-  const modules = new Map();
+  const modules = new Map(), ids = new Set();
+  packages = new Map();
   const vmSources = new Map();
   const requireSites = [];
   const runtimeImportSites = [];
@@ -989,15 +997,20 @@ export default (entrySource, entryFile, opts = {}) => {
   };
 
   const load = (file, source = null, kind = null, entry = false) => {
-    let mod = modules.get(file);
+    // a file imported as text too is two modules
+    const key = kind === 'text' ? 'text:' + file : file;
+    let mod = modules.get(key);
     if (mod) return mod;
 
     source ??= file.startsWith('data:') ? dataSource(file) : (runtime && file in runtime) ? runtime[file] : fs.readFileSync(file, 'utf8');
     const rel = file.startsWith(entryDir + '/') ? file.slice(entryDir.length + 1) : file;
-    mod = { file, rel, src: source, id: hashId(rel), entry, esm: true, exports: new Map(), stars: [], imports: [], deps: [], body: null, nsUsed: false };
+    let id = hashId(kind === 'text' ? key : rel);
+    while (ids.has(id)) id = hashId(id + rel);
+    ids.add(id);
+    mod = { file, rel, src: source, id, entry, esm: true, exports: new Map(), stars: [], imports: [], deps: [], body: null, nsUsed: false };
 
     if (kind === 'json' || kind === 'text') {
-      modules.set(file, mod);
+      modules.set(key, mod);
       mod.json = kind === 'json';
       // a big json literal is one function too large for the c compiler
       if (mod.json) JSON.parse(source);
@@ -1011,7 +1024,12 @@ export default (entrySource, entryFile, opts = {}) => {
     mod.ts = ts;
     mod.esm = entry ? !opts.script && !opts.cjs && !/\.c[jt]s$/.test(file) : isEsmSource(file, source);
     // cjs code is a function body to node
-    const ast = parse(source, { module: mod.esm, ts, topReturn: !mod.esm && !(entry && opts.script) });
+    let ast;
+    try {
+      ast = parse(source, { module: mod.esm, ts, topReturn: !mod.esm && !(entry && opts.script) });
+    } catch (e) {
+      throw Object.assign(e, { file });
+    }
     if (ts) lowerTs(ast, source => typesOf(source, file));
     mod.body = ast.body;
     literalImports(mod.body);
@@ -1077,10 +1095,16 @@ export default (entrySource, entryFile, opts = {}) => {
       else if (!mod.deps.includes(d)) mod.deps.push(d);
     return d;
   };
-  const asyncGraph = (mod, seen = new Set()) => {
-    if (seen.has(mod)) return false;
-    seen.add(mod);
-    return mod.esm && (hasTopLevelAwait(mod.body) || mod.deps.some(d => asyncGraph(d, seen)));
+  const asyncGraph = mod => {
+    if (mod.asyncGraph != null) return mod.asyncGraph;
+    const seen = new Set([ mod ]);
+    for (const x of seen) {
+      if (!x.esm || x.asyncGraph === false) continue;
+      if (x.asyncGraph || hasTopLevelAwait(x.body)) return mod.asyncGraph = true;
+      for (const d of x.deps) seen.add(d);
+    }
+    for (const x of seen) x.asyncGraph = false;
+    return false;
   };
   // names node's cjs-module-lexer finds, through reexported modules too
   const cjsReexported = mod => mod.cjsExports.reexports.flatMap(spec => {
@@ -1243,6 +1267,17 @@ export default (entrySource, entryFile, opts = {}) => {
   const nsName = mod => { mod.nsUsed = true; return `#ns#m${mod.id}`; };
   const exportsOf = mod => member(ident(globalName(mod, 'module')), 'exports');
 
+  // stars by the names they export
+  const starsWith = (mod, name) => {
+    if (!mod.starNames) {
+      mod.starNames = new Map();
+      for (const star of mod.stars) for (const x in exportNames(star)) {
+        if (mod.starNames.has(x)) mod.starNames.get(x).push(star);
+          else mod.starNames.set(x, [ star ]);
+      }
+    }
+    return mod.starNames.get(name) ?? [];
+  };
   // where an export lives: { global } renamed esm binding, { ns } a namespace, { cjs, prop } a property of module.exports
   const resolveExport = (mod, name, seen = Object.create(null)) => {
     // cjs builtins export every property like node's
@@ -1265,7 +1300,7 @@ export default (entrySource, entryFile, opts = {}) => {
     if (name === 'default') return mod.file.startsWith(RUNTIME_ROOT) ? { ns: mod } : null;
     // star exports: the same binding through several stars is fine, different ones are ambiguous
     let found = null;
-    for (const star of mod.stars) {
+    for (const star of starsWith(mod, name)) {
       const r = resolveExport(star, name, seen);
       if (!r) continue;
       if (r.ambiguous) return r;
@@ -1764,12 +1799,22 @@ export default (entrySource, entryFile, opts = {}) => {
       // dotted names (process.send) assign into globals, which are defined first
       for (const name of [ ...used ].sort((a, b) => a.includes('.') - b.includes('.'))) {
         const [ spec, exported, enumerable = false ] = globals[name];
+        if (!exported) {
+          src += `import 'node:${spec}';\n`;
+          continue;
+        }
         const local = '$' + name.replace('.', '$');
         // the globalThis.x assignment also binds free references, over engine builtins of the same name (atob, performance)
         src += `import { ${exported} as ${local} } from 'node:${spec}';\n` + (name.includes('.') ? `${name} = ${local};\n` :
           `Object.defineProperty(globalThis, '${name}', { value: ${local}, writable: true, enumerable: ${enumerable}, configurable: true });\nglobalThis.${name} = ${local};\n`);
       }
       entryMod.deps.unshift(load(RUNTIME_ROOT + '/node/internal/globals.js', src));
+      renamePending();
+    }
+
+    // only programs naming a signal link this, stdout's 'resize' is SIGWINCH
+    if ([ ...modules.values() ].some(mod => !mod.file.startsWith(RUNTIME_ROOT) && /\bSIG(?!N)[A-Z12]+\b|['"`]resize['"`]/.test(mod.src))) {
+      entryMod.deps.unshift(load(RUNTIME_ROOT + '/node/internal/signals.js'));
       renamePending();
     }
   }
@@ -1847,7 +1892,7 @@ export default (entrySource, entryFile, opts = {}) => {
   for (const mod of modules.values()) if (mod.cjsDeps) for (const d of mod.cjsDeps) if (inPlace(d)) d.required = true;
 
   visitPost(entryMod);
-  for (const mod of order) if (mod.linkError) throw new SyntaxError(mod.linkError);
+  for (const mod of order) if (mod.linkError) throw Object.assign(new SyntaxError(mod.linkError), { file: mod.file });
   const eagerCount = order.length;
   for (const mod of modules.values()) if (mod.dynamic || mod.deferred || mod.required) visitPost(mod);
   for (let i = eagerCount; i < order.length; i++) order[i].lazy = true;
@@ -1861,13 +1906,14 @@ export default (entrySource, entryFile, opts = {}) => {
     return mod.async = hasTopLevelAwait(mod.body) || mod.deps.some(d => d.lazy && lazyAsync(d, seen));
   };
 
+  const isTextTwin = mod => modules.has(mod.file) && modules.get(mod.file) !== mod;
   // runtime require() of compiled modules by filename and of linked builtins by node: id
   let bundleFn = null;
   if (moduleMod) {
     const cases = [];
     for (const mod of order) {
       const builtin = mod.file.startsWith(RUNTIME_ROOT) && mod.file.slice(RUNTIME_ROOT.length + 6, -3);
-      if (mod.json || (builtin && builtinKey(builtin, '', true) == null)) continue;
+      if (mod.json || isTextTwin(mod) || (builtin && builtinKey(builtin, '', true) == null)) continue;
       const stmts = mod.lazy ? [ { type: 'ExpressionStatement', expression: call(`#eval#m${mod.id}`) } ] : [];
       let value;
       if (!mod.esm) value = exportsOf(mod);
@@ -1896,7 +1942,7 @@ export default (entrySource, entryFile, opts = {}) => {
     const cases = [];
     for (const mod of order) {
       const builtin = mod.file.startsWith(RUNTIME_ROOT) && mod.file.slice(RUNTIME_ROOT.length + 6, -3);
-      if (builtin && builtinKey(builtin, '', true) == null) continue;
+      if (isTextTwin(mod) || (builtin && builtinKey(builtin, '', true) == null)) continue;
       if (builtin) cases.push({ type: 'SwitchCase', test: literal(builtin), consequent: [] });
       cases.push({ type: 'SwitchCase', test: literal(builtin ? 'node:' + builtin : mod.file), consequent: [ { type: 'ReturnStatement', argument: call(`#import#m${mod.id}`) } ] });
     }
@@ -1976,10 +2022,6 @@ export default (entrySource, entryFile, opts = {}) => {
   };
 
   const body = [];
-  // host scripts define globals, so they stay unrenamed and run first
-  for (let i = 0; i < (opts.scripts ?? []).length; i++) {
-    for (const x of parse(opts.scripts[i], { module: false }).body) { x._unit = 'script' + i; body.push(x); }
-  }
   if (bundleFn) body.push(bundleFn);
   if (importAnyFn) body.push(importAnyFn);
   if (modules.has(RUNTIME_ROOT + '/node/vm.js')) body.push({ type: 'FunctionDeclaration', id: ident('#vmcode'), params: [ ident('#key') ], async: false, generator: false, expression: false,
@@ -2038,7 +2080,8 @@ export default (entrySource, entryFile, opts = {}) => {
     }
   }
   // all functions are declared before any module runs, so cycles and lazy modules can call later ones
-  body.splice(functionsAt, 0, ...functions);
+  for (const x of body.splice(functionsAt)) functions.push(x);
+  for (const x of functions) body.push(x);
 
   // tree shaking: renamed names are unique program-wide, so one ref count covers all modules
   const srcs = Object.create(null);
@@ -2079,9 +2122,17 @@ export default (entrySource, entryFile, opts = {}) => {
     const tree = indexRefs(x, targets);
     if (tree) statements.set(x, { targets, tree });
   }
+  // declarations go once only they mention their name
+  const decls = Object.create(null), unused = [];
+  const checkUnused = name => {
+    const x = decls[name];
+    if (x && refs[name] <= (x.declarations?.[0].init?.id?.name === name ? 2 : 1)) unused.push(name);
+  };
   const unref = ({ node, list }) => {
-    if (node.type === 'Identifier') refs[node.name]--;
-    else for (const x of list) unref(x);
+    if (node.type === 'Identifier') {
+      refs[node.name]--;
+      checkUnused(node.name);
+    } else for (const x of list) unref(x);
   };
   const remove = x => {
     const item = statements.get(x);
@@ -2169,20 +2220,23 @@ export default (entrySource, entryFile, opts = {}) => {
   const cryptoMod = modules.get(RUNTIME_ROOT + '/node/crypto.js');
   const randomBytes = cryptoMod && globalName(cryptoMod, 'randomBytes');
   const globalsUnit = order.find(mod => mod.file === RUNTIME_ROOT + '/node/internal/globals.js')?.id;
+  for (const x of body) {
+    const name = declName(x, srcs[x._unit] ?? '');
+    if (name?.includes('#m')) decls[name] = x;
+  }
+  for (const name in decls) checkUnused(name);
   for (let dropped = true; dropped;) {
     dropped = shakeExports();
-    for (let again = true; again;) {
-      again = false;
-      let w = 0;
-      for (let i = 0; i < body.length; i++) {
-        const x = body[i], name = declName(x, srcs[x._unit] ?? '');
-        const self = x.declarations?.[0].init?.id?.name === name ? 2 : 1;
-        if (!name?.includes('#m') || refs[name] > self) { body[w++] = x; continue; }
-        remove(x);
-        again = dropped = true;
-      }
-      body.length = w;
+    while (unused.length > 0) {
+      const name = unused.pop(), x = decls[name];
+      if (!x) continue;
+      decls[name] = null;
+      x._dead = dropped = true;
+      remove(x);
     }
+    let w = 0;
+    for (let i = 0; i < body.length; i++) if (!body[i]._dead) body[w++] = body[i];
+    body.length = w;
   }
 
   // runtime and side effect free package code kept by reachability: decls wait for a reference, modules for a read of their names, members for their key
@@ -2199,7 +2253,7 @@ export default (entrySource, entryFile, opts = {}) => {
   };
   const wake = (map, key) => {
     if (!map.has(key)) return;
-    queue.push(...map.get(key));
+    for (const x of map.get(key)) queue.push(x);
     map.delete(key);
   };
   // a runtime class is only constructed once it is used as a value, not just for C.x or instanceof C
@@ -2231,6 +2285,20 @@ export default (entrySource, entryFile, opts = {}) => {
     liveNames.add(n);
     wake(waitingNames, n);
   };
+  // o['get' + x] and o[`get${x}`] read every name starting with get
+  const livePrefixes = new Set();
+  const livePrefix = key => {
+    while (key.type === 'BinaryExpression' && key.operator === '+') key = key.left;
+    const prefix = key.type === 'TemplateLiteral' ? key.quasis[0].value.cooked : key.value;
+    if (typeof prefix !== 'string' || prefix === '' || livePrefixes.has(prefix)) return;
+    livePrefixes.add(prefix);
+    for (const n of [ ...waitingNames.keys() ]) if (n.startsWith(prefix)) liveName(n);
+  };
+  const isLiveName = n => {
+    if (liveNames.has(n)) return true;
+    for (const x of livePrefixes) if (n.startsWith(x)) return true;
+    return false;
+  };
   // free names and members of the global object, for the node globals prelude
   const liveGlobals = new Set(), waitingGlobals = new Map();
   const liveGlobal = n => { if (!liveGlobals.has(n)) { liveGlobals.add(n); wake(waitingGlobals, n); } };
@@ -2242,8 +2310,20 @@ export default (entrySource, entryFile, opts = {}) => {
     for (const d of sideDeps.get(u) ?? []) liveUnit(d);
   };
 
-  const shakeable = x => x.key && !x.computed && !x.decorators?.length && (x.type === 'MethodDefinition' ? x.kind !== 'constructor' :
-    x.type === 'Property' && (isFunc(x.value) || x.value.type === 'Identifier' || (x.value.type === 'ObjectExpression' && pure(x.value, ''))));
+  // objects only lose code, data can be read dynamically. default exports are found by name
+  const codeIds = new Set();
+  for (const x of body) {
+    if (x.type === 'FunctionDeclaration' || x.type === 'ClassDeclaration') codeIds.add(x.id.name);
+    if (x.type !== 'VariableDeclaration') continue;
+    for (const { id, init } of x.declarations) {
+      if (id.name?.startsWith('#ns#') || (init && (isFunc(init) || init.type === 'ClassExpression'))) codeIds.add(id.name);
+      if (id.name?.startsWith('default#m') && init?.type === 'ObjectExpression') for (const p of init.properties) p._binding = p.value?.type === 'Identifier';
+    }
+  }
+  // accessor descriptors are code too
+  const descriptorFlags = new Set([ 'enumerable', 'configurable' ]);
+  const isCode = x => isFunc(x) || codeIds.has(x.name) || (x.type === 'ObjectExpression' && x.properties.some(shakeable) && x.properties.every(p => shakeable(p) || descriptorFlags.has(p.key?.name)));
+  const shakeable = x => x.key && !x.computed && !x.decorators?.length && (x.type === 'MethodDefinition' ? x.kind !== 'constructor' : x.type === 'Property' && (x._binding || isCode(x.value)));
   // C.prototype: defining members on it makes no instances of C, reading them or passing it on may
   const protoOf = x => x?.type === 'MemberExpression' && !x.computed && x.property.name === 'prototype' && x.object.type === 'Identifier' ? x : null;
   const setup = x => x.callee.type === 'MemberExpression' && x.callee.object.name === 'Object' && [ 'defineProperty', 'defineProperties', 'assign' ].includes(x.callee.property.name);
@@ -2259,7 +2339,7 @@ export default (entrySource, entryFile, opts = {}) => {
   };
   const shakeMember = (x, unit) => {
     const key = shakeable(x) && (x.key.name ?? x.key.value);
-    if (key && !liveNames.has(key)) wait(waitingNames, key, { node: x, unit });
+    if (key && !isLiveName(key)) wait(waitingNames, key, { node: x, unit });
       else scan(x, unit);
   };
   const scan = (node, unit) => {
@@ -2276,7 +2356,10 @@ export default (entrySource, entryFile, opts = {}) => {
       // a member's name is no reference to a binding or global of that name
       case 'MemberExpression':
         if (!node.computed) liveName(node.property.name);
-          else scan(node.property, unit);
+          else {
+            livePrefix(node.property);
+            scan(node.property, unit);
+          }
         if (!node.computed && GLOBAL_OBJECTS.has(node.object.name)) liveGlobal(node.property.name);
         if (!node.computed && node.object.type === 'Identifier') {
           classUse(node.object, unit);
@@ -2304,6 +2387,10 @@ export default (entrySource, entryFile, opts = {}) => {
         classUse(node.arguments[0].object, unit);
         scan(node.callee, unit);
         return scan(node.arguments.slice(1), unit);
+      case 'NewExpression':
+        // only a literal names the one format used
+        if (/^(Compression|Decompression)Stream(#m|$)/.test(node.callee.name ?? node.callee.property?.name) && node.arguments[0]?.type !== 'Literal') [ 'deflate', 'deflate-raw', 'gzip', 'brotli' ].forEach(liveName);
+        break;
       case 'BinaryExpression':
         if ([ '===', '!==', '==', '!=', 'in' ].includes(node.operator) || (node.operator === 'instanceof' && ctorOf(node.right))) {
           for (const x of [ node.left, node.right ]) scan(ctorOf(x)?.object ?? x, unit);
@@ -2364,6 +2451,16 @@ export default (entrySource, entryFile, opts = {}) => {
     const decl = declName(x, src);
     if (decl?.includes('#m') && !liveIds.has(decl)) return wait(waitingIds, decl, { node: x, unit, stmt: true });
 
+    // runtime const P = X.prototype waits for P or X
+    const proto = runtimeUnits.has(unit) && x.type === 'VariableDeclaration' && x.declarations.length === 1 ? protoOf(x.declarations[0].init) : null;
+    if (proto) {
+      const names = [ x.declarations[0].id.name, proto.object.name ];
+      if (!names.some(n => liveIds.has(n))) {
+        for (const n of names) wait(waitingIds, n, { node: x, unit, stmt: true });
+        return;
+      }
+    }
+
     // runtime setup of a member (X.y = f) waits for y to be read, of a binding (Object.defineProperty(X, ...)) for X
     const e = runtimeUnits.has(unit) && x.type === 'ExpressionStatement' ? x.expression : null;
     // the node globals prelude installs each x (defineProperty(globalThis, 'x', ...), globalThis.x = ...) once x is read
@@ -2374,10 +2471,10 @@ export default (entrySource, entryFile, opts = {}) => {
       let root = e.left.object;
       while (root.type === 'MemberExpression' && !root.computed) root = root.object;
       if (root.type === 'Identifier' && root.name.includes('#m') && !liveIds.has(root.name)) return wait(waitingIds, root.name, { node: x, unit, stmt: true });
-      if (root.type === 'Identifier' && !e.left.computed && !liveNames.has(e.left.property.name)) return wait(waitingNames, e.left.property.name, { node: x, unit });
+      if (root.type === 'Identifier' && !e.left.computed && !isLiveName(e.left.property.name)) return wait(waitingNames, e.left.property.name, { node: x, unit });
     }
     const target = e?.type === 'CallExpression' && e.callee.type === 'MemberExpression' && e.callee.object.name === 'Object' &&
-      [ 'defineProperty', 'defineProperties', 'setPrototypeOf', 'assign' ].includes(e.callee.property.name) && e.arguments.every(a => pure(a, src)) ? (protoOf(e.arguments[0])?.object ?? e.arguments[0])?.name : null;
+      [ 'defineProperty', 'defineProperties', 'setPrototypeOf', 'assign' ].includes(e.callee.property.name) && e.arguments.every(a => pure(a, src) || protoOf(a)) ? (protoOf(e.arguments[0])?.object ?? e.arguments[0])?.name : null;
     if (target?.includes('#m') && !liveIds.has(target)) return wait(waitingIds, target, { node: x, unit });
 
     x._dead = false;

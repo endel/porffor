@@ -7,14 +7,12 @@ import { codedError, errInvalidArgType, errInvalidArgValue, errOutOfRange } from
 import { validateString, validateFunction, validateObject, validateInteger, validateInt32, validateUint32, validateOneOf } from './internal/validators.js';
 import { queueWork } from './internal/uv.js';
 import { nextTick } from './internal/loop.js';
-import { setImmediate } from './timers.js';
 import { adoptBytes } from './internal/bytes.js';
 
 Porffor.link`static libcrypto`;
 
 Porffor.c`
 #include <ctype.h>
-#include <sys/random.h>
 #include <openssl/evp.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
@@ -119,12 +117,31 @@ static inline void porf_crypto_cipher_each(const EVP_CIPHER *c, const char *from
 typedef struct {
   EVP_KDF_CTX *kdf;
   EVP_PKEY_CTX *keygen;
+  EVP_MD_CTX *hash;
+  EVP_MAC_CTX *mac;
+  EVP_CIPHER_CTX *cipher;
+  i32 tag;
   BIGNUM *candidate, *add, *rem;
-  i32 bits, safe, prime;
+  i32 bits, safe;
+  EVP_PKEY *key;
+  EVP_MD *md;
+  i32 hashed, padding, has_salt, salt;
+  unsigned char *sig, *copy;
+  const unsigned char *in;
+  size_t sig_len, in_len;
+  // a check's answer, -1 when it failed
+  i32 result;
   void *data;
   size_t len;
   unsigned long error;
 } porf_crypto_job;
+
+// threadpool jobs copy their input, js may reuse its buffer
+static void porf_crypto_input(porf_crypto_job *j, jsval data, i32 copy) {
+  j->in = porf_crypto_in(data);
+  j->in_len = porf_crypto_len(data);
+  if (copy) j->in = j->copy = memcpy(malloc(j->in_len + 1), j->in, j->in_len);
+}
 
 static inline OSSL_PARAM porf_crypto_octets(const char *name, jsval value) {
   return OSSL_PARAM_construct_octet_string(name, (void*)porf_crypto_in(value), porf_crypto_len(value));
@@ -145,6 +162,47 @@ static porf_crypto_job *porf_crypto_kdf(const char *name, OSSL_PARAM *params, si
   return j;
 }
 
+static void porf_crypto_sign(porf_crypto_job *j) {
+  EVP_MD_CTX *mc = NULL;
+  EVP_PKEY_CTX *c;
+  i32 ok;
+  if (j->hashed) {
+    c = EVP_PKEY_CTX_new_from_pkey(NULL, j->key, NULL);
+    ok = (j->sig ? EVP_PKEY_verify_init(c) : EVP_PKEY_sign_init(c)) > 0 && EVP_PKEY_CTX_set_signature_md(c, j->md) > 0;
+  } else {
+    const char *md = j->md ? EVP_MD_get0_name(j->md) : NULL;
+    mc = EVP_MD_CTX_new();
+    ok = (j->sig ? EVP_DigestVerifyInit_ex(mc, &c, md, NULL, NULL, j->key, NULL) : EVP_DigestSignInit_ex(mc, &c, md, NULL, NULL, j->key, NULL)) > 0;
+  }
+  if (ok && (!j->padding || EVP_PKEY_CTX_set_rsa_padding(c, j->padding) > 0) && (!j->has_salt || EVP_PKEY_CTX_set_rsa_pss_saltlen(c, j->salt) > 0)) {
+    if (j->sig) {
+      j->result = (mc ? EVP_DigestVerify(mc, j->sig, j->sig_len, j->in, j->in_len) : EVP_PKEY_verify(c, j->sig, j->sig_len, j->in, j->in_len)) == 1;
+      ERR_clear_error();
+    } else {
+      j->len = EVP_PKEY_get_size(j->key);
+      j->data = malloc(j->len);
+      if ((mc ? EVP_DigestSign(mc, j->data, &j->len, j->in, j->in_len) : EVP_PKEY_sign(c, j->data, &j->len, j->in, j->in_len)) <= 0) {
+        free(j->data);
+        j->data = NULL;
+      }
+    }
+  }
+  if (mc) EVP_MD_CTX_free(mc);
+    else EVP_PKEY_CTX_free(c);
+}
+
+// aes-gcm with the tag appended to the ciphertext
+static void porf_crypto_gcm(porf_crypto_job *j) {
+  const i32 enc = EVP_CIPHER_CTX_is_encrypting(j->cipher);
+  unsigned char *out = malloc(j->in_len + j->tag + 1);
+  int n = 0, fin = 0;
+  if (EVP_CipherUpdate(j->cipher, out, &n, j->in, (int)j->in_len) && EVP_CipherFinal_ex(j->cipher, out + n, &fin)
+    && (!enc || EVP_CIPHER_CTX_ctrl(j->cipher, EVP_CTRL_GCM_GET_TAG, j->tag, out + n + fin))) {
+    j->data = out;
+    j->len = n + fin + (enc ? j->tag : 0);
+  } else free(out);
+}
+
 static void porf_crypto_run(void *arg) {
   porf_crypto_job *j = arg;
   ERR_clear_error();
@@ -152,9 +210,23 @@ static void porf_crypto_run(void *arg) {
     EVP_PKEY *k = NULL;
     if (EVP_PKEY_generate(j->keygen, &k) > 0) j->data = porf_crypto_key_der(k, 1, &j->len);
     EVP_PKEY_free(k);
+  } else if (j->key) {
+    porf_crypto_sign(j);
+  } else if (j->hash) {
+    unsigned int len;
+    j->data = malloc(EVP_MAX_MD_SIZE);
+    EVP_DigestUpdate(j->hash, j->in, j->in_len);
+    EVP_DigestFinal_ex(j->hash, j->data, &len);
+    j->len = len;
+  } else if (j->mac) {
+    j->data = malloc(EVP_MAX_MD_SIZE);
+    EVP_MAC_update(j->mac, j->in, j->in_len);
+    EVP_MAC_final(j->mac, j->data, &j->len, EVP_MAX_MD_SIZE);
+  } else if (j->cipher) {
+    porf_crypto_gcm(j);
   } else if (j->candidate || j->bits) {
     BN_CTX *c = BN_CTX_new();
-    if (j->candidate) j->prime = BN_check_prime(j->candidate, c, NULL);
+    if (j->candidate) j->result = BN_check_prime(j->candidate, c, NULL);
     else {
       BIGNUM *prime = BN_new();
       if (BN_generate_prime_ex2(prime, j->bits, j->safe, j->add, j->rem, NULL, c)) {
@@ -226,21 +298,28 @@ const take = (p, n) => p ? Object.setPrototypeOf(adoptBytes(p, n), Buffer.protot
 const toArrayBuffer = buf => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
 
 const finishJob = (job, convert) => {
-  let p = 0, n = 0, error = 0, prime = -1;
+  let p = 0, n = 0, error = 0, result = -1;
   Porffor.c`{
   porf_crypto_job *j = (porf_crypto_job*)(u64)porf_jv_val(${job});
   ${p} = (f64)(u64)j->data;
   ${n} = j->len;
   ${error} = j->error;
-  if (j->candidate) ${prime} = j->prime;
+  if (j->candidate || j->sig) ${result} = j->result;
   EVP_KDF_CTX_free(j->kdf);
   EVP_PKEY_CTX_free(j->keygen);
+  EVP_MD_CTX_free(j->hash);
+  EVP_MAC_CTX_free(j->mac);
+  EVP_CIPHER_CTX_free(j->cipher);
   BN_free(j->candidate);
   BN_free(j->add);
   BN_free(j->rem);
+  EVP_PKEY_free(j->key);
+  EVP_MD_free(j->md);
+  free(j->sig);
+  free(j->copy);
   free(j);
 }`;
-  if (prime !== -1 && !error) return prime === 1;
+  if (result !== -1 && !error) return result === 1;
   if (!p) throw osslError('Crypto job failed', error);
   const out = take(p, n);
   return convert === undefined ? out : convert(out);
@@ -259,7 +338,7 @@ const runJob = (job, callback, queue, convert) => {
 
   let run = 0;
   Porffor.c`${run} = (f64)(u64)&porf_crypto_run;`;
-  const done = () => {
+  queue(run, job, () => {
     let value;
     try {
       value = finishJob(job, convert);
@@ -267,13 +346,7 @@ const runJob = (job, callback, queue, convert) => {
       return callback(err);
     }
     callback(null, value);
-  };
-  if (!queue(run, job, done)) {
-    setImmediate(() => {
-      executeJob(job);
-      done();
-    });
-  }
+  });
 };
 
 // stream state is only made on first stream use, as most hashes are only updated and digested
@@ -350,6 +423,8 @@ const hashFinal = (ctx, length) => {
 };
 
 const errFinalized = () => codedError(Error, 'ERR_CRYPTO_HASH_FINALIZED', 'Digest already called');
+const errInvalidDigest = name => codedError(TypeError, 'ERR_CRYPTO_INVALID_DIGEST', `Invalid digest: ${name}`);
+const errNotInitialised = () => codedError(Error, 'ERR_CRYPTO_INVALID_STATE', 'Not initialised');
 const errUpdate = () => codedError(Error, 'ERR_CRYPTO_HASH_UPDATE_FAILED', 'Hash update failed');
 
 export class Hash extends LazyTransform {
@@ -454,7 +529,7 @@ export class Hmac extends LazyTransform {
     super(options);
     validateString(algorithm, 'hmac');
     this.#ctx = macNew(algorithm, secretBytes(key, options?.encoding));
-    if (!this.#ctx) throw codedError(TypeError, 'ERR_CRYPTO_INVALID_DIGEST', `Invalid digest: ${algorithm}`);
+    if (!this.#ctx) throw errInvalidDigest(algorithm);
   }
 
   // a finished mac (also by its stream flushing) digests to nothing
@@ -565,7 +640,7 @@ export const getCipherInfo = (nameOrNid, options) => {
 };
 
 const fillRandom = view => {
-  Porffor.c`for (u32 at = 0, n = porf_crypto_len(${view}); at < n; at += 256) if (getentropy((unsigned char*)porf_crypto_in(${view}) + at, n - at < 256 ? n - at : 256)) abort();`;
+  Porffor.c`if (RAND_bytes_ex(NULL, (unsigned char*)porf_crypto_in(${view}), porf_crypto_len(${view}), 0) <= 0) abort();`;
   return view;
 };
 
@@ -707,7 +782,7 @@ const derivePbkdf2 = (password, salt, iterations, keylen, digest, callback, queu
     EVP_MD_free(md);
   }
 }`;
-  if (!job) throw codedError(TypeError, 'ERR_CRYPTO_INVALID_DIGEST', `Invalid digest: ${digest}`);
+  if (!job) throw errInvalidDigest(digest);
   return runJob(job, callback, queue);
 };
 
@@ -740,7 +815,7 @@ const deriveHkdf = (digest, ikm, salt, info, keylen, callback, queue) => {
     EVP_MD_free(md);
   }
 }`;
-  if (!job) throw codedError(TypeError, 'ERR_CRYPTO_INVALID_DIGEST', `Invalid digest: ${digest}`);
+  if (!job) throw errInvalidDigest(digest);
   if (job === -1) throw codedError(RangeError, 'ERR_CRYPTO_INVALID_KEYLEN', 'Invalid key length');
   return runJob(job, callback, queue, out => out.buffer);
 };
@@ -825,7 +900,7 @@ const testPrime = (candidate, options, callback, queue) => {
   let job = 0;
   Porffor.c`{
   porf_crypto_job *j = calloc(1, sizeof(*j));
-  j->prime = -1;
+  j->result = -1;
   j->candidate = BN_bin2bn(porf_crypto_in(${candidate}), (i32)porf_crypto_len(${candidate}), NULL);
   ${job} = (f64)(u64)j;
 }`;
@@ -1230,6 +1305,13 @@ const privateHandle = key => {
   return handle;
 };
 
+// private keys hold their public one
+const publicHandle = key => {
+  const handle = keyHandle(key, false);
+  if (handle.type === 'secret') throw codedError(TypeError, 'ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE', 'Invalid key object type secret, expected private or public.');
+  return handle;
+};
+
 // secret key bytes from a KeyObject or buffer source
 const secretBytes = (key, encoding) => {
   const handle = keyObjects.get(key);
@@ -1241,7 +1323,7 @@ const secretBytes = (key, encoding) => {
 export const createSecretKey = (key, encoding) => keyObject('secret', Buffer.from(bytesOf(key, 'key', encoding)));
 
 export const createPublicKey = key => {
-  const handle = keyHandle(key, false);
+  const handle = publicHandle(key);
   return keyObject('public', handle.type === 'public' ? handle.data : nativePublicDer(handle.data));
 };
 
@@ -1343,50 +1425,51 @@ export const generateKey = (type, options, callback) => {
   });
 };
 
-const isDigest = name => {
-  let ok = 0;
-  Porffor.c`{
-  EVP_MD *md = porf_crypto_md(${name});
-  ${ok} = md != NULL;
-  EVP_MD_free(md);
-}`;
-  return ok === 1;
-};
+// the last keys used stay parsed
+const parsedKeys = new Array(16).fill(null);
+let nextParsed = 0;
 
-const validateDigest = algorithm => {
-  if (algorithm == null) return undefined;
-  validateString(algorithm, 'algorithm');
-  if (!isDigest(algorithm)) throw codedError(TypeError, 'ERR_CRYPTO_INVALID_DIGEST', `Invalid digest: ${algorithm}`);
-  return algorithm;
-};
-
-// signs data, the signature or null; given a signature verifies it: 1 valid, 0 invalid, -1 failed
-const nativeSignVerify = (der, priv, digest, data, signature, padding, saltLength) => {
-  let p = 0, n = 0, result = -1;
-  Porffor.c`{
-  EVP_PKEY *k = porf_crypto_key(${der}, (i32)porf_jv_val(${priv}));
-  EVP_MD *md = porf_jv_type(${digest}) == 0 ? NULL : porf_crypto_md(${digest});
-  EVP_MD_CTX *mc = EVP_MD_CTX_new();
-  EVP_PKEY_CTX *c = NULL;
-  const i32 sign = porf_jv_type(${signature}) == 0;
-  const char *name = md ? EVP_MD_get0_name(md) : NULL;
-  if ((porf_jv_type(${digest}) == 0 || md) && (sign ? EVP_DigestSignInit_ex(mc, &c, name, NULL, NULL, k, NULL) : EVP_DigestVerifyInit_ex(mc, &c, name, NULL, NULL, k, NULL)) > 0 &&
-    (porf_jv_type(${padding}) == 0 || EVP_PKEY_CTX_set_rsa_padding(c, (i32)porf_jv_val(${padding})) > 0) && (porf_jv_type(${saltLength}) == 0 || EVP_PKEY_CTX_set_rsa_pss_saltlen(c, (i32)porf_jv_val(${saltLength})) > 0)) {
-    size_t len = 0;
-    if (!sign) ${result} = EVP_DigestVerify(mc, porf_crypto_in(${signature}), porf_crypto_len(${signature}), porf_crypto_in(${data}), porf_crypto_len(${data})) == 1;
-      else if (EVP_DigestSign(mc, NULL, &len, porf_crypto_in(${data}), porf_crypto_len(${data})) > 0) {
-        unsigned char *out = malloc(len);
-        if (EVP_DigestSign(mc, out, &len, porf_crypto_in(${data}), porf_crypto_len(${data})) > 0) {
-          ${p} = (f64)(u64)out;
-          ${n} = len;
-        } else free(out);
-      }
+const parsedKey = handle => {
+  if (handle.parsed) return handle.parsed;
+  const der = handle.data, priv = handle.type === 'private' ? 1 : 0, oldest = parsedKeys[nextParsed];
+  if (oldest) {
+    const old = oldest.parsed;
+    Porffor.c`EVP_PKEY_free((EVP_PKEY*)(u64)porf_jv_val(${old}));`;
+    oldest.parsed = 0;
   }
-  EVP_MD_CTX_free(mc);
-  EVP_MD_free(md);
-  EVP_PKEY_free(k);
+  parsedKeys[nextParsed] = handle;
+  nextParsed = (nextParsed + 1) % parsedKeys.length;
+  let key = 0;
+  Porffor.c`${key} = (f64)(u64)porf_crypto_key(${der}, (i32)porf_jv_val(${priv}));`;
+  return handle.parsed = key;
+};
+
+// signs, or verifies when given a signature
+const signJob = (handle, digest, hashed, data, signature, options, callback, queue, convert) => {
+  const key = parsedKey(handle), copy = callback === undefined ? 0 : 1, [ padding, saltLength ] = signOptions(options);
+  let job = 0;
+  Porffor.c`{
+  EVP_MD *md = porf_jv_type(${digest}) == 0 ? NULL : porf_crypto_md(${digest});
+  if (md || porf_jv_type(${digest}) == 0) {
+    porf_crypto_job *j = calloc(1, sizeof(*j));
+    j->key = (EVP_PKEY*)(u64)porf_jv_val(${key});
+    EVP_PKEY_up_ref(j->key);
+    j->md = md;
+    j->hashed = porf_jv_val(${hashed}) != 0;
+    j->padding = porf_jv_type(${padding}) == 0 ? 0 : (i32)porf_jv_val(${padding});
+    j->has_salt = porf_jv_type(${saltLength}) != 0;
+    if (j->has_salt) j->salt = (i32)porf_jv_val(${saltLength});
+    porf_crypto_input(j, ${data}, (i32)porf_jv_val(${copy}));
+    if (porf_jv_type(${signature}) != 0) {
+      j->result = -1;
+      j->sig_len = porf_crypto_len(${signature});
+      j->sig = memcpy(malloc(j->sig_len + 1), porf_crypto_in(${signature}), j->sig_len);
+    }
+    ${job} = (f64)(u64)j;
+  }
 }`;
-  return signature === undefined ? take(p, n) : result;
+  if (!job) throw errInvalidDigest(digest);
+  return runJob(job, callback, queue, convert);
 };
 
 // der (ec)dsa signature <-> r || s of size bytes each, null when malformed
@@ -1429,51 +1512,68 @@ const signOptions = options => {
   return [ padding, saltLength ?? (padding === 6 ? -2 : undefined) ];
 };
 
-export const sign = (algorithm, data, key) => {
-  algorithm = validateDigest(algorithm);
+const signData = (algorithm, hashed, data, key, callback, queue) => {
+  if (algorithm != null) validateString(algorithm, 'algorithm');
   data = bytesOf(data, 'data');
-  const handle = privateHandle(key);
-  const out = nativeSignVerify(handle.data, 1, algorithm, data, undefined, ...signOptions(key));
-  if (!out) throw osslError('Operation failed');
-  const size = p1363Size(handle, key);
-  return size ? convertP1363(out, size, 1) : out;
+  const handle = privateHandle(key), size = p1363Size(handle, key);
+  return signJob(handle, algorithm ?? undefined, hashed, data, undefined, key, callback, queue, size ? out => convertP1363(out, size, 1) : undefined);
 };
 
-export const verify = (algorithm, data, key, signature) => {
-  algorithm = validateDigest(algorithm);
+export const sign = (algorithm, data, key, callback) => {
+  if (callback === undefined) return signData(algorithm, 0, data, key);
+  validateFunction(callback, 'callback');
+  signData(algorithm, 0, data, key, callback, queueWork);
+};
+
+const verifyData = (algorithm, hashed, data, key, signature, callback, queue) => {
+  if (algorithm != null) validateString(algorithm, 'algorithm');
   data = bytesOf(data, 'data');
   signature = bytesOf(signature, 'signature');
-  const handle = keyHandle(key, false), size = p1363Size(handle, key);
+  const handle = publicHandle(key), size = p1363Size(handle, key);
   if (size) {
     signature = convertP1363(signature, size, 0);
-    if (!signature) return false;
+    if (!signature) return callback === undefined ? false : nextTick(callback, null, false);
   }
-  const result = nativeSignVerify(handle.data, handle.type === 'private' ? 1 : 0, algorithm, data, signature, ...signOptions(key));
-  if (result < 0) throw osslError('Operation failed');
-  return result === 1;
+  return signJob(handle, algorithm ?? undefined, hashed, data, signature, key, callback, queue);
 };
 
-// signs and verifies everything written to it in one go
+export const verify = (algorithm, data, key, signature, callback) => {
+  if (callback === undefined) return verifyData(algorithm, 0, data, key, signature);
+  validateFunction(callback, 'callback');
+  verifyData(algorithm, 0, data, key, signature, callback, queueWork);
+};
+
 export class Sign {
   #algorithm;
-  #chunks = [];
+  #ctx;
 
   constructor(algorithm) {
     validateString(algorithm, 'algorithm');
-    this.#algorithm = validateDigest(algorithm);
+    this.#algorithm = algorithm;
+    this.#ctx = hashNew(algorithm);
+    if (!this.#ctx) throw errInvalidDigest(algorithm);
+  }
+
+  // signing or verifying finishes the context
+  #digest() {
+    const ctx = this.#ctx;
+    if (!ctx) throw errNotInitialised();
+    this.#ctx = 0;
+    return hashFinal(ctx);
   }
 
   update(data, encoding) {
-    this.#chunks.push(bytesOf(data, 'data', encoding));
+    if (!this.#ctx) throw errNotInitialised();
+    hashUpdate(this.#ctx, bytesOf(data, 'data', encoding));
     return this;
   }
 
   sign(privateKey, encoding) {
-    return encode(sign(this.#algorithm, Buffer.concat(this.#chunks), privateKey), encoding);
+    return encode(signData(this.#algorithm, 1, this.#digest(), privateKey), encoding);
   }
 
   verify(key, signature, encoding) {
-    return verify(this.#algorithm, Buffer.concat(this.#chunks), key, bytesOf(signature, 'signature', encoding));
+    return verifyData(this.#algorithm, 1, this.#digest(), key, bytesOf(signature, 'signature', encoding));
   }
 }
 
@@ -1670,79 +1770,99 @@ const rsaAlgorithm = (name, key, hash) => {
   return { name, modulusLength, publicExponent: new Uint8Array(Buffer.from(e.length % 2 ? '0' + e : e, 'hex')), hash };
 };
 
-const signVerify = (algorithm, key, data, signature) => {
+const promised = start => new Promise((resolve, reject) => start((err, value) => err ? reject(err) : resolve(value)));
+
+const digestJob = (ctx, mac, data) => {
+  let job = 0;
+  Porffor.c`{
+  porf_crypto_job *j = calloc(1, sizeof(*j));
+  if (porf_jv_val(${mac})) j->mac = (EVP_MAC_CTX*)(u64)porf_jv_val(${ctx});
+    else j->hash = (EVP_MD_CTX*)(u64)porf_jv_val(${ctx});
+  porf_crypto_input(j, ${data}, 1);
+  ${job} = (f64)(u64)j;
+}`;
+  return job;
+};
+const runDigest = (ctx, mac, data) => {
+  const job = digestJob(ctx, mac, data);
+  return promised(callback => runJob(job, callback, queueWork));
+};
+
+const signVerify = async (algorithm, key, data, signature) => {
   const normalized = normalize(algorithm), { name, saltLength } = normalized, op = signature === undefined ? 'sign' : 'verify';
   const slot = cryptoKeys.get(key), keyObject = slot.key;
   if (!slot.usages.includes(op)) throw new DOMException(`Unable to use this key to ${op}`, 'InvalidAccessError');
   if (name !== slot.algorithm.name) throw new DOMException('Key algorithm mismatch', 'InvalidAccessError');
   data = viewOf(data);
   if (name === 'HMAC') {
-    const mac = createHmac(nodeHash(slot.algorithm.hash), keyObject).update(data).digest();
-    return op === 'sign' ? toArrayBuffer(mac) : signature.byteLength === mac.length && timingSafeEqual(signature, mac);
+    const expected = signature && Buffer.from(signature);
+    const mac = await runDigest(macNew(nodeHash(slot.algorithm.hash), secretBytes(keyObject)), 1, data);
+    return op === 'sign' ? mac.buffer : expected.byteLength === mac.length && timingSafeEqual(expected, mac);
   }
   const digest = name === 'ECDSA' ? nodeHash(normalized.hash) : name === 'Ed25519' ? null : nodeHash(slot.algorithm.hash);
   const options = { key: keyObject, dsaEncoding: 'ieee-p1363', padding: name === 'RSA-PSS' ? 6 : name === 'RSASSA-PKCS1-v1_5' ? 1 : undefined, saltLength };
-  if (op === 'sign') return toArrayBuffer(sign(digest, data, options));
+  if (op === 'sign') return (await promised(callback => sign(digest, data, options, callback))).buffer;
   try {
-    return verify(digest, data, options, viewOf(signature));
+    return await promised(callback => verify(digest, data, options, signature, callback));
   } catch {
     return false;
   }
 };
 
-// aes-gcm with the tag appended to the ciphertext, null when decryption fails
-const aesGcm = (key, iv, data, aad, tagLength, decrypt) => {
-  let p = 0, n = 0;
+// 0 for impossible parameters
+const gcmJob = (secret, iv, data, aad, tag, decrypt) => {
+  let job = 0;
   Porffor.c`{
-  const u32 klen = porf_crypto_len(${key}), tag = (u32)porf_jv_val(${tagLength}), dec = porf_jv_val(${decrypt}) != 0;
-  const u32 len = porf_crypto_len(${data}) - (dec ? tag : 0);
-  const unsigned char *in = porf_crypto_in(${data});
-  unsigned char *buf = malloc(len + tag + 1);
+  const u32 klen = porf_crypto_len(${secret}), size = porf_crypto_len(${data}), tag = (u32)porf_jv_val(${tag}), dec = porf_jv_val(${decrypt}) != 0;
   EVP_CIPHER *cipher = EVP_CIPHER_fetch(NULL, klen == 16 ? "AES-128-GCM" : klen == 24 ? "AES-192-GCM" : "AES-256-GCM", NULL);
   EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
-  int out = 0, fin = 0;
-  if (EVP_CipherInit_ex2(c, cipher, NULL, NULL, !dec, NULL)
+  int n;
+  if ((!dec || size >= tag)
+    && EVP_CipherInit_ex2(c, cipher, NULL, NULL, !dec, NULL)
     && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_IVLEN, porf_crypto_len(${iv}), NULL)
-    && EVP_CipherInit_ex2(c, NULL, porf_crypto_in(${key}), porf_crypto_in(${iv}), !dec, NULL)
-    && (porf_jv_type(${aad}) == 0 || EVP_CipherUpdate(c, NULL, &out, porf_crypto_in(${aad}), porf_crypto_len(${aad})))
-    && (!dec || EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, tag, (void*)(in + len)))
-    && EVP_CipherUpdate(c, buf, &out, in, len)
-    && EVP_CipherFinal_ex(c, buf + out, &fin)
-    && (dec || EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, tag, buf + out + fin))) {
-    ${p} = (f64)(u64)buf;
-    ${n} = out + fin + (dec ? 0 : tag);
-  } else free(buf);
+    && EVP_CipherInit_ex2(c, NULL, porf_crypto_in(${secret}), porf_crypto_in(${iv}), !dec, NULL)
+    && (porf_jv_type(${aad}) == 0 || EVP_CipherUpdate(c, NULL, &n, porf_crypto_in(${aad}), porf_crypto_len(${aad})))
+    && (!dec || EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, tag, (void*)(porf_crypto_in(${data}) + size - tag)))) {
+    porf_crypto_job *j = calloc(1, sizeof(*j));
+    j->cipher = c;
+    j->tag = tag;
+    porf_crypto_input(j, ${data}, 1);
+    if (dec) j->in_len -= tag;
+    ${job} = (f64)(u64)j;
+  } else EVP_CIPHER_CTX_free(c);
   ERR_clear_error();
-  EVP_CIPHER_CTX_free(c);
   EVP_CIPHER_free(cipher);
 }`;
-  return take(p, n);
+  return job;
 };
 
-const encryptDecrypt = (algorithm, key, data, op) => {
+const encryptDecrypt = async (algorithm, key, data, op) => {
   const { name, iv, additionalData, tagLength = 128 } = normalize(algorithm);
   const slot = cryptoKeys.get(key);
   if (!slot.usages.includes(op)) throw new DOMException(`Unable to use this key to ${op}`, 'InvalidAccessError');
   if (name !== slot.algorithm.name) throw new DOMException('Key algorithm mismatch', 'InvalidAccessError');
   data = viewOf(data);
-  const tag = tagLength >> 3, decrypt = op === 'decrypt' ? 1 : 0;
-  const out = decrypt && data.byteLength < tag ? null : aesGcm(keyObjects.get(slot.key).data, viewOf(iv), data, additionalData && viewOf(additionalData), tag, decrypt);
-  if (!out) throw new DOMException('The operation failed for an operation-specific reason', 'OperationError');
-  return toArrayBuffer(out);
+  const job = gcmJob(secretBytes(slot.key), viewOf(iv), data, additionalData && viewOf(additionalData), tagLength >> 3, op === 'decrypt' ? 1 : 0);
+  try {
+    if (job) return (await promised(callback => runJob(job, callback, queueWork))).buffer;
+  } catch {}
+  throw new DOMException('The operation failed for an operation-specific reason', 'OperationError');
 };
 
-const deriveBits = (algorithm, baseKey, length, op) => {
+const deriveBits = async (algorithm, baseKey, length, op) => {
   const { name, hash, salt, info, iterations } = normalize(algorithm);
   const slot = cryptoKeys.get(baseKey);
   if (!slot.usages.includes(op)) throw new DOMException(`baseKey does not have ${op} usage`, 'InvalidAccessError');
   if (name !== slot.algorithm.name) throw new DOMException('Key algorithm mismatch', 'InvalidAccessError');
   if (length == null) throw new DOMException('length cannot be null', 'OperationError');
   if (length % 8 !== 0) throw new DOMException('length must be a multiple of 8', 'OperationError');
-  const key = keyObjects.get(slot.key).data;
-  if (name === 'HKDF') return hkdfSync(nodeHash(hash), key, viewOf(salt), viewOf(info), length >> 3);
+  const key = secretBytes(slot.key);
+  if (name === 'HKDF') return promised(callback => hkdf(nodeHash(hash), key, viewOf(salt), viewOf(info), length >> 3, callback));
   if (iterations === 0) throw new DOMException('iterations cannot be zero', 'OperationError');
-  return toArrayBuffer(pbkdf2Sync(key, viewOf(salt), iterations, length >> 3, nodeHash(hash)));
+  return (await promised(callback => pbkdf2(key, viewOf(salt), iterations, length >> 3, nodeHash(hash), callback))).buffer;
 };
+
+const generatePair = (type, options) => promised(callback => makeKeyPair(type, options, callback, queueWork));
 
 const importAsymmetric = (format, keyData, name, namedCurve) => {
   if (format === 'jwk') return keyData.d === undefined ? createPublicKey({ key: keyData, format }) : createPrivateKey({ key: keyData, format });
@@ -1762,7 +1882,7 @@ const jwkAlg = algorithm => {
 
 export const subtle = {
   async digest(algorithm, data) {
-    return toArrayBuffer(createHash(nodeHash(algorithm)).update(viewOf(data)).digest());
+    return (await runDigest(hashNew(nodeHash(algorithm)), 0, viewOf(data))).buffer;
   },
 
   async generateKey(algorithm, extractable, usages) {
@@ -1770,12 +1890,12 @@ export const subtle = {
     const { name, hash } = algorithm;
     if (name === 'HMAC') {
       const length = algorithm.length ?? (hash.name === 'SHA-384' || hash.name === 'SHA-512' ? 1024 : 512);
-      return cryptoKey(createSecretKey(randomBytes(length >> 3)), { name, length, hash }, usages, extractable);
+      return cryptoKey(await promised(callback => generateKey('hmac', { length }, callback)), { name, length, hash }, usages, extractable);
     }
-    if (name === 'AES-GCM') return cryptoKey(createSecretKey(randomBytes(algorithm.length >> 3)), { name, length: algorithm.length }, usages, extractable);
-    if (name === 'ECDSA') return keyPair(generateKeyPairSync('ec', { namedCurve: curves[algorithm.namedCurve] }), { name, namedCurve: algorithm.namedCurve }, extractable, usages);
-    if (name === 'Ed25519') return keyPair(generateKeyPairSync('ed25519'), { name }, extractable, usages);
-    const keys = generateKeyPairSync('rsa', { modulusLength: algorithm.modulusLength, publicExponent: algorithm.publicExponent.reduce((n, b) => n * 256 + b, 0) });
+    if (name === 'AES-GCM') return cryptoKey(await promised(callback => generateKey('aes', { length: algorithm.length }, callback)), { name, length: algorithm.length }, usages, extractable);
+    if (name === 'ECDSA') return keyPair(await generatePair('ec', { namedCurve: curves[algorithm.namedCurve] }), { name, namedCurve: algorithm.namedCurve }, extractable, usages);
+    if (name === 'Ed25519') return keyPair(await generatePair('ed25519'), { name }, extractable, usages);
+    const keys = await generatePair('rsa', { modulusLength: algorithm.modulusLength, publicExponent: algorithm.publicExponent.reduce((n, b) => n * 256 + b, 0) });
     return keyPair(keys, rsaAlgorithm(name, keys.publicKey, hash), extractable, usages);
   },
 
@@ -1847,7 +1967,7 @@ export const subtle = {
   async deriveKey(algorithm, baseKey, derivedKeyAlgorithm, extractable, usages) {
     const derived = normalize(derivedKeyAlgorithm);
     const length = derived.length ?? (derived.name === 'HMAC' ? (derived.hash.name === 'SHA-384' || derived.hash.name === 'SHA-512' ? 1024 : 512) : undefined);
-    return subtle.importKey('raw', deriveBits(algorithm, baseKey, length, 'deriveKey'), derivedKeyAlgorithm, extractable, usages);
+    return subtle.importKey('raw', await deriveBits(algorithm, baseKey, length, 'deriveKey'), derivedKeyAlgorithm, extractable, usages);
   }
 };
 

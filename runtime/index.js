@@ -1,9 +1,9 @@
-#!/usr/bin/env -S node --experimental-import-text --disable-warning=ExperimentalWarning
+#!/usr/bin/env -S node --experimental-import-text --disable-warning=ExperimentalWarning --stack-size=7000
 import fs from 'node:fs';
 import { isatty } from 'node:tty';
 import { spawnSync } from 'node:child_process';
 import runtimeImports, { globals as runtimeGlobals } from './node/sources.js';
-import { hashId, isEsmSource, absolute, toPosix } from '../compiler/modules.js';
+import { absolute, buildDirOf, hashId, isEsmSource, toPosix } from '../compiler/modules.js';
 import parseSource from '../compiler/parser/index.js';
 import '../compiler/prefs.js';
 globalThis.version = 'alpha 1 (ba4813d 2026-07-15)';
@@ -14,6 +14,39 @@ if (typeof process === 'undefined' && typeof Deno !== 'undefined') {
 }
 
 const ansi = code => process.stdout.isTTY ? `\x1B[${code}m` : '';
+
+// flag: help text
+const flags = {
+  'O(0|1|2|3)': 'Optimization level (default: 3)',
+  t: 'Force parsing input as TypeScript',
+  d: 'Debug mode (include names and debug logs)',
+  safe: 'Safe mode (error on unsafe Porffor features)'
+};
+const moreFlags = {
+  o: 'Output path',
+  module: 'Parse input as a module (detected like node otherwise)',
+  jN: 'Parallel C compile jobs for module builds (default: CPU count)',
+  'define:a.b=x': 'Replace reads of a.b with x',
+  'alias:pkg=target': 'Resolve pkg to another package or file, or with no target to an empty module',
+  'conditions=a,b': 'Extra package.json export conditions',
+  'include=dir,...': 'Also compile the files in these directories, for computed requires',
+  'expose-gc': 'Define gc()',
+  'no-gc': 'Never collect garbage',
+  'compress-data': 'Compress static data in the output',
+  'compiler=cmd': 'C compiler (default: $CC, or clang or cc)',
+  'cxx=cmd': 'C++ compiler (default: $CXX, or clang++ or c++)',
+  'march=cpu': 'Passed to the C compiler',
+  'flto[=thin]': 'Link time optimization',
+  musl: 'Static x86_64 linux binary, built with zig',
+  s: 'Strip the binary',
+  'no-lld': 'Do not link with lld on linux',
+  'pgo[=/a,/b]': 'Build, train on a run (servers load the given paths), and rebuild with its profile',
+  'pgo-gen[=dir]': 'Build a binary that writes profiles',
+  'pgo-use=path': 'Build with a profile, or a directory of them',
+  'parse-only': 'Stop after parsing',
+  'profile-compiler': 'Log general compiler performance (on by default when compiling to a file)',
+  quiet: 'Do not log'
+};
 
 const help = () => {
   // description + version
@@ -37,33 +70,12 @@ const help = () => {
 
   // flags
   console.log(`\n${ansi(1)}${ansi(4)}Flags${ansi(0)}`);
-  for (let [ flag, desc ] of Object.entries({
-    'On': `Optimization level, use -O(0|${ansi(1)}1${ansi(0)}|2|3)`,
-    t: 'Force parsing input as TypeScript',
-    d: 'Debug mode (include names and debug logs)',
-    safe: 'Safe mode (error on unsafe Porffor features)'
-  })) {
-    flag = '-' + flag;
-    if (flag.length > 3) flag = '-' + flag;
-
+  const all = process.argv.includes('all');
+  for (let [ flag, desc ] of Object.entries(all ? { ...flags, ...moreFlags } : flags)) {
+    flag = (/^(?:.|O\(.*|jN)$/.test(flag) ? '-' : '--') + flag;
     console.log(`  ${ansi(1)}${flag}${ansi(0)}${' '.repeat(36 - flag.length)}${desc}`);
   }
-
-  // niche flags
-  if (process.argv.includes('all')) {
-    for (let [ flag, desc ] of Object.entries({
-      'profile-compiler': 'Log general compiler performance (on by default when compiling to a file)',
-      module: 'Parse input as a module (detected like node otherwise)',
-      'jN': 'Parallel C compile jobs for module builds (default: CPU count)',
-    })) {
-      flag = '-' + flag;
-      if (flag.length > 3) flag = '-' + flag;
-
-      console.log(`  ${ansi(1)}${flag}${ansi(0)}${' '.repeat(36 - flag.length)}${desc}`);
-    }
-  } else {
-    console.log(`  ${ansi(90)}(To view all flags use --help all)${ansi(0)}`);
-  }
+  if (!all) console.log(`  ${ansi(90)}(To view all flags use --help all)${ansi(0)}`);
 
   console.log();
   process.exit(0);
@@ -72,9 +84,9 @@ const help = () => {
 const compile = async (source, module, opts) => (await import('../compiler/index.js')).default(source, module, { runtimeImports, runtimeGlobals, ...opts });
 
 // node style: porf [...options] [script.js | -e code | -p code | -] [...args]
-const VALUE_OPTIONS = [ '-e', '--eval', '-p', '--print', '-pe', '-r', '--require', '--import', '--input-type', '-C', '--conditions', '--loader', '--experimental-loader', '--env-file', '--title', '--disable-warning', '--redirect-warnings', '--test-reporter', '--test-reporter-destination', '--watch-path', '--inspect-port' ];
+const VALUE_OPTIONS = [ '-e', '--eval', '-p', '--print', '-pe', '-r', '--require', '--import', '--input-type', '-C', '--conditions', '--loader', '--experimental-loader', '--env-file', '--env-file-if-exists', '--title', '--disable-warning', '--redirect-warnings', '--test-reporter', '--test-reporter-destination', '--watch-path', '--inspect-port' ];
 
-const execArgv = [], prefArgs = [], preload = [], conditions = [];
+const execArgv = [], prefArgs = [], preload = [], conditions = [], envFiles = [];
 let evalSource = null, print = false, check = false, inputType = null;
 const readOptions = (list, record) => {
   let i = 0;
@@ -92,6 +104,9 @@ const readOptions = (list, record) => {
     prefArgs.push(name !== arg && !VALUE_OPTIONS.includes(name) ? arg : name);
 
     switch (name) {
+      case '--env-file': case '--env-file-if-exists':
+        envFiles.push([ value, name === '--env-file' ]);
+        break;
       case '-C': case '--conditions':
         conditions.push(value);
         break;
@@ -112,6 +127,14 @@ const readOptions = (list, record) => {
     }
   }
   return i;
+};
+
+// node style location then error, the parser appends the position to its messages
+const syntaxError = (e, entry) => {
+  if (!(e instanceof SyntaxError)) throw e;
+  const file = e.file ?? entry, at = / \((\d+):\d+\)$/.exec(e.message);
+  console.error(`${file.endsWith(']') ? file.slice(file.lastIndexOf('/') + 1) : file}${at ? ':' + at[1] : ''}\n\n${e.name}: ${at ? e.message.slice(0, at.index) : e.message}`);
+  process.exit(1);
 };
 
 const args = process.argv.slice(2);
@@ -141,7 +164,11 @@ if (args[scriptAt] === 'c' || args[scriptAt] === 'native' || options.includes('-
   const file = globalThis.file = nonFlagArgs[0];
   Prefs.target = command;
   const source = fs.readFileSync(file, 'utf8');
-  await compile(source, Prefs.module ?? isEsmSource(fs.realpathSync(file), source));
+  try {
+    await compile(source, Prefs.module ?? isEsmSource(fs.realpathSync(file), source));
+  } catch (e) {
+    syntaxError(e, file);
+  }
   process.exit(0);
 }
 
@@ -177,72 +204,46 @@ if (evalSource != null) {
 
 const module = Prefs.module ?? isEsmSource(entry, source);
 if (print) {
-  const body = parseSource(source, { module }).body;
-  const last = body.at(-1);
+  let last;
+  try {
+    last = parseSource(source, { module }).body.at(-1);
+  } catch (e) {
+    syntaxError(e, entry);
+  }
   if (last?.type === 'ExpressionStatement') source = `${source.slice(0, last.start)}process.stdout.write(require('node:util').format((${source.slice(last.expression.start, last.expression.end)})) + '\\n');${source.slice(last.end)}`;
 }
 // preloads join the entry's first line, keeping its line numbers
 const preloadPath = x => x[0] === '.' ? `${cwd}/${x}` : x;
 source = preload.map(x => module ? `import ${JSON.stringify(preloadPath(x))};` : `require(${JSON.stringify(preloadPath(x))});`).join('') + source;
 
-// node style location then error, the parser appends the position to its messages
-const syntaxError = e => {
-  const at = / \((\d+):\d+\)$/.exec(e.message);
-  console.error(`${entry.endsWith(']') ? entry.slice(entry.lastIndexOf('/') + 1) : entry}:${at?.[1] ?? 1}\n\n${e.name}: ${at ? e.message.slice(0, at.index) : e.message}`);
-  process.exit(1);
-};
-
 if (check) {
   try {
     parseSource(source, { module, topReturn: !module });
   } catch (e) {
-    if (!(e instanceof SyntaxError)) throw e;
-    syntaxError(e);
+    syntaxError(e, entry);
   }
   process.exit(0);
 }
 
 // binary cached with the entry's units, eval code keyed by its content
 globalThis.file = evalSource != null ? `${entry}-${hashId(source)}` : entry;
-const buildDir = `${process.env.HOME}/.cache/porffor/build/${hashId(globalThis.file)}`;
-fs.mkdirSync(buildDir, { recursive: true });
-const bin = `${buildDir}/run`;
-Object.assign(Prefs, { target: 'native', o: `${bin}.${process.pid}`, quiet: !isatty(1), run: true });
-
-// concurrent runs of one entry share its build dir
-const lock = `${buildDir}/lock`;
-for (;;) {
-  try {
-    fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
-    break;
-  } catch {}
-  // a lock whose owner died is stale, an empty one is still being written unless it is old
-  try {
-    const pid = +fs.readFileSync(lock, 'utf8');
-    if (pid > 0) process.kill(pid, 0);
-      else if (Date.now() - fs.statSync(lock).mtimeMs > 1000) fs.rmSync(lock, { force: true });
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-  } catch {
-    fs.rmSync(lock, { force: true });
-  }
-}
+// a binary per set of flags, so other builds don't replace it
+const bin = `${buildDirOf(globalThis.file)}/run-${hashId(JSON.stringify([ execArgv, process.env.NODE_OPTIONS, process.env.CC, process.env.CXX ]))}`;
+Object.assign(Prefs, { target: 'native', o: bin, quiet: !isatty(1), run: true });
 
 try {
-  const started = Date.now();
   await compile(source, module, { file: entry });
-
-  // a split build with no unit rebuilt keeps the last binary: macos vets every new executable on its first run
-  const mtime = x => fs.statSync(`${buildDir}/${x}`).mtimeMs;
-  const relinked = !fs.existsSync(bin) || !fs.existsSync(`${buildDir}/flags`) || mtime('flags') < started || fs.readdirSync(buildDir).some(x => x.endsWith('.o') && mtime(x) >= mtime('run'));
-  if (relinked) fs.renameSync(Prefs.o, bin);
-    else fs.rmSync(Prefs.o);
 } catch (e) {
-  fs.rmSync(Prefs.o, { force: true });
-  if (!(e instanceof SyntaxError)) throw e;
-  fs.rmSync(lock, { force: true });
-  syntaxError(e);
-} finally {
-  fs.rmSync(lock, { force: true });
+  syntaxError(e, entry);
+}
+
+// set variables win
+for (const [ file, required ] of envFiles.reverse()) {
+  if (fs.existsSync(file)) process.loadEnvFile(file);
+    else if (required) {
+      console.error(`porf: ${file}: not found`);
+      process.exit(9);
+    }
 }
 
 // the program replaces this process, its argv node's: options, then the script, then its arguments

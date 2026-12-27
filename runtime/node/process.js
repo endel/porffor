@@ -1,12 +1,12 @@
 import './c-helpers.js';
 import { EventEmitter } from './events.js';
-import { Buffer } from './buffer.js';
-import { onBeforeExit, onExit, nextTick, setUncaughtHandler, run, activeResources } from './internal/loop.js';
+import { onBeforeExit, onExit, nextTick, setUncaughtHandler, setConsoleErrorHandler, run, activeResources } from './internal/loop.js';
 import { errInvalidArgType, errInvalidArgValue, errUncaughtExceptionCaptureAlreadySet, errUnhandledRejection } from './internal/errors.js';
 import { parseFileMode, validateFunction, validateObject } from './internal/validators.js';
-import { writeFd, adoptBytes, errnoError, signalNumber, cStrings } from './internal/bytes.js';
+import { writeFd, writeError, errnoError, signalNumber, cStrings } from './internal/bytes.js';
 import { getcwd, setCwd, platform } from './internal/host.js';
 import { readEnvFile } from './internal/dotenv.js';
+import { openStdio } from './internal/stdio.js';
 
 Porffor.c`
 #include <sys/ioctl.h>
@@ -148,7 +148,30 @@ const rusage = thread => {
   return out;
 };
 
-const maxRss = () => rusage(0)[2] * 1024;
+const residentSize = () => {
+  let out = 0;
+  Porffor.c`{
+#ifdef __APPLE__
+  mach_task_basic_info_data_t info;
+  mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+  if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) ${out} = (f64)info.resident_size;
+#else
+  FILE *f = fopen("/proc/self/statm", "r");
+  unsigned long long pages;
+  if (f && fscanf(f, "%*u %llu", &pages) == 1) ${out} = (f64)pages * sysconf(_SC_PAGESIZE);
+  if (f) fclose(f);
+#endif
+}`;
+  return out;
+};
+
+// [ used, total, limit ] of the gc heap
+export const heapUsage = () => {
+  let used = 0, total = 0, limit = 0;
+  Porffor.c`porf_gc_usage(&${used}, &${total});
+${limit} = PORF_HEAP_LIMIT;`;
+  return [ used, total, limit ];
+};
 
 const validCpuTime = (prev, name) => {
   const value = prev[name];
@@ -239,16 +262,6 @@ exit((i32)porf_jv_val(${code}));
 `;
 };
 
-const readStdin = () => {
-  let p = 0, n = 0;
-  Porffor.c`{
-  size_t len;
-  ${p} = (f64)(u64)porf_node_slurp(stdin, &len);
-  ${n} = len;
-}`;
-  return Object.setPrototypeOf(adoptBytes(p, n), Buffer.prototype);
-};
-
 // 1 set, 0 unset in the real environment (getenv, TZ)
 const nativeSetEnv = (key, value, set) => {
   Porffor.c`{
@@ -321,69 +334,6 @@ const envTraps = {
   }
 };
 
-const writable = fd => {
-  const stream = new EventEmitter();
-  stream.fd = fd;
-  stream.writable = true;
-  stream.isTTY = isTTY(fd);
-  if (stream.isTTY) {
-    [ stream.columns, stream.rows ] = windowSize(fd);
-    stream.columns ||= Number(env.COLUMNS) || 80;
-    stream.rows ||= Number(env.LINES) || 24;
-  }
-  stream.write = (chunk, encoding, callback) => {
-    if (typeof encoding === 'function') callback = encoding;
-      else if (typeof chunk === 'string' && encoding != null && !/^utf-?8$/i.test(encoding)) chunk = Buffer.from(chunk, encoding);
-    writeFd(fd, chunk);
-    if (callback) nextTick(callback, null);
-    return true;
-  };
-  stream.end = (chunk, encoding, callback) => {
-    if (typeof chunk === 'function') {
-      callback = chunk;
-      chunk = null;
-    }
-    if (chunk != null) stream.write(chunk, encoding);
-    nextTick(() => {
-      stream.emit('finish');
-      if (callback) callback();
-    });
-    return stream;
-  };
-  stream.hasColors = () => stream.isTTY;
-  stream.getColorDepth = () => stream.isTTY ? 8 : 1;
-  return stream;
-};
-
-// stdin as a file (internal/stdin streams ttys, pipes and sockets): read whole once someone listens
-const stdin = new EventEmitter();
-stdin.fd = 0;
-stdin.isTTY = isTTY(0);
-stdin.encoding = null;
-stdin.setEncoding = encoding => {
-  stdin.encoding = encoding;
-  return stdin;
-};
-stdin.resume = stdin.pause = stdin.ref = stdin.unref = stdin.setRawMode = () => stdin;
-const stdinData = () => {
-  const data = readStdin();
-  return stdin.encoding ? data.toString(stdin.encoding) : data;
-};
-stdin.on('newListener', name => {
-  if (stdin.reading || (name !== 'data' && name !== 'end' && name !== 'readable')) return;
-  stdin.reading = true;
-  nextTick(() => {
-    const data = stdinData();
-    if (data.length > 0) stdin.emit('data', data);
-    stdin.emit('end');
-    stdin.emit('close');
-  });
-});
-stdin[Symbol.asyncIterator] = async function* () {
-  const data = stdinData();
-  if (data.length > 0) yield data;
-};
-
 const startTime = monotonic();
 
 const hrtime = time => {
@@ -396,8 +346,12 @@ hrtime.bigint = () => {
   return BigInt(s) * 1000000000n + BigInt(ns);
 };
 
-const memoryUsage = () => ({ rss: maxRss(), heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });
-memoryUsage.rss = maxRss;
+// array buffers live in the heap, so nothing is external
+const memoryUsage = () => {
+  const [ heapUsed, heapTotal ] = heapUsage();
+  return { rss: residentSize(), heapTotal, heapUsed, external: 0, arrayBuffers: 0 };
+};
+memoryUsage.rss = residentSize;
 
 const emitExit = () => {
   if (process._exiting) return;
@@ -434,9 +388,6 @@ const process = Object.assign(new Process(), {
   _exiting: false,
   noDeprecation: execArgv.includes('--no-deprecation'),
   sourceMapsEnabled: execArgv.includes('--enable-source-maps'),
-  stdin,
-  stdout: writable(1),
-  stderr: writable(2),
   hrtime,
   memoryUsage,
   uptime: () => {
@@ -531,16 +482,26 @@ const process = Object.assign(new Process(), {
 });
 setCwd(() => process.cwd());
 
+let stdout, stderr;
+Object.defineProperties(process, {
+  stdout: { get: () => stdout ??= openStdio(1), enumerable: true, configurable: true },
+  stderr: { get: () => stderr ??= openStdio(2), enumerable: true, configurable: true }
+});
+
 // node's default 'warning' listener, unless --no-warnings
 let traceHintShown = false;
 if (!execArgv.includes('--no-warnings') && env.NODE_NO_WARNINGS !== '1') process.on('warning', warning => {
+  for (let i = 0; i < execArgv.length; i++) {
+    const option = execArgv[i] === '--disable-warning' ? `--disable-warning=${execArgv[i + 1]}` : execArgv[i];
+    if (option === `--disable-warning=${warning.name}` || option === `--disable-warning=${warning.code}`) return;
+  }
   let message = `(node:${process.pid}) ${warning.code ? `[${warning.code}] ` : ''}${warning}`;
   if (typeof warning.detail === 'string') message += `\n${warning.detail}`;
   if (!traceHintShown) {
     message += `\n(Use \`node --trace-${warning.name === 'DeprecationWarning' ? 'deprecation' : 'warnings'} ...\` to show where the warning was created)`;
     traceHintShown = true;
   }
-  process.stderr.write(message + '\n');
+  writeFd(2, message + '\n');
 });
 
 // what node does with an error nothing handled: show it, then exit (1) through 'exit'
@@ -585,6 +546,8 @@ setUncaughtHandler(err => {
   triggerUncaught(err, 'uncaughtException');
   return true;
 });
+
+setConsoleErrorHandler(errno => triggerUncaught(writeError(errno), 'uncaughtException'));
 
 // a throw nothing caught outside any callback (top-level code): that code is abandoned, the loop runs on
 __Porffor_setFatalHook(err => {

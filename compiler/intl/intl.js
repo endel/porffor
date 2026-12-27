@@ -531,11 +531,37 @@ const I$canonicalizeLocaleList = locales => {
 };
 
 const I$DEFAULT_LOCALE = 'en-US';
-const I$availableLangs = I$lazy(() => I$table('af:,am:,ar:,as:,az:,be:,bg:,bn:,bs:,ca:,cs:,cy:,da:,de:,el:,en:,es:,et:,eu:,fa:,fi:,fil:,fr:,ga:,gl:,gu:,gv:,ha:,he:,hi:,hr:,hu:,hy:,id:,ig:,is:,it:,ja:,ka:,kk:,km:,kn:,ko:,ky:,ln:,lo:,lt:,lv:,mk:,ml:,mn:,mr:,ms:,my:,nb:,ne:,nl:,nn:,no:,or:,pa:,pl:,ps:,pt:,ro:,ru:,sd:,si:,sk:,sl:,so:,sq:,sr:,sv:,sw:,ta:,te:,th:,tk:,tr:,uk:,ur:,uz:,vi:,yo:,yue:,zh:,zu:'));
-const I$isAvailable = I$memo(locale => {
-  const r = I$tagInfo(locale);
-  return r !== null && !r.variants.length && !r.exts.length && !r.pu && I$availableLangs()[r.lang] !== undefined;
+// languages with data per service: only some regions (=) or all but some (!)
+const I$LANGUAGES = 'af|am|ar|as|az|be|bg|bn|bs|ca|cs|cy|da|de|el|en|es|et|eu|fa|fi|fil|fr|ga|gl|gu|gv|ha|he|hi|hr|hu|hy|id|ig|is|it|ja|ka|kk|km|kn|ko|ky|ln|lo|lt|lv|mk|ml|mn|mr|ms|my|nb|ne|nl|nn|no|or|pa|pl|ps|pt|ro|ru|sd|si|sk|sl|so|sq|sr|sv|sw|ta|te|th|tk|tr|uk|ur|uz|vi|yo|yue|zh|zu';
+const I$SERVICE_LANGUAGES = {
+  NumberFormat: 'en=US,GB,CA,AU,NZ,IE,IN,ZA|cs|da|de!AT,CH,LI|es=ES,EA,IC,PH,419,MX,US|fi|fr!CA,CH,LU,MA|he|hi|id|it!CH|ja|ko|nb|nl!BQ|pl|pt!AO,CH,CV,GQ,GW,LU,MO,MZ,ST,TL|ru!UA|sv|th|tr|uk|vi|zh',
+  DateTimeFormat: 'en=US,GB,CA,AU,NZ,IE,IN,ZA|ca|cs|da|de|el|es=ES,BR,BZ,EA,GQ,IC|et|eu|fi|fr!BE,CA,CH,DJ,DZ,MR,SY,TD,TN,VU|gl|he|hi|hr!BA|hu|id|it!CH|ja|ko!CN|lt|lv|nb|nl!BE|pl|pt=BR|ro|ru|sk|sl|sv=SE|tr!CY|uk|vi|zh=CN,Hans',
+  PluralRules: I$LANGUAGES.replace('|pt|', '|pt!PT|'),
+  RelativeTimeFormat: 'en=US|pl',
+  ListFormat: 'en=US|de|es!DO,PY,US|fr|it|ja|ko|nl|pl|pt=BR|ru|zh!Hant,HK,MO,TW',
+  DisplayNames: 'en=US',
+  DurationFormat: 'en=US|de|ja|ko',
+  // languages using the root order
+  Collator: 'en|ca|de|eu|fr!CA|ga|gv|id|it|ms|nl|pt|so|sw|zu',
+  Segmenter: I$LANGUAGES
+};
+const I$serviceLanguages = I$memo(service => {
+  const out = I$objCreate(null), rows = I$splitStr(I$SERVICE_LANGUAGES[service], '|');
+  for (let i = 0; i < rows.length; i++) {
+    const only = rows[i].indexOf('='), except = rows[i].indexOf('!'), at = only === -1 ? except : only;
+    if (at === -1) out[rows[i]] = [ false, [] ];
+    else out[rows[i].slice(0, at)] = [ only !== -1, I$splitStr(rows[i].slice(at + 1), ',') ];
+  }
+  return out;
 });
+const I$isAvailable = (service, locale) => {
+  const r = I$tagInfo(locale);
+  if (r === null || r.variants.length || r.exts.length || r.pu) return false;
+  const row = I$serviceLanguages(service)[r.lang];
+  if (row === undefined) return false;
+  if (r.region && I$contains(row[1], I$asciiUpper(r.region)) !== row[0]) return false;
+  return !r.script || I$contains(row[1], I$titleCase(r.script)) === row[0];
+};
 const I$removeUnicodeExt = locale => {
   const x = locale.indexOf('-x-');
   const head = x === -1 ? locale : locale.slice(0, x), tail = x === -1 ? '' : locale.slice(x);
@@ -555,20 +581,27 @@ const I$unicodeExtOf = locale => {
   while (j < parts.length && parts[j].length !== 1) j++;
   return '-' + I$join(parts.slice(0, j), '-');
 };
-const I$bestAvailableLocale = locale => {
+const I$LATIN_AMERICA = [ 'AR', 'BO', 'BR', 'BZ', 'CL', 'CO', 'CR', 'CU', 'DO', 'EC', 'GT', 'HN', 'NI', 'PA', 'PE', 'PR', 'PY', 'SV', 'UY', 'VE' ];
+const I$bestAvailableLocale = (service, locale) => {
   let candidate = locale;
   while (true) {
-    if (I$isAvailable(candidate)) return candidate;
+    if (I$isAvailable(service, candidate)) return candidate;
     let pos = candidate.lastIndexOf('-');
     if (pos === -1) return undefined;
     if (pos >= 2 && candidate[pos - 2] === '-') pos -= 2;
     candidate = candidate.slice(0, pos);
   }
 };
-const I$matchInfo = I$memo(locale => [ I$bestAvailableLocale(I$removeUnicodeExt(locale)), I$unicodeExtOf(locale) ]);
-const I$lookupMatcher = requested => {
+const I$matchInfo = I$memo(key => {
+  const space = key.indexOf(' '), service = key.slice(0, space), locale = key.slice(space + 1), tag = I$removeUnicodeExt(locale);
+  let found = I$bestAvailableLocale(service, tag);
+  // es-419 is closer than es for numbers
+  if (found === 'es' && service === 'NumberFormat' && I$contains(I$LATIN_AMERICA, tag.slice(3))) found = 'es-419';
+  return [ found, I$unicodeExtOf(locale) ];
+});
+const I$lookupMatcher = (service, requested) => {
   for (let i = 0; i < requested.length; i++) {
-    const m = I$matchInfo(requested[i]);
+    const m = I$matchInfo(service + ' ' + requested[i]);
     if (m[0] !== undefined) return { locale: m[0], extension: m[1] };
   }
   return { locale: I$DEFAULT_LOCALE, extension: '' };
@@ -596,8 +629,8 @@ const I$insertUnicodeExt = (locale, keywords) => {
   const s = x === -1 ? locale + ext : locale.slice(0, x) + ext + locale.slice(x);
   return I$canonicalizeTag(s);
 };
-const I$resolveLocale = (requested, options, relevantKeys, localeData) => {
-  const r = I$lookupMatcher(requested);
+const I$resolveLocale = (service, requested, options, relevantKeys, localeData) => {
+  const r = I$lookupMatcher(service, requested);
   const foundLocale = r.locale;
   const keywords = r.extension ? I$uKeywords(r.extension) : [];
   const result = I$objCreate(null);
@@ -636,12 +669,12 @@ const I$resolveLocale = (requested, options, relevantKeys, localeData) => {
   result.locale = I$insertUnicodeExt(foundLocale, supported);
   return result;
 };
-const I$supportedLocales = (requested, options) => {
+const I$supportedLocales = (service, requested, options) => {
   options = I$coerceOptionsToObject(options);
   I$getLocaleMatcher(options);
   const out = [];
   for (let i = 0; i < requested.length; i++) {
-    if (I$matchInfo(requested[i])[0] !== undefined) I$push(out, requested[i]);
+    if (I$matchInfo(service + ' ' + requested[i])[0] !== undefined) I$push(out, requested[i]);
   }
   return I$createArray(out);
 };
@@ -660,7 +693,7 @@ const I$digitsFor = nu => {
   return out;
 };
 const I$CALENDARS = [ 'buddhist', 'chinese', 'coptic', 'dangi', 'ethioaa', 'ethiopic', 'gregory', 'hebrew', 'indian', 'islamic-civil', 'islamic-tbla', 'islamic-umalqura', 'iso8601', 'japanese', 'persian', 'roc' ];
-const I$COLLATIONS = [ 'compat', 'dict', 'emoji', 'eor', 'phonebk', 'phonetic', 'pinyin', 'searchjl', 'stroke', 'trad', 'unihan', 'zhuyin' ];
+const I$COLLATIONS = [ 'emoji', 'eor', 'phonebk' ];
 const I$UNITS = [ 'acre', 'bit', 'byte', 'celsius', 'centimeter', 'day', 'degree', 'fahrenheit', 'fluid-ounce', 'foot', 'gallon', 'gigabit', 'gigabyte', 'gram', 'hectare', 'hour', 'inch', 'kilobit', 'kilobyte', 'kilogram', 'kilometer', 'liter', 'megabit', 'megabyte', 'meter', 'microsecond', 'mile', 'mile-scandinavian', 'milliliter', 'millimeter', 'millisecond', 'minute', 'month', 'nanosecond', 'ounce', 'percent', 'petabyte', 'pound', 'second', 'stone', 'terabit', 'terabyte', 'week', 'yard', 'year' ];
 
 const I$likelyData = I$lazy(() => I$table('aa:Latn-ET,aaa:Latn-NG,aae:Latn-IT,aao:Arab-DZ,aas:Latn-TZ,ab:Cyrl-GE,abc:Latn-PH,acn:Latn-CN,adx:Tibt-CN,ae:Avst-IR,af:Latn-ZA,ago:Latn-PG,ak:Latn-GH,akk:Xsux-IQ,am:Ethi-ET,ami:Latn-TW,an:Latn-ES,aog:Latn-PG,apc:Arab-SY,ar:Arab-EG,arc:Armi-IR,ary:Arab-MA,as:Beng-IN,ast:Latn-ES,av:Cyrl-RU,ay:Latn-BO,az:Latn-AZ,ba:Cyrl-RU,bal:Arab-PK,ban:Latn-ID,bap:Deva-NP,bar:Latn-AT,bax:Bamu-CM,bcg:Latn-GN,be:Cyrl-BY,bfy:Deva-IN,bg:Cyrl-BG,bgx:Grek-TR,bho:Deva-IN,bi:Latn-VU,bik:Latn-PH,bit:Latn-PG,bm:Latn-ML,bmf:Latn-SL,bn:Beng-BD,bnc:Latn-PH,bnn:Latn-TW,bo:Tibt-CN,bob:Latn-KE,bok:Latn-CG,br:Latn-FR,bs:Latn-BA,btv:Deva-PK,bua:Cyrl-RU,bye:Latn-PG,ca:Latn-ES,can:Latn-PG,cax:Latn-BO,cde:Telu-IN,ce:Cyrl-RU,ch:Latn-GU,chm:Cyrl-RU,chr:Cher-US,cir:Latn-NC,cja:Arab-KH,ckb:Arab-IQ,cmr:Latn-MM,co:Latn-FR,cop:Copt-EG,cr:Cans-CA,crh:Cyrl-UA,cs:Latn-CZ,cu:Cyrl-RU,cup:Latn-US,cv:Cyrl-RU,cy:Latn-GB,da:Latn-DK,de:Latn-DE,def:Arab-IR,del:Latn-US,den:Latn-CA,dev:Latn-PG,dif:Latn-AU,din:Latn-SS,dni:Latn-ID,doi:Deva-IN,don:Latn-PG,drl:Latn-AU,dtp:Latn-MY,duz:Latn-CM,dv:Thaa-MV,dz:Tibt-BT,ecy:Cprt-CY,ee:Latn-GH,egy:Egyp-EG,el:Grek-GR,ema:Latn-NG,en:Latn-US,end:Latn-ID,eo:Latn-001,era:Taml-IN,err:Latn-AU,es:Latn-ES,et:Latn-EE,eu:Latn-ES,fa:Arab-IR,ff:Latn-SN,fi:Latn-FI,fil:Latn-PH,fit:Latn-SE,fj:Latn-FJ,fo:Latn-FO,for:Latn-PG,fr:Latn-FR,frc:Latn-US,frd:Latn-ID,frk:Latn-DE,frm:Latn-FR,fro:Latn-FR,frp:Latn-FR,frq:Latn-PG,frr:Latn-DE,frs:Latn-DE,frt:Latn-VU,fy:Latn-NL,ga:Latn-IE,gag:Latn-MD,gal:Latn-TL,gba:Latn-CF,gd:Latn-GB,gdj:Latn-AU,gl:Latn-ES,gmy:Linb-GR,gn:Latn-PY,gon:Deva-IN,got:Goth-UA,grb:Latn-LR,gu:Gujr-IN,gv:Latn-IM,gvr:Deva-NP,ha:Latn-NG,hai:Latn-CA,hak:Hans-CN,haw:Latn-US,he:Hebr-IL,hi:Deva-IN,hif:Deva-FJ,hmn:Latn-CN,hnj:Hmnp-US,ho:Latn-PG,hr:Latn-HR,hsn:Hans-CN,ht:Latn-HT,hu:Latn-HU,huw:Latn-ID,hy:Armn-AM,hyw:Armn-AM,hz:Latn-NA,ia:Latn-001,id:Latn-ID,ie:Latn-EE,ig:Latn-NG,ii:Yiii-CN,ik:Latn-US,io:Latn-001,is:Latn-IS,isn:Latn-TZ,iso:Latn-NG,it:Latn-IT,iu:Cans-CA,ja:Jpan-JP,jal:Latn-ID,jbo:Latn-001,jrb:Hebr-IL,jv:Latn-ID,ka:Geor-GE,kaa:Cyrl-UZ,kac:Latn-MM,kak:Latn-PH,kaw:Bali-ID,kbd:Cyrl-RU,kdt:Thai-TH,kdz:Latn-CM,kg:Latn-CD,khb:Talu-CN,kht:Mymr-IN,ki:Latn-KE,kj:Latn-NA,kk:Cyrl-KZ,kl:Latn-GL,kln:Latn-KE,km:Khmr-KH,kml:Latn-PH,kn:Knda-IN,knn:Deva-IN,ko:Kore-KR,kok:Deva-IN,kpe:Latn-LR,kr:Latn-NG,krl:Latn-RU,krw:Latn-LR,ks:Arab-IN,ktz:Latn-NA,ku:Latn-TR,kv:Cyrl-RU,kw:Latn-GB,kwv:Latn-TD,ky:Cyrl-KG,la:Latn-VA,lah:Arab-PK,lb:Latn-LU,lcp:Thai-CN,lcq:Latn-ID,let:Latn-PG,lg:Latn-UG,li:Latn-NL,lis:Lisu-CN,ln:Latn-CD,lo:Laoo-LA,lol:Latn-CD,lt:Latn-LT,ltg:Latn-LV,lu:Latn-CD,lud:Latn-RU,lul:Latn-SS,luy:Latn-KE,lv:Latn-LV,mai:Deva-IN,man:Latn-GM,mfa:Arab-TH,mg:Latn-MG,mh:Latn-MH,mi:Latn-NZ,min:Latn-ID,mk:Cyrl-MK,ml:Mlym-IN,mn:Cyrl-MN,mni:Beng-IN,mnw:Mymr-MM,mom:Latn-NI,mr:Deva-IN,mry:Latn-PH,ms:Latn-MY,mt:Latn-MT,mtm:Cyrl-RU,mwr:Deva-IN,my:Mymr-MM,na:Latn-NR,nan:Hans-CN,nb:Latn-NO,nbr:Latn-NG,nd:Latn-ZW,ne:Deva-NP,new:Deva-NP,ng:Latn-NA,ngt:Laoo-LA,ngv:Latn-CM,nl:Latn-NL,nn:Latn-NO,no:Latn-NO,nod:Lana-TH,non:Runr-SE,not:Latn-PE,now:Latn-TZ,nr:Latn-ZA,nun:Latn-MM,nv:Latn-US,ny:Latn-MW,nyc:Latn-CD,nyn:Latn-UG,oc:Latn-FR,oj:Cans-CA,om:Latn-ET,one:Latn-CA,opa:Latn-NG,or:Orya-IN,os:Cyrl-GE,osa:Osge-US,pa:Guru-IN,pap:Latn-CW,pau:Latn-PW,pdt:Latn-CA,peo:Xpeo-IR,phn:Phnx-LB,phr:Arab-PK,pi:Sinh-IN,pij:Latn-CO,pl:Latn-PL,prc:Arab-AF,pre:Latn-ST,prt:Thai-TH,ps:Arab-AF,pt:Latn-BR,pub:Latn-IN,pwn:Latn-TW,qu:Latn-PE,raj:Deva-IN,rhg:Rohg-MM,rki:Mymr-MM,rm:Latn-CH,rmx:Latn-VN,rn:Latn-BI,ro:Latn-RO,roc:Latn-VN,rom:Latn-RO,ru:Cyrl-RU,rue:Cyrl-UA,rw:Latn-RW,sa:Deva-IN,sat:Olck-IN,sc:Latn-IT,sd:Arab-PK,se:Latn-NO,sec:Latn-CA,set:Latn-ID,sg:Latn-CF,sga:Latn-IE,sgs:Latn-LT,si:Sinh-LK,sk:Latn-SK,sl:Latn-SI,sm:Latn-WS,sn:Latn-ZW,snz:Latn-PG,so:Latn-SO,sog:Sogd-UZ,sq:Latn-AL,sr:Cyrl-RS,srx:Deva-IN,ss:Latn-ZA,st:Latn-ZA,str:Latn-CA,su:Latn-ID,sub:Latn-CD,suj:Latn-TZ,suz:Sunu-NP,sv:Latn-SE,sw:Latn-TZ,swb:Arab-YT,syr:Syrc-IQ,ta:Taml-IN,tag:Latn-SD,taj:Deva-NP,tao:Latn-TW,tay:Latn-TW,tdd:Tale-CN,te:Telu-IN,tg:Cyrl-TJ,th:Thai-TH,the:Deva-NP,thu:Latn-SS,ti:Ethi-ET,tk:Latn-TM,tkl:Latn-TK,tkr:Latn-AZ,tly:Latn-AZ,tmh:Latn-NE,tn:Latn-ZA,to:Latn-TO,tpi:Latn-PG,tr:Latn-TR,trv:Latn-TW,ts:Latn-ZA,tsu:Latn-TW,tt:Cyrl-RU,ttt:Latn-AZ,tue:Latn-CO,tvd:Latn-NG,tvl:Latn-TV,twm:Deva-IN,two:Latn-BW,txo:Toto-IN,ty:Latn-PF,tyj:Latn-VN,ug:Arab-CN,uga:Ugar-SY,uk:Cyrl-UA,unr:Beng-IN,ur:Arab-PK,uz:Latn-UZ,vai:Vaii-LR,vaj:Latn-NA,ve:Latn-ZA,vi:Latn-VN,vic:Latn-SX,vo:Latn-001,vro:Latn-EE,wa:Latn-BE,waw:Latn-BR,wed:Latn-PG,weo:Latn-ID,wo:Latn-SN,won:Latn-CD,xch:Latn-US,xco:Chrs-UZ,xh:Latn-ZA,xmf:Geor-GE,xny:Latn-AU,yam:Latn-CM,yes:Latn-NG,yet:Latn-ID,yi:Hebr-UA,yo:Latn-NG,yrl:Latn-BR,yue:Hant-HK,yug:Cyrl-RU,za:Latn-CN,zap:Latn-MX,zgh:Tfng-MA,zh:Hans-CN,zom:Latn-IN,zu:Latn-ZA,zza:Latn-TR,AD:ca-Latn,AE:ar-Arab,AF:fa-Arab,AL:sq-Latn,AM:hy-Armn,AN:pap-Latn,AO:pt-Latn,AR:es-Latn,AS:sm-Latn,AT:de-Latn,AW:nl-Latn,AX:sv-Latn,AZ:az-Latn,BA:bs-Latn,BD:bn-Beng,BE:nl-Latn,BF:fr-Latn,BG:bg-Cyrl,BH:ar-Arab,BI:rn-Latn,BJ:fr-Latn,BL:fr-Latn,BN:ms-Latn,BO:es-Latn,BQ:pap-Latn,BR:pt-Latn,BT:dz-Tibt,BU:my-Mymr,BV:no-Latn,BY:be-Cyrl,CC:ms-Arab,CD:fr-Latn,CF:sg-Latn,CG:fr-Latn,CH:de-Latn,CI:fr-Latn,CL:es-Latn,CM:fr-Latn,CN:zh-Hans,CO:es-Latn,CR:es-Latn,CS:sr-Cyrl,CU:es-Latn,CV:pt-Latn,CW:pap-Latn,CY:el-Grek,CZ:cs-Latn,DD:de-Latn,DE:de-Latn,DJ:fr-Latn,DK:da-Latn,DO:es-Latn,DY:fr-Latn,DZ:ar-Arab,EA:es-Latn,EC:es-Latn,EE:et-Latn,EG:ar-Arab,EH:ar-Arab,ER:ti-Ethi,ES:es-Latn,ET:am-Ethi,FI:fi-Latn,FO:fo-Latn,FR:fr-Latn,FX:fr-Latn,GA:fr-Latn,GE:ka-Geor,GF:fr-Latn,GH:ak-Latn,GL:kl-Latn,GN:fr-Latn,GP:fr-Latn,GQ:es-Latn,GR:el-Grek,GT:es-Latn,GW:pt-Latn,HK:zh-Hant,HN:es-Latn,HR:hr-Latn,HT:ht-Latn,HU:hu-Latn,HV:fr-Latn,IC:es-Latn,ID:id-Latn,IL:he-Hebr,IN:hi-Deva,IQ:ar-Arab,IR:fa-Arab,IS:is-Latn,IT:it-Latn,JO:ar-Arab,JP:ja-Jpan,KE:sw-Latn,KG:ky-Cyrl,KH:km-Khmr,KM:ar-Arab,KP:ko-Kore,KR:ko-Kore,KW:ar-Arab,KZ:ru-Cyrl,LA:lo-Laoo,LB:ar-Arab,LI:de-Latn,LK:si-Sinh,LS:st-Latn,LT:lt-Latn,LU:fr-Latn,LV:lv-Latn,LY:ar-Arab,MA:ar-Arab,MC:fr-Latn,MD:ro-Latn,ME:sr-Latn,MF:fr-Latn,MG:mg-Latn,MK:mk-Cyrl,ML:bm-Latn,MM:my-Mymr,MN:mn-Cyrl,MO:zh-Hant,MQ:fr-Latn,MR:ar-Arab,MT:mt-Latn,MU:fr-Latn,MV:dv-Thaa,MX:es-Latn,MY:ms-Latn,MZ:pt-Latn,NA:af-Latn,NC:fr-Latn,NE:ha-Latn,NH:bi-Latn,NI:es-Latn,NL:nl-Latn,NO:nb-Latn,NP:ne-Deva,NT:ar-Arab,OM:ar-Arab,PA:es-Latn,PE:es-Latn,PF:fr-Latn,PG:tpi-Latn,PH:fil-Latn,PK:ur-Arab,PL:pl-Latn,PM:fr-Latn,PR:es-Latn,PS:ar-Arab,PT:pt-Latn,PW:pau-Latn,PY:gn-Latn,PZ:es-Latn,QA:ar-Arab,RE:fr-Latn,RH:sn-Latn,RO:ro-Latn,RS:sr-Cyrl,RU:ru-Cyrl,RW:rw-Latn,SA:ar-Arab,SC:fr-Latn,SD:ar-Arab,SE:sv-Latn,SI:sl-Latn,SJ:nb-Latn,SK:sk-Latn,SM:it-Latn,SN:wo-Latn,SO:so-Latn,SR:nl-Latn,SS:ar-Arab,ST:pt-Latn,SU:ru-Cyrl,SV:es-Latn,SY:ar-Arab,TD:ar-Arab,TF:fr-Latn,TG:fr-Latn,TH:th-Thai,TJ:tg-Cyrl,TK:tkl-Latn,TL:pt-Latn,TM:tk-Latn,TN:ar-Arab,TO:to-Latn,TP:pt-Latn,TR:tr-Latn,TV:tvl-Latn,TW:zh-Hant,TZ:sw-Latn,UA:uk-Cyrl,UG:sw-Latn,UY:es-Latn,UZ:uz-Latn,VA:it-Latn,VD:vi-Latn,VE:es-Latn,VN:vi-Latn,VU:bi-Latn,WF:fr-Latn,WS:sm-Latn,XK:sq-Latn,YD:ar-Arab,YE:ar-Arab,YT:fr-Latn,YU:sr-Cyrl,ZR:fr-Latn,ZW:sn-Latn,419:es-Latn,Adlm:ff-GN,Arab:ar-EG,Armn:hy-AM,Bali:ban-ID,Beng:bn-BD,Bopo:zh-TW,Brai:fr-FR,Cans:iu-CA,Cher:chr-US,Cyrl:ru-RU,Deva:hi-IN,Ethi:am-ET,Geor:ka-GE,Grek:el-GR,Gujr:gu-IN,Guru:pa-IN,Hang:ko-KR,Hani:zh-CN,Hans:zh-CN,Hant:zh-TW,Hebr:he-IL,Hira:ja-JP,Jamo:ko-KR,Jpan:ja-JP,Kana:ja-JP,Khmr:km-KH,Knda:kn-IN,Kore:ko-KR,Laoo:lo-LA,Mlym:ml-IN,Mong:mn-CN,Mymr:my-MM,Olck:sat-IN,Orya:or-IN,Shaw:en-GB,Sinh:si-LK,Taml:ta-IN,Telu:te-IN,Thaa:dv-MV,Thai:th-TH,Tibt:bo-CN,Tfng:zgh-MA,Vaii:vai-LR,Yiii:ii-CN,Copt:cop-EG,Goth:got-UA,Runr:non-SE,Syrc:syr-IQ,Ogam:sga-IE,Bamu:bax-CM,Lisu:lis-CN,Java:jv-ID,Sund:su-ID,Tale:tdd-CN,Talu:khb-CN,Lana:nod-TH,Nkoo:man-GN,Hmng:hnj-LA,Ugar:uga-SY,Xpeo:peo-IR,Phnx:phn-LB,Egyp:egy-EG,Linb:gmy-GR,Cprt:ecy-CY,Osge:osa-US,Rohg:rhg-MM,Yezi:ku-GE,Toto:txo-IN,Kawi:kaw-ID,Nagm:unr-IN,Gara:wo-SN,Gukh:gvr-NP,Krai:bap-IN,Onao:unr-IN,Sunu:suz-NP,az-IQ:Arab,az-IR:Arab,az-RU:Cyrl,az-Arab:IR,bap-Krai:IN,en-Shaw:GB,ff-Adlm:GN,ha-CM:Arab,ha-SD:Arab,hak-TW:Hant,hak-Hant:TW,hnj-Hmng:LA,kk-AF:Arab,kk-CN:Arab,kk-IR:Arab,kk-MN:Arab,kk-Arab:CN,ku-LB:Arab,ku-Arab:IQ,ku-Yezi:GE,ky-CN:Arab,ky-TR:Latn,ky-Arab:CN,ky-Latn:TR,man-Nkoo:GN,mn-CN:Mong,mn-Mong:CN,ms-CC:Arab,nan-TW:Hant,nan-Hant:TW,pa-PK:Arab,pa-Arab:PK,sd-IN:Deva,sd-Deva:IN,sr-ME:Latn,sr-RO:Latn,sr-TR:Latn,tg-PK:Arab,tg-Arab:PK,ug-KZ:Cyrl,ug-MN:Cyrl,ug-Cyrl:KZ,unr-NP:Deva,unr-Deva:NP,uz-AF:Arab,uz-CN:Cyrl,uz-Arab:AF,yue-CN:Hans,yue-Hans:CN,zh-AU:Hant,zh-BN:Hant,zh-GB:Hant,zh-GF:Hant,zh-HK:Hant,zh-ID:Hant,zh-MO:Hant,zh-PA:Hant,zh-PF:Hant,zh-PH:Hant,zh-PZ:Hant,zh-SR:Hant,zh-TH:Hant,zh-TW:Hant,zh-UK:Hant,zh-US:Hant,zh-VD:Hant,zh-VN:Hant,zh-Bopo:TW,zh-Hant:TW,Arab-AZ:az,Arab-BN:ms,Arab-BU:rhg,Arab-CN:ug,Arab-GB:ur,Arab-ID:ms,Arab-IN:ur,Arab-KH:cja,Arab-MM:rhg,Arab-MN:kk,Arab-MU:ur,Arab-NG:ha,Arab-TH:mfa,Arab-TJ:fa,Arab-TR:apc,Arab-UK:ur,Arab-YT:swb,Cyrl-AF:kaa,Cyrl-AL:mk,Cyrl-AZ:az,Cyrl-BA:sr,Cyrl-GE:ab,Cyrl-GR:mk,Cyrl-IR:kaa,Cyrl-MD:uk,Cyrl-ME:sr,Cyrl-RO:bg,Cyrl-SK:uk,Cyrl-TR:kbd,Cyrl-UZ:uz,Cyrl-XK:sr,Deva-BT:ne,Deva-FJ:hif,Deva-MU:bho,Deva-PK:btv,Grek-TR:bgx,Hant-CA:yue,Hant-CN:yue,Hebr-SE:yi,Hebr-UA:yi,Hebr-US:yi,Latn-AF:tk,Latn-AM:ku,Latn-BU:kac,Latn-CN:za,Latn-CS:sr,Latn-CY:tr,Latn-DZ:fr,Latn-GE:ku,Latn-IR:tk,Latn-KM:fr,Latn-MA:fr,Latn-MK:sq,Latn-MM:kac,Latn-MR:fr,Latn-RS:sr,Latn-RU:krl,Latn-SU:krl,Latn-SY:ku,Latn-TD:fr,Latn-TN:fr,Latn-TW:trv,Latn-UA:pl,Latn-YU:sr,Mymr-IN:kht,Mymr-TH:mnw,Thai-CN:lcp,Thai-KH:kdt,Thai-LA:kdt,Zinh-AD:ca,Zinh-AE:ar,Zinh-AF:fa,Zinh-AL:sq,Zinh-AM:hy,Zinh-AN:pap,Zinh-AO:pt,Zinh-AR:es,Zinh-AS:sm,Zinh-AT:de,Zinh-AW:nl,Zinh-AX:sv,Zinh-AZ:az,Zinh-BA:bs,Zinh-BD:bn,Zinh-BE:nl,Zinh-BF:fr,Zinh-BG:bg,Zinh-BH:ar,Zinh-BI:rn,Zinh-BJ:fr,Zinh-BL:fr,Zinh-BN:ms,Zinh-BO:es,Zinh-BQ:pap,Zinh-BR:pt,Zinh-BT:dz,Zinh-BU:my,Zinh-BV:no,Zinh-BY:be,Zinh-CC:ms,Zinh-CD:fr,Zinh-CF:sg,Zinh-CG:fr,Zinh-CH:de,Zinh-CI:fr,Zinh-CL:es,Zinh-CM:fr,Zinh-CN:zh,Zinh-CO:es,Zinh-CR:es,Zinh-CS:sr,Zinh-CU:es,Zinh-CV:pt,Zinh-CW:pap,Zinh-CY:el,Zinh-CZ:cs,Zinh-DD:de,Zinh-DE:de,Zinh-DJ:fr,Zinh-DK:da,Zinh-DO:es,Zinh-DY:fr,Zinh-DZ:ar,Zinh-EA:es,Zinh-EC:es,Zinh-EE:et,Zinh-EG:ar,Zinh-EH:ar,Zinh-ER:ti,Zinh-ES:es,Zinh-ET:am,Zinh-FI:fi,Zinh-FO:fo,Zinh-FR:fr,Zinh-FX:fr,Zinh-GA:fr,Zinh-GE:ka,Zinh-GF:fr,Zinh-GH:ak,Zinh-GL:kl,Zinh-GN:fr,Zinh-GP:fr,Zinh-GQ:es,Zinh-GR:el,Zinh-GT:es,Zinh-GW:pt,Zinh-HK:zh,Zinh-HN:es,Zinh-HR:hr,Zinh-HT:ht,Zinh-HU:hu,Zinh-HV:fr,Zinh-IC:es,Zinh-ID:id,Zinh-IL:he,Zinh-IN:hi,Zinh-IQ:ar,Zinh-IR:fa,Zinh-IS:is,Zinh-IT:it,Zinh-JO:ar,Zinh-JP:ja,Zinh-KE:sw,Zinh-KG:ky,Zinh-KH:km,Zinh-KM:ar,Zinh-KP:ko,Zinh-KR:ko,Zinh-KW:ar,Zinh-KZ:ru,Zinh-LA:lo,Zinh-LB:ar,Zinh-LI:de,Zinh-LK:si,Zinh-LS:st,Zinh-LT:lt,Zinh-LU:fr,Zinh-LV:lv,Zinh-LY:ar,Zinh-MA:ar,Zinh-MC:fr,Zinh-MD:ro,Zinh-ME:sr,Zinh-MF:fr,Zinh-MG:mg,Zinh-MK:mk,Zinh-ML:bm,Zinh-MM:my,Zinh-MN:mn,Zinh-MO:zh,Zinh-MQ:fr,Zinh-MR:ar,Zinh-MT:mt,Zinh-MU:fr,Zinh-MV:dv,Zinh-MX:es,Zinh-MY:ms,Zinh-MZ:pt,Zinh-NA:af,Zinh-NC:fr,Zinh-NE:ha,Zinh-NH:bi,Zinh-NI:es,Zinh-NL:nl,Zinh-NO:nb,Zinh-NP:ne,Zinh-NT:ar,Zinh-OM:ar,Zinh-PA:es,Zinh-PE:es,Zinh-PF:fr,Zinh-PG:tpi,Zinh-PH:fil,Zinh-PK:ur,Zinh-PL:pl,Zinh-PM:fr,Zinh-PR:es,Zinh-PS:ar,Zinh-PT:pt,Zinh-PW:pau,Zinh-PY:gn,Zinh-PZ:es,Zinh-QA:ar,Zinh-RE:fr,Zinh-RH:sn,Zinh-RO:ro,Zinh-RS:sr,Zinh-RU:ru,Zinh-RW:rw,Zinh-SA:ar,Zinh-SC:fr,Zinh-SD:ar,Zinh-SE:sv,Zinh-SI:sl,Zinh-SJ:nb,Zinh-SK:sk,Zinh-SM:it,Zinh-SN:wo,Zinh-SO:so,Zinh-SR:nl,Zinh-SS:ar,Zinh-ST:pt,Zinh-SU:ru,Zinh-SV:es,Zinh-SY:ar,Zinh-TD:ar,Zinh-TF:fr,Zinh-TG:fr,Zinh-TH:th,Zinh-TJ:tg,Zinh-TK:tkl,Zinh-TL:pt,Zinh-TM:tk,Zinh-TN:ar,Zinh-TO:to,Zinh-TP:pt,Zinh-TR:tr,Zinh-TV:tvl,Zinh-TW:zh,Zinh-TZ:sw,Zinh-UA:uk,Zinh-UG:sw,Zinh-UY:es,Zinh-UZ:uz,Zinh-VA:it,Zinh-VD:vi,Zinh-VE:es,Zinh-VN:vi,Zinh-VU:bi,Zinh-WF:fr,Zinh-WS:sm,Zinh-XK:sq,Zinh-YD:ar,Zinh-YE:ar,Zinh-YT:fr,Zinh-YU:sr,Zinh-ZR:fr,Zinh-ZW:sn,Zinh-419:es,Zyyy-AD:ca,Zyyy-AE:ar,Zyyy-AF:fa,Zyyy-AL:sq,Zyyy-AM:hy,Zyyy-AN:pap,Zyyy-AO:pt,Zyyy-AR:es,Zyyy-AS:sm,Zyyy-AT:de,Zyyy-AW:nl,Zyyy-AX:sv,Zyyy-AZ:az,Zyyy-BA:bs,Zyyy-BD:bn,Zyyy-BE:nl,Zyyy-BF:fr,Zyyy-BG:bg,Zyyy-BH:ar,Zyyy-BI:rn,Zyyy-BJ:fr,Zyyy-BL:fr,Zyyy-BN:ms,Zyyy-BO:es,Zyyy-BQ:pap,Zyyy-BR:pt,Zyyy-BT:dz,Zyyy-BU:my,Zyyy-BV:no,Zyyy-BY:be,Zyyy-CC:ms,Zyyy-CD:fr,Zyyy-CF:sg,Zyyy-CG:fr,Zyyy-CH:de,Zyyy-CI:fr,Zyyy-CL:es,Zyyy-CM:fr,Zyyy-CN:zh,Zyyy-CO:es,Zyyy-CR:es,Zyyy-CS:sr,Zyyy-CU:es,Zyyy-CV:pt,Zyyy-CW:pap,Zyyy-CY:el,Zyyy-CZ:cs,Zyyy-DD:de,Zyyy-DE:de,Zyyy-DJ:fr,Zyyy-DK:da,Zyyy-DO:es,Zyyy-DY:fr,Zyyy-DZ:ar,Zyyy-EA:es,Zyyy-EC:es,Zyyy-EE:et,Zyyy-EG:ar,Zyyy-EH:ar,Zyyy-ER:ti,Zyyy-ES:es,Zyyy-ET:am,Zyyy-FI:fi,Zyyy-FO:fo,Zyyy-FR:fr,Zyyy-FX:fr,Zyyy-GA:fr,Zyyy-GE:ka,Zyyy-GF:fr,Zyyy-GH:ak,Zyyy-GL:kl,Zyyy-GN:fr,Zyyy-GP:fr,Zyyy-GQ:es,Zyyy-GR:el,Zyyy-GT:es,Zyyy-GW:pt,Zyyy-HK:zh,Zyyy-HN:es,Zyyy-HR:hr,Zyyy-HT:ht,Zyyy-HU:hu,Zyyy-HV:fr,Zyyy-IC:es,Zyyy-ID:id,Zyyy-IL:he,Zyyy-IN:hi,Zyyy-IQ:ar,Zyyy-IR:fa,Zyyy-IS:is,Zyyy-IT:it,Zyyy-JO:ar,Zyyy-JP:ja,Zyyy-KE:sw,Zyyy-KG:ky,Zyyy-KH:km,Zyyy-KM:ar,Zyyy-KP:ko,Zyyy-KR:ko,Zyyy-KW:ar,Zyyy-KZ:ru,Zyyy-LA:lo,Zyyy-LB:ar,Zyyy-LI:de,Zyyy-LK:si,Zyyy-LS:st,Zyyy-LT:lt,Zyyy-LU:fr,Zyyy-LV:lv,Zyyy-LY:ar,Zyyy-MA:ar,Zyyy-MC:fr,Zyyy-MD:ro,Zyyy-ME:sr,Zyyy-MF:fr,Zyyy-MG:mg,Zyyy-MK:mk,Zyyy-ML:bm,Zyyy-MM:my,Zyyy-MN:mn,Zyyy-MO:zh,Zyyy-MQ:fr,Zyyy-MR:ar,Zyyy-MT:mt,Zyyy-MU:fr,Zyyy-MV:dv,Zyyy-MX:es,Zyyy-MY:ms,Zyyy-MZ:pt,Zyyy-NA:af,Zyyy-NC:fr,Zyyy-NE:ha,Zyyy-NH:bi,Zyyy-NI:es,Zyyy-NL:nl,Zyyy-NO:nb,Zyyy-NP:ne,Zyyy-NT:ar,Zyyy-OM:ar,Zyyy-PA:es,Zyyy-PE:es,Zyyy-PF:fr,Zyyy-PG:tpi,Zyyy-PH:fil,Zyyy-PK:ur,Zyyy-PL:pl,Zyyy-PM:fr,Zyyy-PR:es,Zyyy-PS:ar,Zyyy-PT:pt,Zyyy-PW:pau,Zyyy-PY:gn,Zyyy-PZ:es,Zyyy-QA:ar,Zyyy-RE:fr,Zyyy-RH:sn,Zyyy-RO:ro,Zyyy-RS:sr,Zyyy-RU:ru,Zyyy-RW:rw,Zyyy-SA:ar,Zyyy-SC:fr,Zyyy-SD:ar,Zyyy-SE:sv,Zyyy-SI:sl,Zyyy-SJ:nb,Zyyy-SK:sk,Zyyy-SM:it,Zyyy-SN:wo,Zyyy-SO:so,Zyyy-SR:nl,Zyyy-SS:ar,Zyyy-ST:pt,Zyyy-SU:ru,Zyyy-SV:es,Zyyy-SY:ar,Zyyy-TD:ar,Zyyy-TF:fr,Zyyy-TG:fr,Zyyy-TH:th,Zyyy-TJ:tg,Zyyy-TK:tkl,Zyyy-TL:pt,Zyyy-TM:tk,Zyyy-TN:ar,Zyyy-TO:to,Zyyy-TP:pt,Zyyy-TR:tr,Zyyy-TV:tvl,Zyyy-TW:zh,Zyyy-TZ:sw,Zyyy-UA:uk,Zyyy-UG:sw,Zyyy-UY:es,Zyyy-UZ:uz,Zyyy-VA:it,Zyyy-VD:vi,Zyyy-VE:es,Zyyy-VN:vi,Zyyy-VU:bi,Zyyy-WF:fr,Zyyy-WS:sm,Zyyy-XK:sq,Zyyy-YD:ar,Zyyy-YE:ar,Zyyy-YT:fr,Zyyy-YU:sr,Zyyy-ZR:fr,Zyyy-ZW:sn,Zyyy-419:es,Nkoo-ML:bm,Dsrt-AD:ca,Dsrt-AE:ar,Dsrt-AF:fa,Dsrt-AL:sq,Dsrt-AM:hy,Dsrt-AN:pap,Dsrt-AO:pt,Dsrt-AR:es,Dsrt-AS:sm,Dsrt-AT:de,Dsrt-AW:nl,Dsrt-AX:sv,Dsrt-AZ:az,Dsrt-BA:bs,Dsrt-BD:bn,Dsrt-BE:nl,Dsrt-BF:fr,Dsrt-BG:bg,Dsrt-BH:ar,Dsrt-BI:rn,Dsrt-BJ:fr,Dsrt-BL:fr,Dsrt-BN:ms,Dsrt-BO:es,Dsrt-BQ:pap,Dsrt-BR:pt,Dsrt-BT:dz,Dsrt-BU:my,Dsrt-BV:no,Dsrt-BY:be,Dsrt-CC:ms,Dsrt-CD:fr,Dsrt-CF:sg,Dsrt-CG:fr,Dsrt-CH:de,Dsrt-CI:fr,Dsrt-CL:es,Dsrt-CM:fr,Dsrt-CN:zh,Dsrt-CO:es,Dsrt-CR:es,Dsrt-CS:sr,Dsrt-CU:es,Dsrt-CV:pt,Dsrt-CW:pap,Dsrt-CY:el,Dsrt-CZ:cs,Dsrt-DD:de,Dsrt-DE:de,Dsrt-DJ:fr,Dsrt-DK:da,Dsrt-DO:es,Dsrt-DY:fr,Dsrt-DZ:ar,Dsrt-EA:es,Dsrt-EC:es,Dsrt-EE:et,Dsrt-EG:ar,Dsrt-EH:ar,Dsrt-ER:ti,Dsrt-ES:es,Dsrt-ET:am,Dsrt-FI:fi,Dsrt-FO:fo,Dsrt-FR:fr,Dsrt-FX:fr,Dsrt-GA:fr,Dsrt-GE:ka,Dsrt-GF:fr,Dsrt-GH:ak,Dsrt-GL:kl,Dsrt-GN:fr,Dsrt-GP:fr,Dsrt-GQ:es,Dsrt-GR:el,Dsrt-GT:es,Dsrt-GW:pt,Dsrt-HK:zh,Dsrt-HN:es,Dsrt-HR:hr,Dsrt-HT:ht,Dsrt-HU:hu,Dsrt-HV:fr,Dsrt-IC:es,Dsrt-ID:id,Dsrt-IL:he,Dsrt-IN:hi,Dsrt-IQ:ar,Dsrt-IR:fa,Dsrt-IS:is,Dsrt-IT:it,Dsrt-JO:ar,Dsrt-JP:ja,Dsrt-KE:sw,Dsrt-KG:ky,Dsrt-KH:km,Dsrt-KM:ar,Dsrt-KP:ko,Dsrt-KR:ko,Dsrt-KW:ar,Dsrt-KZ:ru,Dsrt-LA:lo,Dsrt-LB:ar,Dsrt-LI:de,Dsrt-LK:si,Dsrt-LS:st,Dsrt-LT:lt,Dsrt-LU:fr,Dsrt-LV:lv,Dsrt-LY:ar,Dsrt-MA:ar,Dsrt-MC:fr,Dsrt-MD:ro,Dsrt-ME:sr,Dsrt-MF:fr,Dsrt-MG:mg,Dsrt-MK:mk,Dsrt-ML:bm,Dsrt-MM:my,Dsrt-MN:mn,Dsrt-MO:zh,Dsrt-MQ:fr,Dsrt-MR:ar,Dsrt-MT:mt,Dsrt-MU:fr,Dsrt-MV:dv,Dsrt-MX:es,Dsrt-MY:ms,Dsrt-MZ:pt,Dsrt-NA:af,Dsrt-NC:fr,Dsrt-NE:ha,Dsrt-NH:bi,Dsrt-NI:es,Dsrt-NL:nl,Dsrt-NO:nb,Dsrt-NP:ne,Dsrt-NT:ar,Dsrt-OM:ar,Dsrt-PA:es,Dsrt-PE:es,Dsrt-PF:fr,Dsrt-PG:tpi,Dsrt-PH:fil,Dsrt-PK:ur,Dsrt-PL:pl,Dsrt-PM:fr,Dsrt-PR:es,Dsrt-PS:ar,Dsrt-PT:pt,Dsrt-PW:pau,Dsrt-PY:gn,Dsrt-PZ:es,Dsrt-QA:ar,Dsrt-RE:fr,Dsrt-RH:sn,Dsrt-RO:ro,Dsrt-RS:sr,Dsrt-RU:ru,Dsrt-RW:rw,Dsrt-SA:ar,Dsrt-SC:fr,Dsrt-SD:ar,Dsrt-SE:sv,Dsrt-SI:sl,Dsrt-SJ:nb,Dsrt-SK:sk,Dsrt-SM:it,Dsrt-SN:wo,Dsrt-SO:so,Dsrt-SR:nl,Dsrt-SS:ar,Dsrt-ST:pt,Dsrt-SU:ru,Dsrt-SV:es,Dsrt-SY:ar,Dsrt-TD:ar,Dsrt-TF:fr,Dsrt-TG:fr,Dsrt-TH:th,Dsrt-TJ:tg,Dsrt-TK:tkl,Dsrt-TL:pt,Dsrt-TM:tk,Dsrt-TN:ar,Dsrt-TO:to,Dsrt-TP:pt,Dsrt-TR:tr,Dsrt-TV:tvl,Dsrt-TW:zh,Dsrt-TZ:sw,Dsrt-UA:uk,Dsrt-UG:sw,Dsrt-UY:es,Dsrt-UZ:uz,Dsrt-VA:it,Dsrt-VD:vi,Dsrt-VE:es,Dsrt-VN:vi,Dsrt-VU:bi,Dsrt-WF:fr,Dsrt-WS:sm,Dsrt-XK:sq,Dsrt-YD:ar,Dsrt-YE:ar,Dsrt-YT:fr,Dsrt-YU:sr,Dsrt-ZR:fr,Dsrt-ZW:sn,Dsrt-419:es,Tols-AD:ca,Tols-AE:ar,Tols-AF:fa,Tols-AL:sq,Tols-AM:hy,Tols-AN:pap,Tols-AO:pt,Tols-AR:es,Tols-AS:sm,Tols-AT:de,Tols-AW:nl,Tols-AX:sv,Tols-AZ:az,Tols-BA:bs,Tols-BD:bn,Tols-BE:nl,Tols-BF:fr,Tols-BG:bg,Tols-BH:ar,Tols-BI:rn,Tols-BJ:fr,Tols-BL:fr,Tols-BN:ms,Tols-BO:es,Tols-BQ:pap,Tols-BR:pt,Tols-BT:dz,Tols-BU:my,Tols-BV:no,Tols-BY:be,Tols-CC:ms,Tols-CD:fr,Tols-CF:sg,Tols-CG:fr,Tols-CH:de,Tols-CI:fr,Tols-CL:es,Tols-CM:fr,Tols-CN:zh,Tols-CO:es,Tols-CR:es,Tols-CS:sr,Tols-CU:es,Tols-CV:pt,Tols-CW:pap,Tols-CY:el,Tols-CZ:cs,Tols-DD:de,Tols-DE:de,Tols-DJ:fr,Tols-DK:da,Tols-DO:es,Tols-DY:fr,Tols-DZ:ar,Tols-EA:es,Tols-EC:es,Tols-EE:et,Tols-EG:ar,Tols-EH:ar,Tols-ER:ti,Tols-ES:es,Tols-ET:am,Tols-FI:fi,Tols-FO:fo,Tols-FR:fr,Tols-FX:fr,Tols-GA:fr,Tols-GE:ka,Tols-GF:fr,Tols-GH:ak,Tols-GL:kl,Tols-GN:fr,Tols-GP:fr,Tols-GQ:es,Tols-GR:el,Tols-GT:es,Tols-GW:pt,Tols-HK:zh,Tols-HN:es,Tols-HR:hr,Tols-HT:ht,Tols-HU:hu,Tols-HV:fr,Tols-IC:es,Tols-ID:id,Tols-IL:he,Tols-IN:hi,Tols-IQ:ar,Tols-IR:fa,Tols-IS:is,Tols-IT:it,Tols-JO:ar,Tols-JP:ja,Tols-KE:sw,Tols-KG:ky,Tols-KH:km,Tols-KM:ar,Tols-KP:ko,Tols-KR:ko,Tols-KW:ar,Tols-KZ:ru,Tols-LA:lo,Tols-LB:ar,Tols-LI:de,Tols-LK:si,Tols-LS:st,Tols-LT:lt,Tols-LU:fr,Tols-LV:lv,Tols-LY:ar,Tols-MA:ar,Tols-MC:fr,Tols-MD:ro,Tols-ME:sr,Tols-MF:fr,Tols-MG:mg,Tols-MK:mk,Tols-ML:bm,Tols-MM:my,Tols-MN:mn,Tols-MO:zh,Tols-MQ:fr,Tols-MR:ar,Tols-MT:mt,Tols-MU:fr,Tols-MV:dv,Tols-MX:es,Tols-MY:ms,Tols-MZ:pt,Tols-NA:af,Tols-NC:fr,Tols-NE:ha,Tols-NH:bi,Tols-NI:es,Tols-NL:nl,Tols-NO:nb,Tols-NP:ne,Tols-NT:ar,Tols-OM:ar,Tols-PA:es,Tols-PE:es,Tols-PF:fr,Tols-PG:tpi,Tols-PH:fil,Tols-PK:ur,Tols-PL:pl,Tols-PM:fr,Tols-PR:es,Tols-PS:ar,Tols-PT:pt,Tols-PW:pau,Tols-PY:gn,Tols-PZ:es,Tols-QA:ar,Tols-RE:fr,Tols-RH:sn,Tols-RO:ro,Tols-RS:sr,Tols-RU:ru,Tols-RW:rw,Tols-SA:ar,Tols-SC:fr,Tols-SD:ar,Tols-SE:sv,Tols-SI:sl,Tols-SJ:nb,Tols-SK:sk,Tols-SM:it,Tols-SN:wo,Tols-SO:so,Tols-SR:nl,Tols-SS:ar,Tols-ST:pt,Tols-SU:ru,Tols-SV:es,Tols-SY:ar,Tols-TD:ar,Tols-TF:fr,Tols-TG:fr,Tols-TH:th,Tols-TJ:tg,Tols-TK:tkl,Tols-TL:pt,Tols-TM:tk,Tols-TN:ar,Tols-TO:to,Tols-TP:pt,Tols-TR:tr,Tols-TV:tvl,Tols-TW:zh,Tols-TZ:sw,Tols-UA:uk,Tols-UG:sw,Tols-UY:es,Tols-UZ:uz,Tols-VA:it,Tols-VD:vi,Tols-VE:es,Tols-VN:vi,Tols-VU:bi,Tols-WF:fr,Tols-WS:sm,Tols-XK:sq,Tols-YD:ar,Tols-YE:ar,Tols-YT:fr,Tols-YU:sr,Tols-ZR:fr,Tols-ZW:sn,Tols-419:es'));
@@ -791,7 +824,7 @@ const I$Locale = function Locale(tag, options) {
   I$setSlots(this, I$LOCALE_BRAND, slots);
 };
 const I$localeTail = locale => locale.slice(I$langIdString(I$parseTag(locale)).length);
-const I$REGION_HOUR12 = I$table('US:,CA:,AU:,NZ:,IN:,PK:,BD:,EG:,SA:,PH:,MX:,CO:,KR:,TW:,MY:,AE:,JO:,IQ:,SY:,LB:,KW:,QA:,OM:,BH:,YE:,LY:,SD:,DZ:,TN:,MA:');
+const I$REGION_HOUR12 = I$table('US:,GR:,CY:,CA:,AU:,NZ:,IN:,PK:,BD:,EG:,SA:,PH:,MX:,CO:,KR:,TW:,MY:,AE:,JO:,IQ:,SY:,LB:,KW:,QA:,OM:,BH:,YE:,LY:,SD:,DZ:,TN:,MA:');
 const I$REGION_SUNDAY = I$table('US:,CA:,MX:,BR:,JP:,KR:,TW:,HK:,IN:,IL:,PH:,ZA:,SA:,AU:,AR:,CO:,PE:,VE:,GT:,HN:,NI:,PA:,DO:,PR:,SV:,BO:,PY:,TH:,ID:,KE:,ZW:,BS:,BZ:,JM:,PK:,BT:,KH:,LA:,MM:,NP:,MO:,SG:,WS:,UM:,VI:,GU:,AS:,MH:,ET:,MZ:,YE:');
 const I$RTL_SCRIPTS = I$table('Arab:,Hebr:,Thaa:,Syrc:,Nkoo:,Adlm:,Rohg:,Mand:,Samr:');
 const I$localeRegionOrLikely = s => {
@@ -932,7 +965,7 @@ I$setTag(Intl, 'Intl');
 I$defProp(Intl, 'Locale', { value: I$Locale, writable: true, enumerable: false, configurable: true });
 const I$defineService = (C, len, name, proto) => {
   I$install(C, {
-    supportedLocalesOf(locales) { return I$supportedLocales(I$canonicalizeLocaleList(locales), arguments[1]); }
+    supportedLocalesOf(locales) { return I$supportedLocales(name, I$canonicalizeLocaleList(locales), arguments[1]); }
   });
   I$install(C.prototype, proto);
   I$makeCtorProps(C, len, 'Intl.' + name);
@@ -1159,23 +1192,6 @@ const I$toIntlMV = value => {
   return I$decFromNumber(I$toNum(prim));
 };
 const I$decIsZero = x => x.kind === 'n' && x.d === '';
-const I$decToNumber = x => {
-  if (x.kind === 'nan') return NaN;
-  if (x.kind === 'inf') return x.neg ? -Infinity : Infinity;
-  const v = x.d === '' ? 0 : +('0.' + x.d + 'e' + x.e);
-  return x.neg ? -v : v;
-};
-const I$decCmpAbs = (x, y) => {
-  if (x.d === '' || y.d === '') return (x.d === '' ? 0 : 1) - (y.d === '' ? 0 : 1);
-  if (x.e !== y.e) return x.e > y.e ? 1 : -1;
-  return x.d === y.d ? 0 : (x.d > y.d ? 1 : -1);
-};
-const I$decCmp = (x, y) => {
-  const sx = x.d === '' ? 0 : (x.neg ? -1 : 1), sy = y.d === '' ? 0 : (y.neg ? -1 : 1);
-  if (sx !== sy) return sx > sy ? 1 : -1;
-  const c = I$decCmpAbs(x, y);
-  return sx < 0 ? -c : c;
-};
 const I$cmpStr = (a, b) => {
   while (a.length > 1 && a[0] === '0') a = a.slice(1);
   while (b.length > 1 && b[0] === '0') b = b.slice(1);
@@ -1290,7 +1306,7 @@ const I$currencyDigits = c => {
 };
 // unit patterns per locale: loc>unit=short|narrow|long (one~other); # number, [x] unit text
 const I$unitData = I$lazy(() => {
-  const o = I$objCreate(null), locs = I$splitStr('en>acre=# [ac]|#[ac]|# [acre]~# [acres];bit=# [bit]|#[bit]|# [bit]~# [bits];byte=# [byte]|#[B]|# [byte]~# [bytes];celsius=#[\u00b0C]|#[\u00b0C]|# [degree Celsius]~# [degrees Celsius];centimeter=# [cm]|#[cm]|# [centimeter]~# [centimeters];day=# [day]~# [days]|#[d]|# [day]~# [days];degree=# [deg]|#[\u00b0]|# [degree]~# [degrees];fahrenheit=#[\u00b0F]|#[\u00b0]|# [degree Fahrenheit]~# [degrees Fahrenheit];fluid-ounce=# [fl oz]|#[fl oz]|# [fluid ounce]~# [fluid ounces];foot=# [ft]|#[\u2032]|# [foot]~# [feet];gallon=# [gal]|#[gal]|# [gallon]~# [gallons];gigabit=# [Gb]|#[Gb]|# [gigabit]~# [gigabits];gigabyte=# [GB]|#[GB]|# [gigabyte]~# [gigabytes];gram=# [g]|#[g]|# [gram]~# [grams];hectare=# [ha]|#[ha]|# [hectare]~# [hectares];hour=# [hr]|#[h]|# [hour]~# [hours];inch=# [in]|#[\u2033]|# [inch]~# [inches];kilobit=# [kb]|#[kb]|# [kilobit]~# [kilobits];kilobyte=# [kB]|#[kB]|# [kilobyte]~# [kilobytes];kilogram=# [kg]|#[kg]|# [kilogram]~# [kilograms];kilometer=# [km]|#[km]|# [kilometer]~# [kilometers];liter=# [L]|#[L]|# [liter]~# [liters];megabit=# [Mb]|#[Mb]|# [megabit]~# [megabits];megabyte=# [MB]|#[MB]|# [megabyte]~# [megabytes];meter=# [m]|#[m]|# [meter]~# [meters];microsecond=# [\u03bcs]|#[\u03bcs]|# [microsecond]~# [microseconds];mile=# [mi]|#[mi]|# [mile]~# [miles];mile-scandinavian=# [smi]|#[smi]|# [mile-scandinavian]~# [miles-scandinavian];milliliter=# [mL]|#[mL]|# [milliliter]~# [milliliters];millimeter=# [mm]|#[mm]|# [millimeter]~# [millimeters];millisecond=# [ms]|#[ms]|# [millisecond]~# [milliseconds];minute=# [min]|#[m]|# [minute]~# [minutes];month=# [mth]~# [mths]|#[m]|# [month]~# [months];nanosecond=# [ns]|#[ns]|# [nanosecond]~# [nanoseconds];ounce=# [oz]|#[oz]|# [ounce]~# [ounces];percent=#[%]|#[%]|# [percent];petabyte=# [PB]|#[PB]|# [petabyte]~# [petabytes];pound=# [lb]|#[#]|# [pound]~# [pounds];second=# [sec]|#[s]|# [second]~# [seconds];stone=# [st]|#[st]|# [stone]~# [stones];terabit=# [Tb]|#[Tb]|# [terabit]~# [terabits];terabyte=# [TB]|#[TB]|# [terabyte]~# [terabytes];week=# [wk]~# [wks]|#[w]|# [week]~# [weeks];yard=# [yd]|#[yd]|# [yard]~# [yards];year=# [yr]~# [yrs]|#[y]|# [year]~# [years];kilometer-per-hour=# [km/h]|#[km/h]|# [kilometer per hour]~# [kilometers per hour];mile-per-hour=# [mph]|#[mph]|# [mile per hour]~# [miles per hour];meter-per-second=# [m/s]|#[m/s]|# [meter per second]~# [meters per second];liter-per-kilometer=# [L/km]|#[L/km]|# [liter per kilometer]~# [liters per kilometer];mile-per-gallon=# [mpg]|#[mpg]|# [mile per gallon]~# [miles per gallon]^de>acre=# [ac]|# [ac]|# [Acre]~# [Acres];bit=#\u00a0[Bit]~# [Bit]|# [b]|#\u00a0[Bit]~# [Bit];byte=#\u00a0[Byte]~# [Byte]|# [B]|#\u00a0[Byte]~# [Byte];celsius=# [\u00b0C]|# [\u00b0C]|# [Grad Celsius];centimeter=# [cm]|# [cm]|# [Zentimeter];day=# [Tg.]|# [T]|# [Tag]~# [Tage];degree=#[\u00b0]|#[\u00b0]|# [Grad];fahrenheit=# [\u00b0F]|#[\u00b0F]|# [Grad Fahrenheit];fluid-ounce=# [fl oz]|# [fl oz]|#\u00a0[Fl\u00fcssigunze]~#\u00a0[Fl\u00fcssigunzen];foot=# [ft]|# [ft]|# [Fu\u00df];gallon=# [gal]|# [gal]|#\u00a0[Gallone]~#\u00a0[Gallonen];gigabit=#\u00a0[Gb]|#\u00a0[Gb]|#\u00a0[Gigabit]~# [Gigabit];gigabyte=#\u00a0[GB]|#\u00a0[GB]|#\u00a0[Gigabyte]~# [Gigabyte];gram=# [g]|# [g]|# [Gramm];hectare=# [ha]|# [ha]|# [Hektar];hour=# [Std.]|# [Std.]|# [Stunde]~# [Stunden];inch=#\u00a0[in]~# [in]|#\u00a0[in]~# [in]|# [Zoll];kilobit=# [kb]|# [kb]|#\u00a0[Kilobit]~# [Kilobit];kilobyte=# [kB]|# [kB]|#\u00a0[Kilobyte]~# [Kilobyte];kilogram=# [kg]|# [kg]|# [Kilogramm];kilometer=# [km]|# [km]|# [Kilometer];liter=# [l]|# [l]|# [Liter];megabit=# [Mb]|# [Mb]|#\u00a0[Megabit]~# [Megabit];megabyte=# [MB]|# [MB]|#\u00a0[Megabyte]~# [Megabyte];meter=# [m]|# [m]|# [Meter];microsecond=# [\u03bcs]|# [\u03bcs]|# [Mikrosekunde]~# [Mikrosekunden];mile=# [mi]|# [mi]|# [Meile]~# [Meilen];mile-scandinavian=# [smi]|#[smi]|# [skandinavische Meile]~# [skandinavische Meilen];milliliter=#\u00a0[ml]|#\u00a0[ml]|#\u00a0[Milliliter];millimeter=# [mm]|# [mm]|# [Millimeter];millisecond=# [ms]|# [ms]|# [Millisekunde]~# [Millisekunden];minute=# [Min.]|# [Min.]|# [Minute]~# [Minuten];month=# [Mon.]|# [M]|# [Monat]~# [Monate];nanosecond=# [ns]|# [ns]|# [Nanosekunde]~# [Nanosekunden];ounce=# [oz]|# [oz]|# [Unze]~# [Unzen];percent=#\u00a0[%]|#\u00a0[%]|# [Prozent];petabyte=# [PB]|# [PB]|# [Petabyte];pound=# [lb]|# [lb]|# [Pfund];second=# [Sek.]|# [Sek.]|# [Sekunde]~# [Sekunden];stone=# [st]|# [st]|#\u00a0[Stone]~#\u00a0[Stones];terabit=# [Tb]|# [Tb]|#\u00a0[Terabit]~# [Terabit];terabyte=# [TB]|# [TB]|#\u00a0[Terabyte]~# [Terabyte];week=# [Wo.]|# [W]|# [Woche]~# [Wochen];yard=# [yd]|# [yd]|# [Yard]~# [Yards];year=# [J]|# [J]|# [Jahr]~# [Jahre];kilometer-per-hour=# [km/h]|# [km/h]|# [Kilometer pro Stunde];mile-per-hour=# [mi/h]|# [mi/h]|# [Meile pro Stunde]~# [Meilen pro Stunde];meter-per-second=# [m/s]|# [m/s]|# [Meter pro Sekunde];liter-per-kilometer=#\u00a0[l/km]|#[l/km]|#\u00a0[Liter pro Kilometer];mile-per-gallon=# [mpg]|#[mpg]|#\u00a0[Meile pro Gallone]~#\u00a0[Meilen pro Gallone]^ja>acre=# [ac]|#[ac]|# [\u30a8\u30fc\u30ab\u30fc];bit=# [bit]|#[b]|# [\u30d3\u30c3\u30c8];byte=# [byte]|#[B]|# [\u30d0\u30a4\u30c8];celsius=#[\u00b0C]|#[\u00b0C]|[\u6442\u6c0f] # [\u5ea6];centimeter=# [cm]|#[cm]|# [\u30bb\u30f3\u30c1\u30e1\u30fc\u30c8\u30eb];day=# [\u65e5]|#[d]|# [\u65e5];degree=# [\u5ea6]|#[\u00b0]|# [\u5ea6];fahrenheit=#[\u00b0F]|#[\u00b0F]|[\u83ef\u6c0f] # [\u5ea6];fluid-ounce=# [fl oz]|#[fl oz]|# [\u6db2\u91cf\u30aa\u30f3\u30b9];foot=# [ft]|#[\u2032]|# [\u30d5\u30a3\u30fc\u30c8];gallon=# [gal]|#[gal]|# [\u30ac\u30ed\u30f3];gigabit=# [Gb]|#[Gb]|# [\u30ae\u30ac\u30d3\u30c3\u30c8];gigabyte=# [GB]|#[GB]|# [\u30ae\u30ac\u30d0\u30a4\u30c8];gram=# [g]|#[g]|# [\u30b0\u30e9\u30e0];hectare=# [ha]|#[ha]|# [\u30d8\u30af\u30bf\u30fc\u30eb];hour=# [\u6642\u9593]|#[h]|# [\u6642\u9593];inch=# [in]|#[\u2033]|# [\u30a4\u30f3\u30c1];kilobit=# [kb]|#[kb]|# [\u30ad\u30ed\u30d3\u30c3\u30c8];kilobyte=# [KB]|#[KB]|# [\u30ad\u30ed\u30d0\u30a4\u30c8];kilogram=# [kg]|#[kg]|# [\u30ad\u30ed\u30b0\u30e9\u30e0];kilometer=# [km]|#[km]|# [\u30ad\u30ed\u30e1\u30fc\u30c8\u30eb];liter=# [L]|#[L]|# [\u30ea\u30c3\u30c8\u30eb];megabit=# [Mb]|#[Mb]|# [\u30e1\u30ac\u30d3\u30c3\u30c8];megabyte=# [MB]|#[MB]|# [\u30e1\u30ac\u30d0\u30a4\u30c8];meter=# [m]|#[m]|# [\u30e1\u30fc\u30c8\u30eb];microsecond=# [\u03bcs]|#[\u03bcs]|# [\u30de\u30a4\u30af\u30ed\u79d2];mile=# [mi]|#[mi]|# [\u30de\u30a4\u30eb];mile-scandinavian=# [smi]|#[smi]|# [\u30b9\u30ab\u30f3\u30b8\u30ca\u30d3\u30a2\u30de\u30a4\u30eb];milliliter=# [ml]|#[ml]|# [\u30df\u30ea\u30ea\u30c3\u30c8\u30eb];millimeter=# [mm]|#[mm]|# [\u30df\u30ea\u30e1\u30fc\u30c8\u30eb];millisecond=# [ms]|#[ms]|# [\u30df\u30ea\u79d2];minute=# [\u5206]|#[m]|# [\u5206];month=# [\u304b\u6708]|#[m]|# [\u304b\u6708];nanosecond=# [ns]|#[ns]|# [\u30ca\u30ce\u79d2];ounce=# [oz]|#[oz]|# [\u30aa\u30f3\u30b9];percent=#[%]|#[%]|# [\u30d1\u30fc\u30bb\u30f3\u30c8];petabyte=# [PB]|#[PB]|# [\u30da\u30bf\u30d0\u30a4\u30c8];pound=# [lb]|#[lb]|# [\u30dd\u30f3\u30c9];second=# [\u79d2]|#[s]|# [\u79d2];stone=# [st]|#[st]|# [\u30b9\u30c8\u30fc\u30f3];terabit=# [Tb]|#[Tb]|# [\u30c6\u30e9\u30d3\u30c3\u30c8];terabyte=# [TB]|#[TB]|# [\u30c6\u30e9\u30d0\u30a4\u30c8];week=# [\u9031\u9593]|#[w]|# [\u9031\u9593];yard=# [yd]|#[yd]|# [\u30e4\u30fc\u30c9];year=# [\u5e74]|#[y]|# [\u5e74];kilometer-per-hour=# [km/h]|#[km/h]|[\u6642\u901f] # [\u30ad\u30ed\u30e1\u30fc\u30c8\u30eb];mile-per-hour=# [mph]|#[mi/h]|[\u6642\u901f] # [\u30de\u30a4\u30eb];meter-per-second=# [m/s]|#[m/s]|[\u79d2\u901f] # [\u30e1\u30fc\u30c8\u30eb];liter-per-kilometer=# [L/km]|#[L/km]|# [\u30ea\u30c3\u30c8\u30eb\u6bce\u30ad\u30ed\u30e1\u30fc\u30c8\u30eb];mile-per-gallon=# [mpg]|#[mpg]|# [\u30de\u30a4\u30eb\u6bce\u30ac\u30ed\u30f3]^ko>acre=#[ac]|#[ac]|#[\uc5d0\uc774\ucee4];bit=#[bit]|#[bit]|#[\ube44\ud2b8];byte=#[byte]|#[byte]|#[\ubc14\uc774\ud2b8];celsius=#[\u00b0C]|#[\u00b0C]|[\uc12d\uc528] #[\ub3c4];centimeter=#[cm]|#[cm]|#[\uc13c\ud2f0\ubbf8\ud130];day=#[\uc77c]|#[\uc77c]|#[\uc77c];degree=#[\u00b0]|#[\u00b0]|#[\ub3c4];fahrenheit=#[\u00b0F]|#[\u00b0F]|[\ud654\uc528] #[\ub3c4];fluid-ounce=#[fl oz]|#[fl oz]|#[\uc561\ub7c9 \uc628\uc2a4];foot=#[ft]|#[\u2032]|#[\ud53c\ud2b8];gallon=#[gal]|#[gal]|#[\uac24\ub7f0];gigabit=#[Gb]|#[Gb]|#[\uae30\uac00\ube44\ud2b8];gigabyte=#[GB]|#[GB]|#[\uae30\uac00\ubc14\uc774\ud2b8];gram=#[g]|#[g]|#[\uadf8\ub7a8];hectare=#[ha]|#[ha]|#[\ud5e5\ud0c0\ub974];hour=#[\uc2dc\uac04]|#[\uc2dc\uac04]|#[\uc2dc\uac04];inch=#[in]|#[\u2033]|#[\uc778\uce58];kilobit=#[kb]|#[kb]|#[\ud0ac\ub85c\ube44\ud2b8];kilobyte=#[kB]|#[kB]|#[\ud0ac\ub85c\ubc14\uc774\ud2b8];kilogram=#[kg]|#[kg]|#[\ud0ac\ub85c\uadf8\ub7a8];kilometer=#[km]|#[km]|#[\ud0ac\ub85c\ubbf8\ud130];liter=#[L]|#[L]|#[\ub9ac\ud130];megabit=#[Mb]|#[Mb]|#[\uba54\uac00\ube44\ud2b8];megabyte=#[MB]|#[MB]|#[\uba54\uac00\ubc14\uc774\ud2b8];meter=#[m]|#[m]|#[\ubbf8\ud130];microsecond=#[\u03bcs]|#[\u03bcs]|#[\ub9c8\uc774\ud06c\ub85c\ucd08];mile=#[mi]|#[mi]|#[\ub9c8\uc77c];mile-scandinavian=#[smi]|#[smi]|#[\uc2a4\uce78\ub514\ub098\ube44\uc544 \ub9c8\uc77c];milliliter=#[mL]|#[mL]|#[\ubc00\ub9ac\ub9ac\ud130];millimeter=#[mm]|#[mm]|#[\ubc00\ub9ac\ubbf8\ud130];millisecond=#[ms]|#[ms]|#[\ubc00\ub9ac\ucd08];minute=#[\ubd84]|#[\ubd84]|#[\ubd84];month=#[\uac1c\uc6d4]|#[\uac1c\uc6d4]|#[\uac1c\uc6d4];nanosecond=#[ns]|#[ns]|#[\ub098\ub178\ucd08];ounce=#[oz]|#[oz]|#[\uc628\uc2a4];percent=#[%]|#[%]|#[%];petabyte=#[PB]|#[PB]|#[\ud398\ud0c0\ubc14\uc774\ud2b8];pound=#[lb]|#[lb]|#[\ud30c\uc6b4\ub4dc];second=#[\ucd08]|#[\ucd08]|#[\ucd08];stone=#[st]|#[st]|#[\uc2a4\ud1a4];terabit=#[Tb]|#[Tb]|#[\ud14c\ub77c\ube44\ud2b8];terabyte=#[TB]|#[TB]|#[\ud14c\ub77c\ubc14\uc774\ud2b8];week=#[\uc8fc]|#[\uc8fc]|#[\uc8fc];yard=#[yd]|#[yd]|#[\uc57c\ub4dc];year=#[\ub144]|#[\ub144]|#[\ub144];kilometer-per-hour=#[km/h]|#[km/h]|[\uc2dc\uc18d] #[\ud0ac\ub85c\ubbf8\ud130];mile-per-hour=#[mi/h]|#[mph]|[\uc2dc\uc18d] #[\ub9c8\uc77c];meter-per-second=#[m/s]|#[m/s]|[\ucd08\uc18d] #[\ubbf8\ud130];liter-per-kilometer=#[L/km]|#[L/km]|[\ud0ac\ub85c\ubbf8\ud130\ub2f9] #[\ub9ac\ud130];mile-per-gallon=#[mpg]|#[mpg]|[\uac24\ub7f0\ub2f9] #[\ub9c8\uc77c]^zh-Hant>acre=# [\u82f1\u755d]|#[\u82f1\u755d]|# [\u82f1\u755d];bit=# [bit]|#[bit]|# [bit];byte=# [byte]|#[byte]|# [byte];celsius=#[\u00b0C]|#[\u00b0C]|[\u651d\u6c0f] # [\u5ea6];centimeter=# [\u516c\u5206]|#[\u516c\u5206]|# [\u516c\u5206];day=# [\u5929]|# [\u5929]|# [\u5929];degree=# [\u5ea6]|#[\u00b0]|# [\u5ea6];fahrenheit=#[\u00b0F]|#[\u00b0F]|[\u83ef\u6c0f] # [\u5ea6];fluid-ounce=# [\u6db2\u76ce\u53f8]|#[\u6db2\u76ce\u53f8]|# [\u6db2\u76ce\u53f8];foot=# [\u544e]|#[\u544e]|# [\u82f1\u5c3a];gallon=# [\u52a0\u4f96]|#[\u52a0\u4f96]|# [\u52a0\u4f96];gigabit=# [Gb]|#[Gb]|# [Gb];gigabyte=# [GB]|#[GB]|# [GB];gram=# [\u514b]|#[\u514b]|# [\u514b];hectare=# [\u516c\u9803]|#[\u516c\u9803]|# [\u516c\u9803];hour=# [\u5c0f\u6642]|# [\u5c0f\u6642]|# [\u5c0f\u6642];inch=# [\u540b]|#[\u540b]|# [\u82f1\u5bf8];kilobit=# [kb]|#[kb]|# [kb];kilobyte=# [kB]|#[kB]|# [kB];kilogram=# [\u516c\u65a4]|#[\u516c\u65a4]|# [\u516c\u65a4];kilometer=# [\u516c\u91cc]|#[\u516c\u91cc]|# [\u516c\u91cc];liter=# [\u5347]|#[\u5347]|# [\u516c\u5347];megabit=# [Mb]|#[Mb]|# [Mb];megabyte=# [MB]|#[MB]|# [MB];meter=# [\u516c\u5c3a]|#[\u516c\u5c3a]|# [\u516c\u5c3a];microsecond=# [\u5fae\u79d2]|#[\u03bcs]|# [\u5fae\u79d2];mile=# [\u82f1\u91cc]|#[\u82f1\u91cc]|# [\u82f1\u91cc];mile-scandinavian=# [\u65af\u582a\u5730\u90a3\u7dad\u4e9e\u91cc]|#[smi]|# [\u65af\u582a\u5730\u90a3\u7dad\u4e9e\u91cc];milliliter=# [\u6beb\u5347]|#[\u6beb\u5347]|# [\u6beb\u5347];millimeter=# [\u516c\u91d0]|#[\u516c\u91d0]|# [\u516c\u91d0];millisecond=# [\u6beb\u79d2]|# [\u6beb\u79d2]|# [\u6beb\u79d2];minute=# [\u5206\u9418]|# [\u5206\u9418]|# [\u5206\u9418];month=# [\u500b\u6708]|# [\u500b\u6708]|# [\u500b\u6708];nanosecond=# [\u5948\u79d2]|#[ns]|# [\u5948\u79d2];ounce=# [\u76ce\u53f8]|#[\u76ce\u53f8]|# [\u76ce\u53f8];percent=#[%]|#[%]|#[%];petabyte=# [PB]|#[PB]|# [PB];pound=# [\u78c5]|#[\u78c5]|# [\u78c5];second=# [\u79d2]|# [\u79d2]|# [\u79d2];stone=# [\u82f1\u77f3]|#[\u82f1\u77f3]|# [\u82f1\u77f3];terabit=# [Tb]|#[Tb]|# [Tb];terabyte=# [TB]|#[TB]|# [TB];week=# [\u9031]|# [\u9031]|# [\u9031];yard=# [\u78bc]|#[\u78bc]|# [\u78bc];year=# [\u5e74]|# [\u5e74]|# [\u5e74];kilometer-per-hour=# [\u516c\u91cc/\u5c0f\u6642]|#[\u516c\u91cc/\u5c0f\u6642]|[\u6bcf\u5c0f\u6642] # [\u516c\u91cc];mile-per-hour=# [\u82f1\u91cc/\u5c0f\u6642]|#[\u82f1\u91cc/\u5c0f\u6642]|[\u6bcf\u5c0f\u6642] # [\u82f1\u91cc];meter-per-second=# [\u516c\u5c3a/\u79d2]|#[\u516c\u5c3a/\u79d2]|[\u6bcf\u79d2] # [\u516c\u5c3a];liter-per-kilometer=# [\u5347/\u516c\u91cc]|#[\u5347/\u516c\u91cc]|[\u6bcf\u516c\u91cc] # [\u516c\u5347];mile-per-gallon=# [\u82f1\u91cc/\u52a0\u4f96]|#[\u82f1\u91cc/\u52a0\u4f96]|[\u6bcf\u52a0\u4f96] # [\u82f1\u91cc]', '^');
+  const o = I$objCreate(null), locs = I$splitStr('en>acre=# [ac]|#[ac]|# [acre]~# [acres];bit=# [bit]|#[bit]|# [bit]~# [bits];byte=# [byte]|#[B]|# [byte]~# [bytes];celsius=#[\u00b0C]|#[\u00b0C]|# [degree Celsius]~# [degrees Celsius];centimeter=# [cm]|#[cm]|# [centimeter]~# [centimeters];day=# [day]~# [days]|#[d]|# [day]~# [days];degree=# [deg]|#[\u00b0]|# [degree]~# [degrees];fahrenheit=#[\u00b0F]|#[\u00b0]|# [degree Fahrenheit]~# [degrees Fahrenheit];fluid-ounce=# [fl oz]|#[fl oz]|# [fluid ounce]~# [fluid ounces];foot=# [ft]|#[\u2032]|# [foot]~# [feet];gallon=# [gal]|#[gal]|# [gallon]~# [gallons];gigabit=# [Gb]|#[Gb]|# [gigabit]~# [gigabits];gigabyte=# [GB]|#[GB]|# [gigabyte]~# [gigabytes];gram=# [g]|#[g]|# [gram]~# [grams];hectare=# [ha]|#[ha]|# [hectare]~# [hectares];hour=# [hr]|#[h]|# [hour]~# [hours];inch=# [in]|#[\u2033]|# [inch]~# [inches];kilobit=# [kb]|#[kb]|# [kilobit]~# [kilobits];kilobyte=# [kB]|#[kB]|# [kilobyte]~# [kilobytes];kilogram=# [kg]|#[kg]|# [kilogram]~# [kilograms];kilometer=# [km]|#[km]|# [kilometer]~# [kilometers];liter=# [L]|#[L]|# [liter]~# [liters];megabit=# [Mb]|#[Mb]|# [megabit]~# [megabits];megabyte=# [MB]|#[MB]|# [megabyte]~# [megabytes];meter=# [m]|#[m]|# [meter]~# [meters];microsecond=# [\u03bcs]|#[\u03bcs]|# [microsecond]~# [microseconds];mile=# [mi]|#[mi]|# [mile]~# [miles];mile-scandinavian=# [smi]|#[smi]|# [mile-scandinavian]~# [miles-scandinavian];milliliter=# [mL]|#[mL]|# [milliliter]~# [milliliters];millimeter=# [mm]|#[mm]|# [millimeter]~# [millimeters];millisecond=# [ms]|#[ms]|# [millisecond]~# [milliseconds];minute=# [min]|#[m]|# [minute]~# [minutes];month=# [mth]~# [mths]|#[m]|# [month]~# [months];nanosecond=# [ns]|#[ns]|# [nanosecond]~# [nanoseconds];ounce=# [oz]|#[oz]|# [ounce]~# [ounces];percent=#[%]|#[%]|# [percent];petabyte=# [PB]|#[PB]|# [petabyte]~# [petabytes];pound=# [lb]|#[#]|# [pound]~# [pounds];second=# [sec]|#[s]|# [second]~# [seconds];stone=# [st]|#[st]|# [stone]~# [stones];terabit=# [Tb]|#[Tb]|# [terabit]~# [terabits];terabyte=# [TB]|#[TB]|# [terabyte]~# [terabytes];week=# [wk]~# [wks]|#[w]|# [week]~# [weeks];yard=# [yd]|#[yd]|# [yard]~# [yards];year=# [yr]~# [yrs]|#[y]|# [year]~# [years];kilometer-per-hour=# [km/h]|#[km/h]|# [kilometer per hour]~# [kilometers per hour];mile-per-hour=# [mph]|#[mph]|# [mile per hour]~# [miles per hour];meter-per-second=# [m/s]|#[m/s]|# [meter per second]~# [meters per second];liter-per-kilometer=# [L/km]|#[L/km]|# [liter per kilometer]~# [liters per kilometer];mile-per-gallon=# [mpg]|#[mpg]|# [mile per gallon]~# [miles per gallon]^de>acre=# [ac]|# [ac]|# [Acre]~# [Acres];bit=#\u00a0[Bit]~# [Bit]|# [b]|#\u00a0[Bit]~# [Bit];byte=#\u00a0[Byte]~# [Byte]|# [B]|#\u00a0[Byte]~# [Byte];celsius=# [\u00b0C]|# [\u00b0C]|# [Grad Celsius];centimeter=# [cm]|# [cm]|# [Zentimeter];day=# [Tg.]|# [T]|# [Tag]~# [Tage];degree=#[\u00b0]|#[\u00b0]|# [Grad];fahrenheit=# [\u00b0F]|#[\u00b0F]|# [Grad Fahrenheit];fluid-ounce=# [fl oz]|# [fl oz]|#\u00a0[Fl\u00fcssigunze]~#\u00a0[Fl\u00fcssigunzen];foot=# [ft]|# [ft]|# [Fu\u00df];gallon=# [gal]|# [gal]|#\u00a0[Gallone]~#\u00a0[Gallonen];gigabit=#\u00a0[Gb]|#\u00a0[Gb]|#\u00a0[Gigabit]~# [Gigabit];gigabyte=#\u00a0[GB]|#\u00a0[GB]|#\u00a0[Gigabyte]~# [Gigabyte];gram=# [g]|# [g]|# [Gramm];hectare=# [ha]|# [ha]|# [Hektar];hour=# [Std.]|#[h]|# [Stunde]~# [Stunden];inch=#\u00a0[in]~# [in]|#\u00a0[in]~# [in]|# [Zoll];kilobit=# [kb]|# [kb]|#\u00a0[Kilobit]~# [Kilobit];kilobyte=# [kB]|# [kB]|#\u00a0[Kilobyte]~# [Kilobyte];kilogram=# [kg]|# [kg]|# [Kilogramm];kilometer=# [km]|# [km]|# [Kilometer];liter=# [l]|# [l]|# [Liter];megabit=# [Mb]|# [Mb]|#\u00a0[Megabit]~# [Megabit];megabyte=# [MB]|# [MB]|#\u00a0[Megabyte]~# [Megabyte];meter=# [m]|# [m]|# [Meter];microsecond=# [\u03bcs]|# [\u03bcs]|# [Mikrosekunde]~# [Mikrosekunden];mile=# [mi]|# [mi]|# [Meile]~# [Meilen];mile-scandinavian=# [smi]|#[smi]|# [skandinavische Meile]~# [skandinavische Meilen];milliliter=#\u00a0[ml]|#\u00a0[ml]|#\u00a0[Milliliter];millimeter=# [mm]|# [mm]|# [Millimeter];millisecond=# [ms]|# [ms]|# [Millisekunde]~# [Millisekunden];minute=# [Min.]|# [Min.]|# [Minute]~# [Minuten];month=# [Mon.]|# [M]|# [Monat]~# [Monate];nanosecond=# [ns]|# [ns]|# [Nanosekunde]~# [Nanosekunden];ounce=# [oz]|# [oz]|# [Unze]~# [Unzen];percent=#\u00a0[%]|#\u00a0[%]|# [Prozent];petabyte=# [PB]|# [PB]|# [Petabyte];pound=# [lb]|# [lb]|# [Pfund];second=# [Sek.]|# [Sek.]|# [Sekunde]~# [Sekunden];stone=# [st]|# [st]|#\u00a0[Stone]~#\u00a0[Stones];terabit=# [Tb]|# [Tb]|#\u00a0[Terabit]~# [Terabit];terabyte=# [TB]|# [TB]|#\u00a0[Terabyte]~# [Terabyte];week=# [Wo.]|# [W]|# [Woche]~# [Wochen];yard=# [yd]|# [yd]|# [Yard]~# [Yards];year=# [J]|# [J]|# [Jahr]~# [Jahre];kilometer-per-hour=# [km/h]|# [km/h]|# [Kilometer pro Stunde];mile-per-hour=# [mi/h]|# [mi/h]|# [Meile pro Stunde]~# [Meilen pro Stunde];meter-per-second=# [m/s]|# [m/s]|# [Meter pro Sekunde];liter-per-kilometer=#\u00a0[l/km]|#[l/km]|#\u00a0[Liter pro Kilometer];mile-per-gallon=# [mpg]|#[mpg]|#\u00a0[Meile pro Gallone]~#\u00a0[Meilen pro Gallone]^ja>acre=# [ac]|#[ac]|# [\u30a8\u30fc\u30ab\u30fc];bit=# [bit]|#[b]|# [\u30d3\u30c3\u30c8];byte=# [byte]|#[B]|# [\u30d0\u30a4\u30c8];celsius=#[\u00b0C]|#[\u00b0C]|[\u6442\u6c0f] # [\u5ea6];centimeter=# [cm]|#[cm]|# [\u30bb\u30f3\u30c1\u30e1\u30fc\u30c8\u30eb];day=# [\u65e5]|#[d]|# [\u65e5];degree=# [\u5ea6]|#[\u00b0]|# [\u5ea6];fahrenheit=#[\u00b0F]|#[\u00b0F]|[\u83ef\u6c0f] # [\u5ea6];fluid-ounce=# [fl oz]|#[fl oz]|# [\u6db2\u91cf\u30aa\u30f3\u30b9];foot=# [ft]|#[\u2032]|# [\u30d5\u30a3\u30fc\u30c8];gallon=# [gal]|#[gal]|# [\u30ac\u30ed\u30f3];gigabit=# [Gb]|#[Gb]|# [\u30ae\u30ac\u30d3\u30c3\u30c8];gigabyte=# [GB]|#[GB]|# [\u30ae\u30ac\u30d0\u30a4\u30c8];gram=# [g]|#[g]|# [\u30b0\u30e9\u30e0];hectare=# [ha]|#[ha]|# [\u30d8\u30af\u30bf\u30fc\u30eb];hour=# [\u6642\u9593]|#[h]|# [\u6642\u9593];inch=# [in]|#[\u2033]|# [\u30a4\u30f3\u30c1];kilobit=# [kb]|#[kb]|# [\u30ad\u30ed\u30d3\u30c3\u30c8];kilobyte=# [KB]|#[KB]|# [\u30ad\u30ed\u30d0\u30a4\u30c8];kilogram=# [kg]|#[kg]|# [\u30ad\u30ed\u30b0\u30e9\u30e0];kilometer=# [km]|#[km]|# [\u30ad\u30ed\u30e1\u30fc\u30c8\u30eb];liter=# [L]|#[L]|# [\u30ea\u30c3\u30c8\u30eb];megabit=# [Mb]|#[Mb]|# [\u30e1\u30ac\u30d3\u30c3\u30c8];megabyte=# [MB]|#[MB]|# [\u30e1\u30ac\u30d0\u30a4\u30c8];meter=# [m]|#[m]|# [\u30e1\u30fc\u30c8\u30eb];microsecond=# [\u03bcs]|#[\u03bcs]|# [\u30de\u30a4\u30af\u30ed\u79d2];mile=# [mi]|#[mi]|# [\u30de\u30a4\u30eb];mile-scandinavian=# [smi]|#[smi]|# [\u30b9\u30ab\u30f3\u30b8\u30ca\u30d3\u30a2\u30de\u30a4\u30eb];milliliter=# [ml]|#[ml]|# [\u30df\u30ea\u30ea\u30c3\u30c8\u30eb];millimeter=# [mm]|#[mm]|# [\u30df\u30ea\u30e1\u30fc\u30c8\u30eb];millisecond=# [ms]|#[ms]|# [\u30df\u30ea\u79d2];minute=# [\u5206]|#[m]|# [\u5206];month=# [\u304b\u6708]|#[m]|# [\u304b\u6708];nanosecond=# [ns]|#[ns]|# [\u30ca\u30ce\u79d2];ounce=# [oz]|#[oz]|# [\u30aa\u30f3\u30b9];percent=#[%]|#[%]|# [\u30d1\u30fc\u30bb\u30f3\u30c8];petabyte=# [PB]|#[PB]|# [\u30da\u30bf\u30d0\u30a4\u30c8];pound=# [lb]|#[lb]|# [\u30dd\u30f3\u30c9];second=# [\u79d2]|#[s]|# [\u79d2];stone=# [st]|#[st]|# [\u30b9\u30c8\u30fc\u30f3];terabit=# [Tb]|#[Tb]|# [\u30c6\u30e9\u30d3\u30c3\u30c8];terabyte=# [TB]|#[TB]|# [\u30c6\u30e9\u30d0\u30a4\u30c8];week=# [\u9031\u9593]|#[w]|# [\u9031\u9593];yard=# [yd]|#[yd]|# [\u30e4\u30fc\u30c9];year=# [\u5e74]|#[y]|# [\u5e74];kilometer-per-hour=# [km/h]|#[km/h]|[\u6642\u901f] # [\u30ad\u30ed\u30e1\u30fc\u30c8\u30eb];mile-per-hour=# [mph]|#[mi/h]|[\u6642\u901f] # [\u30de\u30a4\u30eb];meter-per-second=# [m/s]|#[m/s]|[\u79d2\u901f] # [\u30e1\u30fc\u30c8\u30eb];liter-per-kilometer=# [L/km]|#[L/km]|# [\u30ea\u30c3\u30c8\u30eb\u6bce\u30ad\u30ed\u30e1\u30fc\u30c8\u30eb];mile-per-gallon=# [mpg]|#[mpg]|# [\u30de\u30a4\u30eb\u6bce\u30ac\u30ed\u30f3]^ko>acre=#[ac]|#[ac]|#[\uc5d0\uc774\ucee4];bit=#[bit]|#[bit]|#[\ube44\ud2b8];byte=#[byte]|#[byte]|#[\ubc14\uc774\ud2b8];celsius=#[\u00b0C]|#[\u00b0C]|[\uc12d\uc528] #[\ub3c4];centimeter=#[cm]|#[cm]|#[\uc13c\ud2f0\ubbf8\ud130];day=#[\uc77c]|#[\uc77c]|#[\uc77c];degree=#[\u00b0]|#[\u00b0]|#[\ub3c4];fahrenheit=#[\u00b0F]|#[\u00b0F]|[\ud654\uc528] #[\ub3c4];fluid-ounce=#[fl oz]|#[fl oz]|#[\uc561\ub7c9 \uc628\uc2a4];foot=#[ft]|#[\u2032]|#[\ud53c\ud2b8];gallon=#[gal]|#[gal]|#[\uac24\ub7f0];gigabit=#[Gb]|#[Gb]|#[\uae30\uac00\ube44\ud2b8];gigabyte=#[GB]|#[GB]|#[\uae30\uac00\ubc14\uc774\ud2b8];gram=#[g]|#[g]|#[\uadf8\ub7a8];hectare=#[ha]|#[ha]|#[\ud5e5\ud0c0\ub974];hour=#[\uc2dc\uac04]|#[\uc2dc\uac04]|#[\uc2dc\uac04];inch=#[in]|#[\u2033]|#[\uc778\uce58];kilobit=#[kb]|#[kb]|#[\ud0ac\ub85c\ube44\ud2b8];kilobyte=#[kB]|#[kB]|#[\ud0ac\ub85c\ubc14\uc774\ud2b8];kilogram=#[kg]|#[kg]|#[\ud0ac\ub85c\uadf8\ub7a8];kilometer=#[km]|#[km]|#[\ud0ac\ub85c\ubbf8\ud130];liter=#[L]|#[L]|#[\ub9ac\ud130];megabit=#[Mb]|#[Mb]|#[\uba54\uac00\ube44\ud2b8];megabyte=#[MB]|#[MB]|#[\uba54\uac00\ubc14\uc774\ud2b8];meter=#[m]|#[m]|#[\ubbf8\ud130];microsecond=#[\u03bcs]|#[\u03bcs]|#[\ub9c8\uc774\ud06c\ub85c\ucd08];mile=#[mi]|#[mi]|#[\ub9c8\uc77c];mile-scandinavian=#[smi]|#[smi]|#[\uc2a4\uce78\ub514\ub098\ube44\uc544 \ub9c8\uc77c];milliliter=#[mL]|#[mL]|#[\ubc00\ub9ac\ub9ac\ud130];millimeter=#[mm]|#[mm]|#[\ubc00\ub9ac\ubbf8\ud130];millisecond=#[ms]|#[ms]|#[\ubc00\ub9ac\ucd08];minute=#[\ubd84]|#[\ubd84]|#[\ubd84];month=#[\uac1c\uc6d4]|#[\uac1c\uc6d4]|#[\uac1c\uc6d4];nanosecond=#[ns]|#[ns]|#[\ub098\ub178\ucd08];ounce=#[oz]|#[oz]|#[\uc628\uc2a4];percent=#[%]|#[%]|#[%];petabyte=#[PB]|#[PB]|#[\ud398\ud0c0\ubc14\uc774\ud2b8];pound=#[lb]|#[lb]|#[\ud30c\uc6b4\ub4dc];second=#[\ucd08]|#[\ucd08]|#[\ucd08];stone=#[st]|#[st]|#[\uc2a4\ud1a4];terabit=#[Tb]|#[Tb]|#[\ud14c\ub77c\ube44\ud2b8];terabyte=#[TB]|#[TB]|#[\ud14c\ub77c\ubc14\uc774\ud2b8];week=#[\uc8fc]|#[\uc8fc]|#[\uc8fc];yard=#[yd]|#[yd]|#[\uc57c\ub4dc];year=#[\ub144]|#[\ub144]|#[\ub144];kilometer-per-hour=#[km/h]|#[km/h]|[\uc2dc\uc18d] #[\ud0ac\ub85c\ubbf8\ud130];mile-per-hour=#[mi/h]|#[mph]|[\uc2dc\uc18d] #[\ub9c8\uc77c];meter-per-second=#[m/s]|#[m/s]|[\ucd08\uc18d] #[\ubbf8\ud130];liter-per-kilometer=#[L/km]|#[L/km]|[\ud0ac\ub85c\ubbf8\ud130\ub2f9] #[\ub9ac\ud130];mile-per-gallon=#[mpg]|#[mpg]|[\uac24\ub7f0\ub2f9] #[\ub9c8\uc77c]^zh-Hant>acre=# [\u82f1\u755d]|#[\u82f1\u755d]|# [\u82f1\u755d];bit=# [bit]|#[bit]|# [bit];byte=# [byte]|#[byte]|# [byte];celsius=#[\u00b0C]|#[\u00b0C]|[\u651d\u6c0f] # [\u5ea6];centimeter=# [\u516c\u5206]|#[\u516c\u5206]|# [\u516c\u5206];day=# [\u5929]|# [\u5929]|# [\u5929];degree=# [\u5ea6]|#[\u00b0]|# [\u5ea6];fahrenheit=#[\u00b0F]|#[\u00b0F]|[\u83ef\u6c0f] # [\u5ea6];fluid-ounce=# [\u6db2\u76ce\u53f8]|#[\u6db2\u76ce\u53f8]|# [\u6db2\u76ce\u53f8];foot=# [\u544e]|#[\u544e]|# [\u82f1\u5c3a];gallon=# [\u52a0\u4f96]|#[\u52a0\u4f96]|# [\u52a0\u4f96];gigabit=# [Gb]|#[Gb]|# [Gb];gigabyte=# [GB]|#[GB]|# [GB];gram=# [\u514b]|#[\u514b]|# [\u514b];hectare=# [\u516c\u9803]|#[\u516c\u9803]|# [\u516c\u9803];hour=# [\u5c0f\u6642]|# [\u5c0f\u6642]|# [\u5c0f\u6642];inch=# [\u540b]|#[\u540b]|# [\u82f1\u5bf8];kilobit=# [kb]|#[kb]|# [kb];kilobyte=# [kB]|#[kB]|# [kB];kilogram=# [\u516c\u65a4]|#[\u516c\u65a4]|# [\u516c\u65a4];kilometer=# [\u516c\u91cc]|#[\u516c\u91cc]|# [\u516c\u91cc];liter=# [\u5347]|#[\u5347]|# [\u516c\u5347];megabit=# [Mb]|#[Mb]|# [Mb];megabyte=# [MB]|#[MB]|# [MB];meter=# [\u516c\u5c3a]|#[\u516c\u5c3a]|# [\u516c\u5c3a];microsecond=# [\u5fae\u79d2]|#[\u03bcs]|# [\u5fae\u79d2];mile=# [\u82f1\u91cc]|#[\u82f1\u91cc]|# [\u82f1\u91cc];mile-scandinavian=# [\u65af\u582a\u5730\u90a3\u7dad\u4e9e\u91cc]|#[smi]|# [\u65af\u582a\u5730\u90a3\u7dad\u4e9e\u91cc];milliliter=# [\u6beb\u5347]|#[\u6beb\u5347]|# [\u6beb\u5347];millimeter=# [\u516c\u91d0]|#[\u516c\u91d0]|# [\u516c\u91d0];millisecond=# [\u6beb\u79d2]|# [\u6beb\u79d2]|# [\u6beb\u79d2];minute=# [\u5206\u9418]|# [\u5206\u9418]|# [\u5206\u9418];month=# [\u500b\u6708]|# [\u500b\u6708]|# [\u500b\u6708];nanosecond=# [\u5948\u79d2]|#[ns]|# [\u5948\u79d2];ounce=# [\u76ce\u53f8]|#[\u76ce\u53f8]|# [\u76ce\u53f8];percent=#[%]|#[%]|#[%];petabyte=# [PB]|#[PB]|# [PB];pound=# [\u78c5]|#[\u78c5]|# [\u78c5];second=# [\u79d2]|# [\u79d2]|# [\u79d2];stone=# [\u82f1\u77f3]|#[\u82f1\u77f3]|# [\u82f1\u77f3];terabit=# [Tb]|#[Tb]|# [Tb];terabyte=# [TB]|#[TB]|# [TB];week=# [\u9031]|# [\u9031]|# [\u9031];yard=# [\u78bc]|#[\u78bc]|# [\u78bc];year=# [\u5e74]|# [\u5e74]|# [\u5e74];kilometer-per-hour=# [\u516c\u91cc/\u5c0f\u6642]|#[\u516c\u91cc/\u5c0f\u6642]|[\u6bcf\u5c0f\u6642] # [\u516c\u91cc];mile-per-hour=# [\u82f1\u91cc/\u5c0f\u6642]|#[\u82f1\u91cc/\u5c0f\u6642]|[\u6bcf\u5c0f\u6642] # [\u82f1\u91cc];meter-per-second=# [\u516c\u5c3a/\u79d2]|#[\u516c\u5c3a/\u79d2]|[\u6bcf\u79d2] # [\u516c\u5c3a];liter-per-kilometer=# [\u5347/\u516c\u91cc]|#[\u5347/\u516c\u91cc]|[\u6bcf\u516c\u91cc] # [\u516c\u5347];mile-per-gallon=# [\u82f1\u91cc/\u52a0\u4f96]|#[\u82f1\u91cc/\u52a0\u4f96]|[\u6bcf\u52a0\u4f96] # [\u82f1\u91cc]', '^');
   for (let i = 0; i < locs.length; i++) {
     const j = locs[i].indexOf('>');
     o[locs[i].slice(0, j)] = locs[i].slice(j + 1);
@@ -1455,7 +1471,7 @@ const I$initializeNumberFormat = (locales, options) => {
   options = I$coerceOptionsToObject(options);
   const o = I$newDigitSlots();
   const opt = { localeMatcher: I$getLocaleMatcher(options), nu: I$getUTypeOption(options, 'numberingSystem') };
-  const r = I$resolveLocale(requested, opt, I$NF_LOCALE_KEYS, I$nfLocaleData);
+  const r = I$resolveLocale('NumberFormat', requested, opt, I$NF_LOCALE_KEYS, I$nfLocaleData);
   o.locale = r.locale;
   o.dataLocale = r.dataLocale;
   o.numberingSystem = r.nu;
@@ -1487,7 +1503,21 @@ const I$NumberFormat = function NumberFormat(locales, options) {
 };
 
 // patterns: '#' number, '%' percent sign, '$' currency, '-' sign, [x] compact text
-const I$nfLocaleRows = I$lazy(() => I$table('en=.|,|3,3|1|NaN|-#%|-$#|($#)|3,3,3,6,6,6,9,9,9,12,12,12/3:#[K]/6:#[M]/9:#[B]/12:#[T]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [thousand]/6:# [million]/9:# [billion]/12:# [trillion]|;de=,|.|3,3|1|NaN|-#\u00a0%|-#\u00a0$|-#\u00a0$|0,0,0,6,6,6,9,9,9,12,12,12/6:#\u00a0[Mio.]/9:#\u00a0[Mrd.]/12:#\u00a0[Bio.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [Tausend]/6:# [Million]~# [Millionen]/9:# [Milliarde]~# [Milliarden]/12:# [Billion]~# [Billionen]|AUD=AU$;es=,|.|3,3|2|NaN|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,6,9,9,12,12,12/3:#\u00a0[mil]/6:#\u00a0[M]/9:#\u00a0[M]/12:#\u00a0[B]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [mil]/6:# [mill\u00f3n]~# [millones]/9:# [mil millones]/12:# [bill\u00f3n]~# [billones]|USD=US$,JPY=JPY,GBP=GBP,CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,BRL=BRL,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD;fr=,|\u202f|3,3|1|NaN|-#\u00a0%|-#\u00a0$|(#\u00a0$)|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[k]/6:#\u00a0[M]/9:#\u00a0[Md]/12:#\u00a0[Bn]|3,3,3,6,6,6,9,9,9,12,12,12/3:[mille]~# [mille]/6:# [million]~# [millions]/9:# [milliard]~# [milliards]/12:# [billion]~# [billions]|USD=$US,JPY=JPY,GBP=\u00a3GB,CNY=CNY,TWD=TWD,AUD=$AU,CAD=$CA,MXN=$MX,HKD=HKD;it=,|.|3,3|2|NaN|-#%|-#\u00a0$|-#\u00a0$|0,0,0,6,6,6,9,9,9,12,12,12/6:#\u00a0[Mln]/9:#\u00a0[Mld]/12:#\u00a0[Bln]|3,3,3,6,6,6,9,9,9,12,12,12/3:[mille]~# [mila]/6:# [milione]~# [milioni]/9:# [miliardo]~# [miliardi]/12:# [mille miliardi]~# [mila miliardi]|USD=USD,JPY=JPY,KRW=KRW,TWD=TWD,INR=INR,BRL=BRL,MXN=MXN,HKD=HKD;ja=.|,|3,3|1|NaN|-#%|-$#|($#)|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u4e07]/8:#[\u5104]/12:#[\u5146]|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u4e07]/8:#[\u5104]/12:#[\u5146]|JPY=\uffe5,CNY=\u5143;ko=.|,|3,3|1|NaN|-#%|-$#|($#)|3,4,4,4,4,8,8,8,8,12,12,12/3:#[\ucc9c]/4:#[\ub9cc]/8:#[\uc5b5]/12:#[\uc870]|3,4,4,4,4,8,8,8,8,12,12,12/3:#[\ucc9c]/4:#[\ub9cc]/8:#[\uc5b5]/12:#[\uc870]|USD=US$,JPY=JP\u00a5,AUD=AU$;zh=.|,|3,3|1|NaN|-#%|-$#|($#)|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u4e07]/8:#[\u4ebf]/12:#[\u4e07\u4ebf]|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u4e07]/8:#[\u4ebf]/12:#[\u4e07\u4ebf]|USD=US$,JPY=JP\u00a5,CNY=\u00a5,AUD=AU$;zh-Hant=.|,|3,3|1|\u975e\u6578\u503c|-#%|-$#|($#)|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u842c]/8:#[\u5104]/12:#[\u5146]|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u842c]/8:#[\u5104]/12:#[\u5146]|USD=US$,KRW=\uffe6,TWD=$,AUD=AU$;pt=,|.|3,3|1|NaN|-#%|-$\u00a0#|-$\u00a0#|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[mil]/6:#\u00a0[mi]/9:#\u00a0[bi]/12:#\u00a0[tri]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [mil]/6:# [milh\u00e3o]~# [milh\u00f5es]/9:# [bilh\u00e3o]~# [bilh\u00f5es]/12:# [trilh\u00e3o]~# [trilh\u00f5es]|USD=US$,JPY=JP\u00a5,AUD=AU$;pt-PT=,|\u00a0|3,3|2|NaN|-#%|-#\u00a0$|(#\u00a0$)|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[mil]/6:#\u00a0[M]/9:#\u00a0[mM]/12:#\u00a0[Bi]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [mil]/6:# [milh\u00e3o]~# [milh\u00f5es]/9:# [mil milh\u00f5es]/12:# [bili\u00e3o]~# [bili\u00f5es]|USD=US$,JPY=JP\u00a5,AUD=AU$;en-IN=.|,|3,2|1|NaN|-#%|-$#|($#)|3,3,5,5,7,7,7,10,10,12,12,12/3:#[K]/5:#[L]/7:#[Cr]/10:#[KCr]/12:#[LCr]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [thousand]/6:# [million]/9:# [billion]/12:# [trillion]|JPY=JP\u00a5;ru=,|\u00a0|3,3|1|\u043d\u0435\u00a0\u0447\u0438\u0441\u043b\u043e|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[\u0442\u044b\u0441.]/6:#\u00a0[\u043c\u043b\u043d]/9:#\u00a0[\u043c\u043b\u0440\u0434]/12:#\u00a0[\u0442\u0440\u043b\u043d]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [\u0442\u044b\u0441\u044f\u0447\u0430]~# [\u0442\u044b\u0441\u044f\u0447\u0438]/6:# [\u043c\u0438\u043b\u043b\u0438\u043e\u043d]~# [\u043c\u0438\u043b\u043b\u0438\u043e\u043d\u0430]/9:# [\u043c\u0438\u043b\u043b\u0438\u0430\u0440\u0434]~# [\u043c\u0438\u043b\u043b\u0438\u0430\u0440\u0434\u0430]/12:# [\u0442\u0440\u0438\u043b\u043b\u0438\u043e\u043d]~# [\u0442\u0440\u0438\u043b\u043b\u0438\u043e\u043d\u0430]|;nl=,|.|3,3|1|NaN|-#%|$\u00a0-#|($\u00a0#)|3,3,3,6,6,6,9,9,9,12,12,12/3:#[K]/6:#\u00a0[mln.]/9:#\u00a0[mld.]/12:#\u00a0[bln.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [duizend]/6:# [miljoen]/9:# [miljard]/12:# [biljoen]|USD=US$,JPY=JP\u00a5,AUD=AU$,CAD=C$;pl=,|\u00a0|3,3|2|NaN|-#%|-#\u00a0$|(#\u00a0$)|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[tys.]/6:#\u00a0[mln]/9:#\u00a0[mld]/12:#\u00a0[bln]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tysi\u0105c]~# [tysi\u0105ce]/6:# [milion]~# [miliony]/9:# [miliard]~# [miliardy]/12:# [bilion]~# [biliony]|USD=USD,JPY=JPY,GBP=GBP,CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD;sv=,|\u00a0|3,3|1|NaN|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[tn]/6:#\u00a0[mn]/9:#\u00a0[md]/12:#\u00a0[bn]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tusen]/6:# [miljon]~# [miljoner]/9:# [miljard]~# [miljarder]/12:# [biljon]~# [biljoner]|USD=US$,JPY=JPY,GBP=GBP,CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,BRL=BR$,AUD=AUD,HKD=HKD;tr=,|.|3,3|1|NaN|-%#|-$#|($#)|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[B]/6:#\u00a0[Mn]/9:#\u00a0[Mr]/12:#\u00a0[Tn]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [bin]/6:# [milyon]/9:# [milyar]/12:# [trilyon]|AUD=AU$;hi=.|,|3,2|1|NaN|-#%|-$#|-$#|3,3,5,5,7,7,9,9,11,11,13,13/3:#\u00a0[\u0939\u091c\u093c\u093e\u0930]/5:#\u00a0[\u0932\u093e\u0916]/7:#\u00a0[\u0915\u0970]/9:#\u00a0[\u0905\u0970]/11:#\u00a0[\u0916\u0970]/13:#\u00a0[\u0928\u0940\u0932]|3,3,5,5,7,7,9,9,11,11,11,11/3:# [\u0939\u091c\u093c\u093e\u0930]/5:# [\u0932\u093e\u0916]/7:# [\u0915\u0930\u094b\u0921\u093c]/9:# [\u0905\u0930\u092c]/11:# [\u0916\u0930\u092c]|JPY=JP\u00a5;th=.|,|3,3|1|NaN|-#%|-$#|($#)|3,3,3,6,6,6,9,9,9,12,12,12/3:#[K]/6:#[M]/9:#[B]/12:#[T]|3,4,5,6,6,6,9,10,11,12,12,12/3:# [\u0e1e\u0e31\u0e19]/4:# [\u0e2b\u0e21\u0e37\u0e48\u0e19]/5:# [\u0e41\u0e2a\u0e19]/6:# [\u0e25\u0e49\u0e32\u0e19]/9:# [\u0e1e\u0e31\u0e19\u0e25\u0e49\u0e32\u0e19]/10:# [\u0e2b\u0e21\u0e37\u0e48\u0e19\u0e25\u0e49\u0e32\u0e19]/11:# [\u0e41\u0e2a\u0e19\u0e25\u0e49\u0e32\u0e19]/12:# [\u0e25\u0e49\u0e32\u0e19\u0e25\u0e49\u0e32\u0e19]|USD=US$,AUD=AU$;id=,|.|3,3|1|NaN|-#%|-$#|-$#|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[rb]/6:#\u00a0[jt]/9:#\u00a0[M]/12:#\u00a0[T]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [ribu]/6:# [juta]/9:# [miliar]/12:# [triliun]|USD=US$,JPY=JP\u00a5,INR=Rs,AUD=AU$;vi=,|.|3,3|1|NaN|-#%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[N]/6:#\u00a0[Tr]/9:#\u00a0[T]/12:#\u00a0[NT]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [ngh\u00ecn]/6:# [tri\u1ec7u]/9:# [t\u1ef7]/12:# [ngh\u00ecn t\u1ef7]|USD=US$,AUD=AU$;uk=,|\u00a0|3,3|1|NaN|-#%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[\u0442\u0438\u0441.]/6:#\u00a0[\u043c\u043b\u043d]/9:#\u00a0[\u043c\u043b\u0440\u0434]/12:#\u00a0[\u0442\u0440\u043b\u043d]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [\u0442\u0438\u0441\u044f\u0447\u0430]~# [\u0442\u0438\u0441\u044f\u0447\u0456]/6:# [\u043c\u0456\u043b\u044c\u0439\u043e\u043d]~# [\u043c\u0456\u043b\u044c\u0439\u043e\u043d\u0438]/9:# [\u043c\u0456\u043b\u044c\u044f\u0440\u0434]~# [\u043c\u0456\u043b\u044c\u044f\u0440\u0434\u0438]/12:# [\u0442\u0440\u0438\u043b\u044c\u0439\u043e\u043d]~# [\u0442\u0440\u0438\u043b\u044c\u0439\u043e\u043d\u0438]|USD=USD,EUR=EUR,GBP=GBP,CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,BRL=BRL,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD;cs=,|\u00a0|3,3|1|NaN|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[tis.]/6:#\u00a0[mil.]/9:#\u00a0[mld.]/12:#\u00a0[bil.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tis\u00edc]~# [tis\u00edce]/6:# [milion]~# [miliony]/9:# [miliarda]~# [miliardy]/12:# [bilion]~# [biliony]|USD=US$,JPY=JP\u00a5,INR=INR,AUD=AU$;da=,|.|3,3|1|NaN|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[t]/6:#\u00a0[mio.]/9:#\u00a0[mia.]/12:#\u00a0[bio.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tusind]/6:# [million]~# [millioner]/9:# [milliard]~# [milliarder]/12:# [billion]~# [billioner]|USD=US$,JPY=JP\u00a5,AUD=AU$;fi=,|\u00a0|3,3|1|ep\u00e4luku|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[t.]/6:#\u00a0[milj.]/9:#\u00a0[mrd.]/12:#\u00a0[bilj.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tuhat]~# [tuhatta]/6:# [miljoona]~# [miljoonaa]/9:# [miljardi]~# [miljardia]/12:# [biljoona]~# [biljoonaa]|CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,BRL=BRL,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD;nb=,|\u00a0|3,3|1|NaN|-#\u00a0%|-#\u00a0$|($\u00a0#)|3,3,3,6,6,6,9,9,9,12,12,12/3:#[k]/6:#\u00a0[mill.]/9:#\u00a0[mrd.]/12:#\u00a0[bill.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tusen]/6:# [million]~# [millioner]/9:# [milliard]~# [milliarder]/12:# [billion]~# [billioner]|USD=USD,JPY=JPY,CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,BRL=BRL,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD;he=.|,|3,3|1|NaN|\u200e-#%|\u200f\u200e-#\u00a0\u200f$|\u200f\u200e-#\u00a0\u200f$|3,3,3,6,6,6,9,9,9,12,12,12/3:#[K]\u200f/6:#[M]\u200f/9:#[B]\u200f/12:#[T]\u200f|3,3,3,6,6,6,9,9,9,12,12,12/3:\u200f# [\u05d0\u05dc\u05e3]/6:\u200f# [\u05de\u05d9\u05dc\u05d9\u05d5\u05df]/9:\u200f# [\u05de\u05d9\u05dc\u05d9\u05d0\u05e8\u05d3]/12:\u200f# [\u05d8\u05e8\u05d9\u05dc\u05d9\u05d5\u05df]|', ';', '='));
+const I$nfLocaleRows = I$lazy(() => I$table('en=.|,|3,3|1|NaN|-#%|-$#|($#)|3,3,3,6,6,6,9,9,9,12,12,12/3:#[K]/6:#[M]/9:#[B]/12:#[T]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [thousand]/6:# [million]/9:# [billion]/12:# [trillion]|;de=,|.|3,3|1|NaN|-#\u00a0%|-#\u00a0$|-#\u00a0$|0,0,0,6,6,6,9,9,9,12,12,12/6:#\u00a0[Mio.]/9:#\u00a0[Mrd.]/12:#\u00a0[Bio.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [Tausend]/6:# [Million]~# [Millionen]/9:# [Milliarde]~# [Milliarden]/12:# [Billion]~# [Billionen]|AUD=AU$;es=,|.|3,3|2|NaN|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,6,9,9,12,12,12/3:#\u00a0[mil]/6:#\u00a0[M]/9:#\u00a0[mil\u00a0M]/12:#\u00a0[B]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [mil]/6:# [mill\u00f3n]~# [millones]/9:# [mil millones]/12:# [bill\u00f3n]~# [billones]|USD=US$,JPY=JPY,GBP=GBP,CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,BRL=BRL,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD;fr=,|\u202f|3,3|1|NaN|-#\u00a0%|-#\u00a0$|(#\u00a0$)|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[k]/6:#\u00a0[M]/9:#\u00a0[Md]/12:#\u00a0[Bn]|3,3,3,6,6,6,9,9,9,12,12,12/3:[mille]~# [mille]/6:# [million]~# [millions]/9:# [milliard]~# [milliards]/12:# [billion]~# [billions]|USD=$US,JPY=JPY,GBP=\u00a3GB,CNY=CNY,TWD=TWD,AUD=$AU,CAD=$CA,MXN=$MX,HKD=HKD;it=,|.|3,3|2|NaN|-#%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#[K]/6:#\u00a0[Mln]/9:#\u00a0[Mld]/12:#\u00a0[Bln]|3,3,3,6,6,6,9,9,9,12,12,12/3:[mille]~# [mila]/6:# [milione]~# [milioni]/9:# [miliardo]~# [miliardi]/12:# [mille miliardi]~# [mila miliardi]|USD=USD,JPY=JPY,KRW=KRW,TWD=TWD,INR=INR,BRL=BRL,MXN=MXN,HKD=HKD;ja=.|,|3,3|1|NaN|-#%|-$#|($#)|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u4e07]/8:#[\u5104]/12:#[\u5146]|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u4e07]/8:#[\u5104]/12:#[\u5146]|JPY=\uffe5,CNY=\u5143;ko=.|,|3,3|1|NaN|-#%|-$#|($#)|3,4,4,4,4,8,8,8,8,12,12,12/3:#[\ucc9c]/4:#[\ub9cc]/8:#[\uc5b5]/12:#[\uc870]|3,4,4,4,4,8,8,8,8,12,12,12/3:#[\ucc9c]/4:#[\ub9cc]/8:#[\uc5b5]/12:#[\uc870]|USD=US$,JPY=JP\u00a5,AUD=AU$;zh=.|,|3,3|1|NaN|-#%|-$#|($#)|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u4e07]/8:#[\u4ebf]/12:#[\u4e07\u4ebf]|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u4e07]/8:#[\u4ebf]/12:#[\u4e07\u4ebf]|USD=US$,JPY=JP\u00a5,CNY=\u00a5,AUD=AU$;zh-Hant=.|,|3,3|1|\u975e\u6578\u503c|-#%|-$#|($#)|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u842c]/8:#[\u5104]/12:#[\u5146]|0,4,4,4,4,8,8,8,8,12,12,12/4:#[\u842c]/8:#[\u5104]/12:#[\u5146]|USD=US$,KRW=\uffe6,TWD=$,AUD=AU$;pt=,|.|3,3|1|NaN|-#%|-$\u00a0#|-$\u00a0#|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[mil]/6:#\u00a0[mi]/9:#\u00a0[bi]/12:#\u00a0[tri]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [mil]/6:# [milh\u00e3o]~# [milh\u00f5es]/9:# [bilh\u00e3o]~# [bilh\u00f5es]/12:# [trilh\u00e3o]~# [trilh\u00f5es]|USD=US$,JPY=JP\u00a5,AUD=AU$;pt-PT=,|\u00a0|3,3|2|NaN|-#%|-#\u00a0$|(#\u00a0$)|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[mil]/6:#\u00a0[M]/9:#\u00a0[mM]/12:#\u00a0[Bi]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [mil]/6:# [milh\u00e3o]~# [milh\u00f5es]/9:# [mil milh\u00f5es]/12:# [bili\u00e3o]~# [bili\u00f5es]|USD=US$,JPY=JP\u00a5,AUD=AU$;en-IN=.|,|3,2|1|NaN|-#%|-$#|($#)|3,3,5,5,7,7,7,10,10,12,12,12/3:#[K]/5:#[L]/7:#[Cr]/10:#[KCr]/12:#[LCr]|3,3,5,5,7,7,7,7,7,12,12,12/3:# [thousand]/5:#\u202f[lakh]/7:#\u202f[crore]/12:#\u202f[lakh\u202fcrore]|JPY=JP\u00a5;ru=,|\u00a0|3,3|1|\u043d\u0435\u00a0\u0447\u0438\u0441\u043b\u043e|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[\u0442\u044b\u0441.]/6:#\u00a0[\u043c\u043b\u043d]/9:#\u00a0[\u043c\u043b\u0440\u0434]/12:#\u00a0[\u0442\u0440\u043b\u043d]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [\u0442\u044b\u0441\u044f\u0447\u0430]~# [\u0442\u044b\u0441\u044f\u0447\u0438]/6:# [\u043c\u0438\u043b\u043b\u0438\u043e\u043d]~# [\u043c\u0438\u043b\u043b\u0438\u043e\u043d\u0430]/9:# [\u043c\u0438\u043b\u043b\u0438\u0430\u0440\u0434]~# [\u043c\u0438\u043b\u043b\u0438\u0430\u0440\u0434\u0430]/12:# [\u0442\u0440\u0438\u043b\u043b\u0438\u043e\u043d]~# [\u0442\u0440\u0438\u043b\u043b\u0438\u043e\u043d\u0430]|;nl=,|.|3,3|1|NaN|-#%|$\u00a0-#|($\u00a0#)|3,3,3,6,6,6,9,9,9,12,12,12/3:#[K]/6:#\u00a0[mln.]/9:#\u00a0[mld.]/12:#\u00a0[bln.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [duizend]/6:# [miljoen]/9:# [miljard]/12:# [biljoen]|USD=US$,JPY=JP\u00a5,AUD=AU$,CAD=C$;pl=,|\u00a0|3,3|2|NaN|-#%|-#\u00a0$|(#\u00a0$)|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[tys.]/6:#\u00a0[mln]/9:#\u00a0[mld]/12:#\u00a0[bln]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tysi\u0105c]~# [tysi\u0105ce]/6:# [milion]~# [miliony]/9:# [miliard]~# [miliardy]/12:# [bilion]~# [biliony]|USD=USD,JPY=JPY,GBP=GBP,CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD;sv=,|\u00a0|3,3|1|NaN|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[tn]/6:#\u00a0[mn]/9:#\u00a0[md]/12:#\u00a0[bn]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tusen]/6:# [miljon]~# [miljoner]/9:# [miljard]~# [miljarder]/12:# [biljon]~# [biljoner]|USD=US$,JPY=JPY,GBP=GBP,CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,BRL=BR$,AUD=AUD,HKD=HKD;tr=,|.|3,3|1|NaN|-%#|-$#|($#)|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[B]/6:#\u00a0[Mn]/9:#\u00a0[Mr]/12:#\u00a0[Tn]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [bin]/6:# [milyon]/9:# [milyar]/12:# [trilyon]|AUD=AU$;hi=.|,|3,2|1|NaN|-#%|-$#|-$#|3,3,5,5,7,7,9,9,11,11,13,13/3:#\u00a0[\u0939\u091c\u093c\u093e\u0930]/5:#\u00a0[\u0932\u093e\u0916]/7:#\u00a0[\u0915\u0970]/9:#\u00a0[\u0905\u0970]/11:#\u00a0[\u0916\u0970]/13:#\u00a0[\u0928\u0940\u0932]|3,3,5,5,7,7,9,9,11,11,11,11/3:# [\u0939\u091c\u093c\u093e\u0930]/5:# [\u0932\u093e\u0916]/7:# [\u0915\u0930\u094b\u0921\u093c]/9:# [\u0905\u0930\u092c]/11:# [\u0916\u0930\u092c]|JPY=JP\u00a5;th=.|,|3,3|1|NaN|-#%|-$#|($#)|3,3,3,6,6,6,9,9,9,12,12,12/3:#[K]/6:#[M]/9:#[B]/12:#[T]|3,4,5,6,6,6,9,10,11,12,12,12/3:# [\u0e1e\u0e31\u0e19]/4:# [\u0e2b\u0e21\u0e37\u0e48\u0e19]/5:# [\u0e41\u0e2a\u0e19]/6:# [\u0e25\u0e49\u0e32\u0e19]/9:# [\u0e1e\u0e31\u0e19\u0e25\u0e49\u0e32\u0e19]/10:# [\u0e2b\u0e21\u0e37\u0e48\u0e19\u0e25\u0e49\u0e32\u0e19]/11:# [\u0e41\u0e2a\u0e19\u0e25\u0e49\u0e32\u0e19]/12:# [\u0e25\u0e49\u0e32\u0e19\u0e25\u0e49\u0e32\u0e19]|USD=US$,AUD=AU$;id=,|.|3,3|1|NaN|-#%|-$#|-$#|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[rb]/6:#\u00a0[jt]/9:#\u00a0[M]/12:#\u00a0[T]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [ribu]/6:# [juta]/9:# [miliar]/12:# [triliun]|USD=US$,JPY=JP\u00a5,INR=Rs,AUD=AU$;vi=,|.|3,3|1|NaN|-#%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[N]/6:#\u00a0[Tr]/9:#\u00a0[T]/12:#\u00a0[NT]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [ngh\u00ecn]/6:# [tri\u1ec7u]/9:# [t\u1ef7]/12:# [ngh\u00ecn t\u1ef7]|USD=US$,AUD=AU$;uk=,|\u00a0|3,3|1|NaN|-#%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[\u0442\u0438\u0441.]/6:#\u00a0[\u043c\u043b\u043d]/9:#\u00a0[\u043c\u043b\u0440\u0434]/12:#\u00a0[\u0442\u0440\u043b\u043d]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [\u0442\u0438\u0441\u044f\u0447\u0430]~# [\u0442\u0438\u0441\u044f\u0447\u0456]/6:# [\u043c\u0456\u043b\u044c\u0439\u043e\u043d]~# [\u043c\u0456\u043b\u044c\u0439\u043e\u043d\u0438]/9:# [\u043c\u0456\u043b\u044c\u044f\u0440\u0434]~# [\u043c\u0456\u043b\u044c\u044f\u0440\u0434\u0438]/12:# [\u0442\u0440\u0438\u043b\u044c\u0439\u043e\u043d]~# [\u0442\u0440\u0438\u043b\u044c\u0439\u043e\u043d\u0438]|USD=USD,EUR=EUR,GBP=GBP,CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,BRL=BRL,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD;cs=,|\u00a0|3,3|1|NaN|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[tis.]/6:#\u00a0[mil.]/9:#\u00a0[mld.]/12:#\u00a0[bil.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tis\u00edc]~# [tis\u00edce]/6:# [milion]~# [miliony]/9:# [miliarda]~# [miliardy]/12:# [bilion]~# [biliony]|USD=US$,JPY=JP\u00a5,INR=INR,AUD=AU$;da=,|.|3,3|1|NaN|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[t]/6:#\u00a0[mio.]/9:#\u00a0[mia.]/12:#\u00a0[bio.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tusind]/6:# [million]~# [millioner]/9:# [milliard]~# [milliarder]/12:# [billion]~# [billioner]|USD=US$,JPY=JP\u00a5,AUD=AU$;fi=,|\u00a0|3,3|1|ep\u00e4luku|-#\u00a0%|-#\u00a0$|-#\u00a0$|3,3,3,6,6,6,9,9,9,12,12,12/3:#\u00a0[t.]/6:#\u00a0[milj.]/9:#\u00a0[mrd.]/12:#\u00a0[bilj.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tuhat]~# [tuhatta]/6:# [miljoona]~# [miljoonaa]/9:# [miljardi]~# [miljardia]/12:# [biljoona]~# [biljoonaa]|CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,BRL=BRL,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD;nb=,|\u00a0|3,3|1|NaN|-#\u00a0%|-#\u00a0$|($\u00a0#)|3,3,3,6,6,6,9,9,9,12,12,12/3:#[k]/6:#\u00a0[mill.]/9:#\u00a0[mrd.]/12:#\u00a0[bill.]|3,3,3,6,6,6,9,9,9,12,12,12/3:# [tusen]/6:# [million]~# [millioner]/9:# [milliard]~# [milliarder]/12:# [billion]~# [billioner]|USD=USD,JPY=JPY,CNY=CNY,KRW=KRW,TWD=TWD,INR=INR,BRL=BRL,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD;he=.|,|3,3|1|NaN|-#%|\u200f-#\u00a0\u200f$|\u200f-#\u00a0\u200f$|3,3,3,6,6,6,9,9,9,12,12,12/3:#[K]\u200f/6:#[M]\u200f/9:#[B]\u200f/12:#[T]\u200f|3,3,3,6,6,6,9,9,9,12,12,12/3:\u200f# [\u05d0\u05dc\u05e3]/6:\u200f# [\u05de\u05d9\u05dc\u05d9\u05d5\u05df]/9:\u200f# [\u05de\u05d9\u05dc\u05d9\u05d0\u05e8\u05d3]/12:\u200f# [\u05d8\u05e8\u05d9\u05dc\u05d9\u05d5\u05df]|', ';', '='));
+// rows sharing another's data: base, then the fields that differ
+const I$NF_VARIANTS = I$table('en-GB=en!8!3,3,3,6,6,6,9,9,9,12,12,12/3:#[k]/6:#[m]/9:#[bn]/12:#[tn]!10!USD=US$,JPY=JP\u00a5;en-IE=en!10!USD=US$,JPY=JP\u00a5;en-CA=en!10!USD=US$,JPY=JP\u00a5,CAD=$;en-NZ=en!10!USD=US$,JPY=JP\u00a5,NZD=$;' +
+  'en-AU=en!10!USD=USD,EUR=EUR,GBP=GBP,JPY=JPY,CNY=CNY,KRW=KRW,INR=INR,BRL=BRL,CAD=CAD,MXN=MXN,HKD=HKD,TWD=TWD,NZD=NZD,ILS=ILS,VND=VND,PHP=PHP,AUD=$;en-ZA=en!0!,!1!\u00a0!10!USD=US$,JPY=JP\u00a5,ZAR=R;' +
+  'es-419=es!0!.!1!,!3!1!5!-#%!6!-$#!7!-$#!8!3,3,3,6,6,6,6,9,9,12,12,12/3:#\u00a0[k]/6:#\u00a0[M]/9:#\u00a0[mil\u00a0M]/12:#\u00a0[B]!10!USD=USD,EUR=EUR,GBP=GBP,JPY=JPY,CNY=CNY,KRW=KRW,INR=INR,BRL=BRL,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD,TWD=TWD,NZD=NZD,ILS=ILS,VND=VND,PHP=PHP;' +
+  'es-MX=es-419!10!USD=USD,EUR=EUR,GBP=GBP,JPY=JPY,CNY=CNY,KRW=KRW,INR=INR,BRL=BRL,AUD=AUD,CAD=CAD,HKD=HKD,TWD=TWD,NZD=NZD,ILS=ILS,VND=VND,PHP=PHP;' +
+  'es-US=es-419!8!3,3,3,6,6,6,6,9,9,12,12,12/3:#\u00a0[K]/6:#\u00a0[M]/9:#\u00a0[mil\u00a0M]/12:#\u00a0[B]!10!EUR=EUR,GBP=GBP,CNY=CNY,KRW=KRW,INR=INR,BRL=BRL,AUD=AUD,CAD=CAD,MXN=MXN,HKD=HKD,TWD=TWD,NZD=NZD,ILS=ILS,VND=VND,PHP=PHP', ';', '=');
+const I$MINUS = { sv: '\u2212', fi: '\u2212', nb: '\u2212', he: '\u200e-' };
+const I$nfFields = row => {
+  const variant = I$NF_VARIANTS[row];
+  if (variant === undefined) return I$splitStr(I$nfLocaleRows()[row], '|');
+  const parts = I$splitStr(variant, '!'), f = I$nfFields(parts[0]);
+  for (let i = 1; i < parts.length; i += 2) f[+parts[i]] = parts[i + 1];
+  return f;
+};
 const I$nfLocaleCache = I$objCreate(null);
 const I$parseCompact = s => {
   const slash = s.indexOf('/'), exps = I$splitStr(s.slice(0, slash), ','), pats = I$objCreate(null);
@@ -1505,7 +1535,8 @@ const I$numberLocaleKey = I$memo(dataLocale => {
     const m = I$addLikely(r.lang, r.script, r.region);
     return m[1] === 'Hant' ? 'zh-Hant' : 'zh';
   }
-  if (r.region && rows[r.lang + '-' + I$asciiUpper(r.region)] !== undefined) return r.lang + '-' + I$asciiUpper(r.region);
+  const regional = r.lang + '-' + I$asciiUpper(r.region || '');
+  if (rows[regional] !== undefined || I$NF_VARIANTS[regional] !== undefined) return regional;
   return rows[r.lang] !== undefined ? r.lang : 'en';
 });
 const I$localeSymbols = o => {
@@ -1514,11 +1545,11 @@ const I$localeSymbols = o => {
   const row = I$numberLocaleKey(o.dataLocale || I$DEFAULT_LOCALE), key = nu ? row + '/' + nu : row;
   let d = I$nfLocaleCache[key];
   if (d !== undefined) return d;
-  const f = I$splitStr(I$nfLocaleRows()[row], '|'), g = I$splitStr(f[2], ',');
+  const f = I$nfFields(row), g = I$splitStr(f[2], ',');
   d = {
     decimal: f[0], group: f[1], primary: +g[0], secondary: +g[1], minGrouping: +f[3], nan: f[4], percent: f[5], currency: f[6],
     accounting: f[7], compactShort: I$parseCompact(f[8]), compactLong: I$parseCompact(f[9]), symbols: f[10] ? I$table(f[10], ',', '=') : I$objCreate(null),
-    minus: '-', plus: '+', percentSign: '%', inf: '∞', exp: 'E', approx: '~'
+    minus: I$MINUS[row] || '-', plus: '+', percentSign: '%', inf: '∞', exp: 'E', approx: '~'
   };
   if (nu !== '') {
     const mark = nu === 'arab' ? '\u061c' : '\u200e';
@@ -1613,7 +1644,14 @@ const I$pluralOperands = (s, e) => {
 };
 // cardinal rules, categories in cldr order
 const I$PLURAL_RULES = I$table('ar=zero:n = 0;one:n = 1;two:n = 2;few:n % 100 = 3..10;many:n % 100 = 11..99|' +
-  'fa=one:i = 0 or n = 1|hi=one:i = 0 or n = 1|bn=one:i = 0 or n = 1|' +
+  'fa=one:i = 0 or n = 1|hi=one:i = 0 or n = 1|bn=one:i = 0 or n = 1|am=one:i = 0 or n = 1|as=one:i = 0 or n = 1|gu=one:i = 0 or n = 1|kn=one:i = 0 or n = 1|zu=one:i = 0 or n = 1|' +
+  'hy=one:i = 0,1|ln=one:n = 0..1|pa=one:n = 0..1|si=one:n = 0,1 or i = 0 and f = 1|ig=|yo=|' +
+  'bs=one:v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11;few:v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14|' +
+  'hr=one:v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11;few:v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14|' +
+  'sr=one:v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11;few:v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14|' +
+  'mk=one:v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11|is=one:t = 0 and i % 10 = 1 and i % 100 != 11 or t % 10 = 1 and t % 100 != 11|' +
+  'be=one:n % 10 = 1 and n % 100 != 11;few:n % 10 = 2..4 and n % 100 != 12..14;many:n % 10 = 0 or n % 10 = 5..9 or n % 100 = 11..14|' +
+  'fil=one:v = 0 and i = 1..3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9|ro=one:i = 1 and v = 0;few:v != 0 or n = 0 or n != 1 and n % 100 = 1..19|' +
   'fr=one:i = 0,1;many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5|' +
   'es=one:n = 1;many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5|' +
   'it=one:i = 1 and v = 0;many:e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5|' +
@@ -1629,10 +1667,20 @@ const I$PLURAL_RULES = I$table('ar=zero:n = 0;one:n = 1;two:n = 2;few:n % 100 = 
   'ja=|ko=|zh=|th=|vi=|id=|ms=|my=|lo=|km=|yue=|tr=one:n = 1|' +
   'lt=one:n % 10 = 1 and n % 100 != 11..19;few:n % 10 = 2..9 and n % 100 != 11..19;many:f != 0|lv=zero:n % 10 = 0 or n % 100 = 11..19 or v = 2 and f % 100 = 11..19;one:n % 10 = 1 and n % 100 != 11 or v = 2 and f % 10 = 1 and f % 100 != 11 or v != 2 and f % 10 = 1|' +
   'ga=one:n = 1;two:n = 2;few:n = 3..6;many:n = 7..10|cy=zero:n = 0;one:n = 1;two:n = 2;few:n = 3;many:n = 6', '|', '=');
+const I$ORDINAL_RULES = I$table('en=one:n % 10 = 1 and n % 100 != 11;two:n % 10 = 2 and n % 100 != 12;few:n % 10 = 3 and n % 100 != 13|' +
+  'fr=one:n = 1|fil=one:n = 1|ga=one:n = 1|hy=one:n = 1|lo=one:n = 1|ms=one:n = 1|ro=one:n = 1|vi=one:n = 1|hu=one:n = 1,5|ne=one:n = 1..4|it=many:n = 11,8,80,800|' +
+  'sv=one:n % 10 = 1,2 and n % 100 != 11,12|uk=few:n % 10 = 3 and n % 100 != 13|be=few:n % 10 = 2,3 and n % 100 != 12,13|ca=one:n = 1,3;two:n = 2;few:n = 4|' +
+  'as=one:n = 1,5,7..10;two:n = 2,3;few:n = 4;many:n = 6|bn=one:n = 1,5,7..10;two:n = 2,3;few:n = 4;many:n = 6|or=one:n = 1,5,7..9;two:n = 2,3;few:n = 4;many:n = 6|' +
+  'gu=one:n = 1;two:n = 2,3;few:n = 4;many:n = 6|hi=one:n = 1;two:n = 2,3;few:n = 4;many:n = 6|mr=one:n = 1;two:n = 2,3;few:n = 4|' +
+  'az=one:i % 10 = 1,2,5,7,8 or i % 100 = 20,50,70,80;few:i % 10 = 3,4 or i % 1000 = 100,200,300,400,500,600,700,800,900;many:i = 0 or i % 10 = 6 or i % 100 = 40,60,90|' +
+  'cy=zero:n = 0,7..9;one:n = 1;two:n = 2;few:n = 3,4;many:n = 5,6|ka=one:i = 1;many:i = 0 or i % 100 = 2..20,40,60,80|kk=many:n % 10 = 6,9 or n % 10 = 0 and n != 0|' +
+  'mk=one:i % 10 = 1 and i % 100 != 11;two:i % 10 = 2 and i % 100 != 12;many:i % 10 = 7,8 and i % 100 != 17,18|sq=one:n = 1;many:n % 10 = 4 and n % 100 != 14|tk=few:n % 10 = 6,9 or n = 10', '|', '=');
 const I$DEFAULT_PLURAL = 'one:i = 1 and v = 0';
-const I$pluralRuleList = lang => {
+const I$ONE_IS_N1 = I$table('af:,az:,bg:,el:,eu:,ha:,hu:,ka:,kk:,ky:,ml:,mn:,mr:,nb:,ne:,nn:,no:,or:,ps:,sd:,so:,sq:,ta:,te:,tk:,uz:');
+const I$pluralRuleList = (type, lang) => {
+  if (type === 'ordinal') return I$ORDINAL_RULES[lang];
   const r = I$PLURAL_RULES[lang];
-  return r === undefined ? I$DEFAULT_PLURAL : r;
+  return r !== undefined ? r : I$ONE_IS_N1[lang] !== undefined ? 'one:n = 1' : I$DEFAULT_PLURAL;
 };
 const I$matchRange = (v, list) => {
   const items = I$splitStr(list, ',');
@@ -1663,16 +1711,7 @@ const I$evalPluralCondition = (cond, op) => {
 };
 const I$pluralCategory = (type, s, lang, e) => {
   const op = I$pluralOperands(s, e);
-  if (type === 'ordinal') {
-    if (lang !== undefined && lang !== 'en') return 'other';
-    const i10 = I$lastDigits(op.iStr, 1), i100 = I$lastDigits(op.iStr, 2);
-    if (op.v !== 0) return 'other';
-    if (i10 === 1 && i100 !== 11) return 'one';
-    if (i10 === 2 && i100 !== 12) return 'two';
-    if (i10 === 3 && i100 !== 13) return 'few';
-    return 'other';
-  }
-  const rules = I$pluralRuleList(lang === undefined ? 'en' : lang);
+  const rules = I$pluralRuleList(type, lang === undefined ? 'en' : lang);
   if (!rules) return 'other';
   const parts = I$splitStr(rules, ';');
   for (let k = 0; k < parts.length; k++) {
@@ -1911,8 +1950,7 @@ I$defineService(I$NumberFormat, 0, 'NumberFormat', {
   }
 });
 const I$pluralCategoriesFor = (type, lang) => {
-  if (type === 'ordinal') return lang === 'en' ? [ 'one', 'two', 'few', 'other' ] : [ 'other' ];
-  const out = [], rules = I$pluralRuleList(lang), parts = rules ? I$splitStr(rules, ';') : [];
+  const out = [], rules = I$pluralRuleList(type, lang), parts = rules ? I$splitStr(rules, ';') : [];
   for (let i = 0; i < parts.length; i++) I$push(out, parts[i].slice(0, parts[i].indexOf(':')));
   I$push(out, 'other');
   return out;
@@ -1928,7 +1966,7 @@ const I$PluralRules = function PluralRules(locales, options) {
   const compactDisplay = I$getOption(options, 'compactDisplay', 'string', [ 'short', 'long' ], 'short');
   if (o.notation === 'compact') o.compactDisplay = compactDisplay;
   I$setNumberFormatDigitOptions(o, options, 0, 3, o.notation);
-  const r = I$resolveLocale(requested, opt, [], I$nfLocaleData);
+  const r = I$resolveLocale('PluralRules', requested, opt, [], I$nfLocaleData);
   o.locale = r.locale;
   o.dataLocale = r.dataLocale;
   I$setSlots(this, 'an Intl.PluralRules', o);
@@ -1964,16 +2002,6 @@ I$defineService(I$PluralRules, 0, 'PluralRules', {
   }
 });
 
-const I$decompData = I$lazy(() => {
-  let t = I$objCreate(null), parts = I$splitStr('5c:1t.lc,1:1t.ld,1:1t.le,1:1t.lf,1:1t.lk,1:1t.lm,2:1v.mf,1:1x.lc,1:1x.ld,1:1x.le,1:1x.lk,1:21.lc,1:21.ld,1:21.le,1:21.lk,2:26.lf,1:27.lc,1:27.ld,1:27.le,1:27.lf,1:27.lk,3:2d.lc,1:2d.ld,1:2d.le,1:2d.lk,1:2h.ld,3:2p.lc,1:2p.ld,1:2p.le,1:2p.lf,1:2p.lk,1:2p.lm,2:2r.mf,1:2t.lc,1:2t.ld,1:2t.le,1:2t.lk,1:2x.lc,1:2x.ld,1:2x.le,1:2x.lk,2:32.lf,1:33.lc,1:33.ld,1:33.le,1:33.lf,1:33.lk,3:39.lc,1:39.ld,1:39.le,1:39.lk,1:3d.ld,2:3d.lk,1:1t.lg,1:2p.lg,1:1t.li,1:2p.li,1:1t.mg,1:2p.mg,1:1v.ld,1:2r.ld,1:1v.le,1:2r.le,1:1v.lj,1:2r.lj,1:1v.lo,1:2r.lo,1:1w.lo,1:2s.lo,3:1x.lg,1:2t.lg,1:1x.li,1:2t.li,1:1x.lj,1:2t.lj,1:1x.mg,1:2t.mg,1:1x.lo,1:2t.lo,1:1z.le,1:2v.le,1:1z.li,1:2v.li,1:1z.lj,1:2v.lj,1:1z.mf,1:2v.mf,1:20.le,1:2w.le,3:21.lf,1:2x.lf,1:21.lg,1:2x.lg,1:21.li,1:2x.li,1:21.mg,1:2x.mg,1:21.lj,4:22.le,1:2y.le,1:23.mf,1:2z.mf,2:24.ld,1:30.ld,1:24.mf,1:30.mf,1:24.lo,1:30.lo,5:26.ld,1:32.ld,1:26.mf,1:32.mf,1:26.lo,1:32.lo,4:27.lg,1:33.lg,1:27.li,1:33.li,1:27.ln,1:33.ln,3:2a.ld,1:36.ld,1:2a.mf,1:36.mf,1:2a.lo,1:36.lo,1:2b.ld,1:37.ld,1:2b.le,1:37.le,1:2b.mf,1:37.mf,1:2b.lo,1:37.lo,1:2c.mf,1:38.mf,1:2c.lo,1:38.lo,3:2d.lf,1:39.lf,1:2d.lg,1:39.lg,1:2d.li,1:39.li,1:2d.lm,1:39.lm,1:2d.ln,1:39.ln,1:2d.mg,1:39.mg,1:2f.le,1:3b.le,1:2h.le,1:3d.le,1:2h.lk,1:2i.ld,1:3e.ld,1:2i.lj,1:3e.lj,1:2i.lo,1:3e.lo,y:27.m3,1:33.m3,e:2d.m3,1:39.m3,t:1t.lo,1:2p.lo,1:21.lo,1:2x.lo,1:27.lo,1:33.lo,1:2d.lo,1:39.lo,1:2d.lk.lg,1:39.lk.lg,1:2d.lk.ld,1:39.lk.ld,1:2d.lk.lo,1:39.lk.lo,1:2d.lk.lc,1:39.lk.lc,2:1t.lk.lg,1:2p.lk.lg,1:1t.lj.lg,1:2p.lj.lg,1:5i.lg,1:6e.lg,3:1z.lo,1:2v.lo,1:23.lo,1:2z.lo,1:27.mg,1:33.mg,1:27.mg.lg,1:33.mg.lg,1:c7.lo,1:ia.lo,1:2y.lo,4:1z.ld,1:2v.ld,3:26.lc,1:32.lc,1:1t.lm.ld,1:2p.lm.ld,1:5i.ld,1:6e.ld,1:60.ld,1:6w.ld,1:1t.lr,1:2p.lr,1:1t.lt,1:2p.lt,1:1x.lr,1:2t.lr,1:1x.lt,1:2t.lt,1:21.lr,1:2x.lr,1:21.lt,1:2x.lt,1:27.lr,1:33.lr,1:27.lt,1:33.lt,1:2a.lr,1:36.lr,1:2a.lt,1:36.lt,1:2d.lr,1:39.lr,1:2d.lt,1:39.lt,1:2b.me,1:37.me,1:2c.me,1:38.me,3:20.lo,1:2w.lo,7:1t.lj,1:2p.lj,1:1x.mf,1:2t.mf,1:27.lk.lg,1:33.lk.lg,1:27.lf.lg,1:33.lf.lg,1:27.lj,1:33.lj,1:27.lj.lg,1:33.lj.lg,1:2h.lg,1:3d.lg,7h:lc,1:ld,2:lv,1:lk.ld,1c:jd,a:1n,7:4o.ld,1:pd.ld,1:53,1:ph.ld,1:pj.ld,1:pl.ld,2:pr.ld,2:px.ld,1:q1.ld,1:qh.lk.ld,q:pl.lk,1:px.lk,1:q9.ld,1:qd.ld,1:qf.ld,1:qh.ld,1:qt.lk.ld,q:qh.lk,1:qt.lk,1:qn.ld,1:qt.ld,1:qx.ld,5:r6.ld,1:r6.lk,18:t1.lc,1:t1.lk,2:sz.ld,4:sm.lk,5:t6.ld,1:t4.lc,1:tf.li,b:t4.li,w:u0.li,n:tx.lc,1:tx.lk,2:tv.ld,4:uu.lk,5:u2.ld,1:u0.lc,1:ub.li,o:vo.lr,1:vp.lr,22:t2.li,1:ty.li,e:sw.li,1:ts.li,1:sw.lk,1:ts.lk,3:t1.li,1:tx.li,3:yg.lk,1:yh.lk,1:t2.lk,1:ty.lk,1:t3.lk,1:tz.lk,3:t4.lg,1:u0.lg,1:t4.lk,1:u0.lk,1:ta.lk,1:u6.lk,3:yw.lk,1:yx.lk,1:tp.lk,1:ul.lk,1:tf.lg,1:ub.lg,1:tf.lk,1:ub.lk,1:tf.ln,1:ub.ln,1:tj.lk,1:uf.lk,3:tn.lk,1:uj.lk,89:17r.18z,1:17r.190,1:18o.190,1:17r.191,1:18q.190,4a:1cl.190,2:1c1.190,h:1ci.190,gm:1t4.1to,8:1tc.1to,3:1tf.1to,10:1sl.1to,1:1sm.1to,1:1sn.1to,1:1ss.1to,1:1sx.1to,1:1sy.1to,1:1t7.1to,1:1tb.1to,30:1xj.1xa,1:1xj.1xz,g:1wh.1x8,1:1wi.1x8,2:1wv.1x8,2c:20i.20s,3:20o.20s,z:1zq.20s,1:1zr.20s,1:1zw.20s,3:20b.20s,6i:287.28m,3:287.27y,1:287.28n,g:275.27w,1:276.27w,1j:2aa.2c7,1i:2bq.2bi,1:2br.2bi,1:2bq.2c7,3g:2fa.2fq,3c:2in.2j9,7:2iu.2j9,1:2iu.2ja,2:2iu.2iq,1:2iu.2iq.2j9,3j:2me.2m6,1:2mf.2m6,1:2me.2mv,3y:2qh.2q2,2:2qh.2q7,1:2qh.2q7.2q2,1:2qh.2qn,9x:30i.33r,a:30s.33r,5:30x.33r,5:312.33r,5:317.33r,d:30g.33p,a:31t.31u,2:31t.31w,1:33m.328,2:33n.328,9:31t.328,i:32q.33r,a:330.33r,5:335.33r,5:33a.33r,5:33f.33r,d:32o.33p,31:36t.372,25c:5c5.5dh,2:5c7.5dh,2:5c9.5dh,2:5cb.5dh,2:5cd.5dh,4:5ch.5dh,15:5dm.5dh,2:5do.5dh,3:5dq.5dh,1:5dr.5dh,2:5du.5dh,jh:1t.md,1:2p.md,1:1u.lj,1:2q.lj,1:1u.mb,1:2q.mb,1:1u.mp,1:2q.mp,1:1v.mf.ld,1:2r.mf.ld,1:1w.lj,1:2s.lj,1:1w.mb,1:2s.mb,1:1w.mp,1:2s.mp,1:1w.mf,1:2s.mf,1:1w.ml,1:2s.ml,1:1x.lg.lc,1:2t.lg.lc,1:1x.lg.ld,1:2t.lg.ld,1:1x.ml,1:2t.ml,1:1x.mo,1:2t.mo,1:1x.mf.li,1:2t.mf.li,1:1y.lj,1:2u.lj,1:1z.lg,1:2v.lg,1:20.lj,1:2w.lj,1:20.mb,1:2w.mb,1:20.lk,1:2w.lk,1:20.mf,1:2w.mf,1:20.mm,1:2w.mm,1:21.mo,1:2x.mo,1:21.lk.ld,1:2x.lk.ld,1:23.ld,1:2z.ld,1:23.mb,1:2z.mb,1:23.mp,1:2z.mp,1:24.mb,1:30.mb,1:24.mb.lg,1:30.mb.lg,1:24.mp,1:30.mp,1:24.ml,1:30.ml,1:25.ld,1:31.ld,1:25.lj,1:31.lj,1:25.mb,1:31.mb,1:26.lj,1:32.lj,1:26.mb,1:32.mb,1:26.mp,1:32.mp,1:26.ml,1:32.ml,1:27.lf.ld,1:33.lf.ld,1:27.lf.lk,1:33.lf.lk,1:27.lg.lc,1:33.lg.lc,1:27.lg.ld,1:33.lg.ld,1:28.ld,1:34.ld,1:28.lj,1:34.lj,1:2a.lj,1:36.lj,1:2a.mb,1:36.mb,1:2a.mb.lg,1:36.mb.lg,1:2a.mp,1:36.mp,1:2b.lj,1:37.lj,1:2b.mb,1:37.mb,1:2b.ld.lj,1:37.ld.lj,1:2b.lo.lj,1:37.lo.lj,1:2b.mb.lj,1:37.mb.lj,1:2c.lj,1:38.lj,1:2c.mb,1:38.mb,1:2c.mp,1:38.mp,1:2c.ml,1:38.ml,1:2d.mc,1:39.mc,1:2d.mo,1:39.mo,1:2d.ml,1:39.ml,1:2d.lf.ld,1:39.lf.ld,1:2d.lg.lk,1:39.lg.lk,1:2e.lf,1:3a.lf,1:2e.mb,1:3a.mb,1:2f.lc,1:3b.lc,1:2f.ld,1:3b.ld,1:2f.lk,1:3b.lk,1:2f.lj,1:3b.lj,1:2f.mb,1:3b.mb,1:2g.lj,1:3c.lj,1:2g.lk,1:3c.lk,1:2h.lj,1:3d.lj,1:2i.le,1:3e.le,1:2i.mb,1:3e.mb,1:2i.mp,1:3e.mp,1:2w.mp,1:38.lk,1:3b.lm,1:3d.lm,2:an.lj,5:1t.mb,1:2p.mb,1:1t.ll,1:2p.ll,1:1t.le.ld,1:2p.le.ld,1:1t.le.lc,1:2p.le.lc,1:1t.le.ll,1:2p.le.ll,1:1t.le.lf,1:2p.le.lf,1:1t.mb.le,1:2p.mb.le,1:1t.li.ld,1:2p.li.ld,1:1t.li.lc,1:2p.li.lc,1:1t.li.ll,1:2p.li.ll,1:1t.li.lf,1:2p.li.lf,1:1t.mb.li,1:2p.mb.li,1:1x.mb,1:2t.mb,1:1x.ll,1:2t.ll,1:1x.lf,1:2t.lf,1:1x.le.ld,1:2t.le.ld,1:1x.le.lc,1:2t.le.lc,1:1x.le.ll,1:2t.le.ll,1:1x.le.lf,1:2t.le.lf,1:1x.mb.le,1:2t.mb.le,1:21.ll,1:2x.ll,1:21.mb,1:2x.mb,1:27.mb,1:33.mb,1:27.ll,1:33.ll,1:27.le.ld,1:33.le.ld,1:27.le.lc,1:33.le.lc,1:27.le.ll,1:33.le.ll,1:27.le.lf,1:33.le.lf,1:27.mb.le,1:33.mb.le,1:27.m3.ld,1:33.m3.ld,1:27.m3.lc,1:33.m3.lc,1:27.m3.ll,1:33.m3.ll,1:27.m3.lf,1:33.m3.lf,1:27.m3.mb,1:33.m3.mb,1:2d.mb,1:39.mb,1:2d.ll,1:39.ll,1:2d.m3.ld,1:39.m3.ld,1:2d.m3.lc,1:39.m3.lc,1:2d.m3.ll,1:39.m3.ll,1:2d.m3.lf,1:39.m3.lf,1:2d.m3.mb,1:39.m3.mb,1:2h.lc,1:3d.lc,1:2h.mb,1:3d.mb,1:2h.ll,1:3d.ll,1:2h.lf,1:3d.lf,7:q9.lv,1:q9.lw,1:q9.lv.lc,1:q9.lw.lc,1:q9.lv.ld,1:q9.lw.ld,1:q9.lv.n6,1:q9.lw.n6,1:pd.lv,1:pd.lw,1:pd.lv.lc,1:pd.lw.lc,1:pd.lv.ld,1:pd.lw.ld,1:pd.lv.n6,1:pd.lw.n6,1:qd.lv,1:qd.lw,1:qd.lv.lc,1:qd.lw.lc,1:qd.lv.ld,1:qd.lw.ld,3:ph.lv,1:ph.lw,1:ph.lv.lc,1:ph.lw.lc,1:ph.lv.ld,1:ph.lw.ld,3:qf.lv,1:qf.lw,1:qf.lv.lc,1:qf.lw.lc,1:qf.lv.ld,1:qf.lw.ld,1:qf.lv.n6,1:qf.lw.n6,1:pj.lv,1:pj.lw,1:pj.lv.lc,1:pj.lw.lc,1:pj.lv.ld,1:pj.lw.ld,1:pj.lv.n6,1:pj.lw.n6,1:qh.lv,1:qh.lw,1:qh.lv.lc,1:qh.lw.lc,1:qh.lv.ld,1:qh.lw.ld,1:qh.lv.n6,1:qh.lw.n6,1:pl.lv,1:pl.lw,1:pl.lv.lc,1:pl.lw.lc,1:pl.lv.ld,1:pl.lw.ld,1:pl.lv.n6,1:pl.lw.n6,1:qn.lv,1:qn.lw,1:qn.lv.lc,1:qn.lw.lc,1:qn.lv.ld,1:qn.lw.ld,3:pr.lv,1:pr.lw,1:pr.lv.lc,1:pr.lw.lc,1:pr.lv.ld,1:pr.lw.ld,3:qt.lv,1:qt.lw,1:qt.lv.lc,1:qt.lw.lc,1:qt.lv.ld,1:qt.lw.ld,1:qt.lv.n6,1:qt.lw.n6,2:px.lw,2:px.lw.lc,2:px.lw.ld,2:px.lw.n6,1:qx.lv,1:qx.lw,1:qx.lv.lc,1:qx.lw.lc,1:qx.lv.ld,1:qx.lw.ld,1:qx.lv.n6,1:qx.lw.n6,1:q1.lv,1:q1.lw,1:q1.lv.lc,1:q1.lw.lc,1:q1.lv.ld,1:q1.lw.ld,1:q1.lv.n6,1:q1.lw.n6,1:q9.lc,1:q9.ld,1:qd.lc,1:qd.ld,1:qf.lc,1:qf.ld,1:qh.lc,1:qh.ld,1:qn.lc,1:qn.ld,1:qt.lc,1:qt.ld,1:qx.lc,1:qx.ld,3:q9.lv.n9,1:q9.lw.n9,1:q9.lv.lc.n9,1:q9.lw.lc.n9,1:q9.lv.ld.n9,1:q9.lw.ld.n9,1:q9.lv.n6.n9,1:q9.lw.n6.n9,1:pd.lv.n9,1:pd.lw.n9,1:pd.lv.lc.n9,1:pd.lw.lc.n9,1:pd.lv.ld.n9,1:pd.lw.ld.n9,1:pd.lv.n6.n9,1:pd.lw.n6.n9,1:qf.lv.n9,1:qf.lw.n9,1:qf.lv.lc.n9,1:qf.lw.lc.n9,1:qf.lv.ld.n9,1:qf.lw.ld.n9,1:qf.lv.n6.n9,1:qf.lw.n6.n9,1:pj.lv.n9,1:pj.lw.n9,1:pj.lv.lc.n9,1:pj.lw.lc.n9,1:pj.lv.ld.n9,1:pj.lw.ld.n9,1:pj.lv.n6.n9,1:pj.lw.n6.n9,1:qx.lv.n9,1:qx.lw.n9,1:qx.lv.lc.n9,1:qx.lw.lc.n9,1:qx.lv.ld.n9,1:qx.lw.ld.n9,1:qx.lv.n6.n9,1:qx.lw.n6.n9,1:q1.lv.n9,1:q1.lw.n9,1:q1.lv.lc.n9,1:q1.lw.lc.n9,1:q1.lv.ld.n9,1:q1.lw.ld.n9,1:q1.lv.n6.n9,1:q1.lw.n6.n9,1:q9.li,1:q9.lg,1:q9.lc.n9,1:q9.n9,1:q9.ld.n9,2:q9.n6,1:q9.n6.n9,1:pd.li,1:pd.lg,1:pd.lc,1:pd.ld,1:pd.n9,2:qh,3:4o.n6,1:qf.lc.n9,1:qf.n9,1:qf.ld.n9,2:qf.n6,1:qf.n6.n9,1:ph.lc,1:ph.ld,1:pj.lc,1:pj.ld,1:pj.n9,1:69r.lc,1:69r.ld,1:69r.n6,1:qh.li,1:qh.lg,1:qh.lk.lc,1:qh.lk.ld,3:qh.n6,1:qh.lk.n6,1:pl.li,1:pl.lg,1:pl.lc,1:pl.ld,2:6bi.lc,1:6bi.ld,1:6bi.n6,1:qt.li,1:qt.lg,1:qt.lk.lc,1:qt.lk.ld,1:qp.lv,1:qp.lw,1:qt.n6,1:qt.lk.n6,1:px.li,1:px.lg,1:px.lc,1:px.ld,1:pt.lw,1:4o.lc,1:4o.ld,1:2o,3:qx.lc.n9,1:qx.n9,1:qx.ld.n9,2:qx.n6,1:qx.n6.n9,1:pr.lc,1:pr.ld,1:q1.lc,1:q1.ld,1:q1.n9,1:50,3:6bm,1:6bn,85:q1,4:23,1:1t.lm,33:6mo.mw,1:6mq.mw,j:6ms.mw,v:6og.mw,1:6ok.mw,1:6oi.mw,1h:6pv.mw,5:6q0.mw,3:6q3.mw,o:6qr.mw,2:6qt.mw,r:6rg.mw,3:6rn.mw,3:6rp.mw,2:6rs.mw,n:1p.mw,2:6sh.mw,b:6rx.mw,1:1o.mw,1:1q.mw,1:6sk.mw,1:6sl.mw,3:6sy.mw,1:6sz.mw,3:6t2.mw,1:6t3.mw,7:6t6.mw,1:6t7.mw,3:6te.mw,1:6tf.mw,3:6ti.mw,1:6tj.mw,z:6ua.mw,1:6ug.mw,1:6uh.mw,1:6uj.mw,1d:6t8.mw,1:6t9.mw,1:6tt.mw,1:6tu.mw,7:6uq.mw,1:6ur.mw,1:6us.mw,1:6ut.mw,1o:9hk,1:9hl,1iq:8gt.mw,12o:9jf.9ll,2:9jh.9ll,2:9jj.9ll,2:9jl.9ll,2:9jn.9ll,2:9jp.9ll,2:9jr.9ll,2:9jt.9ll,2:9jv.9ll,2:9jx.9ll,2:9jz.9ll,2:9k1.9ll,3:9k4.9ll,2:9k6.9ll,2:9k8.9ll,7:9kf.9ll,1:9kf.9lm,2:9ki.9ll,1:9ki.9lm,2:9kl.9ll,1:9kl.9lm,2:9ko.9ll,1:9ko.9lm,2:9kr.9ll,1:9kr.9lm,n:9ja.9ll,a:9lp.9ll,e:9m3.9ll,2:9m5.9ll,2:9m7.9ll,2:9m9.9ll,2:9mb.9ll,2:9md.9ll,2:9mf.9ll,2:9mh.9ll,2:9mj.9ll,2:9ml.9ll,2:9mn.9ll,2:9mp.9ll,3:9ms.9ll,2:9mu.9ll,2:9mw.9ll,7:9n3.9ll,1:9n3.9lm,2:9n6.9ll,1:9n6.9lm,2:9n9.9ll,1:9n9.9lm,2:9nc.9ll,1:9nc.9lm,2:9nf.9ll,1:9nf.9lm,n:9ly.9ll,3:9nz.9ll,1:9o0.9ll,1:9o1.9ll,1:9o2.9ll,4:9od.9ll,13ia:rpk,1:kc4,1:s7e,1:rt4,1:lw1,1:fg2,1:gkl,1:vj0,1:vj0,1:hn5,1:ssx,1:gw7,1:hmw,1:jcm,1:ne1,1:p6t,1:qin,1:qt6,1:r20,1:sjz,1:kxu,1:ljv,1:mah,1:mvy,1:q4d,1:sq2,1:uep,1:fia,1:ghh,1:l50,1:mjf,1:qi5,1:v8e,1:ifk,1:m3v,1:qfh,1:r50,1:jih,1:pnc,1:qvz,1:iq2,1:kd3,1:lm2,1:mpo,1:slq,1:fpi,1:g53,1:gda,1:jwk,1:l3n,1:mj4,1:nhj,1:pa9,1:qh2,1:qjg,1:s1b,1:tv6,1:upb,1:v7e,1:nt8,1:nzz,1:otc,1:q15,1:t1g,1:vb3,1:rfa,1:hjz,1:iro,1:okg,1:pdq,1:mle,1:nuy,1:rsy,1:ttj,1:hjs,1:i8y,1:kyb,1:lp6,1:lxr,1:oq7,1:oxj,1:tor,1:gcy,1:pe3,1:g64,1:g5o,1:o4c,1:ou6,1:q29,1:tpx,1:rk0,1:jin,1:kxu,1:rge,1:fg9,1:i5j,1:iz6,1:mtj,1:n74,1:gev,1:nwb,1:fr3,1:iw9,1:ff1,1:lho,1:k1k,1:opu,1:gjn,1:hge,1:ni9,1:q4p,1:re2,1:la2,1:sds,1:lfs,1:jjy,1:put,1:jog,1:n6t,1:fji,1:g2x,1:g5l,1:kn5,1:oo7,1:prj,1:rf6,1:ssv,1:gdx,1:gn6,1:ho3,1:ir0,1:k3p,1:m4e,1:nxm,1:tkd,1:ui2,1:vbr,1:vda,1:gbf,1:kau,1:l87,1:sbm,1:ino,1:j9s,1:jcw,1:jve,1:lyb,1:mdl,1:n0p,1:o22,1:ovo,1:pdb,1:s9y,1:q9a,1:sgz,1:t3e,1:g7r,1:gbn,1:gql,1:ma0,1:r0i,1:re2,1:iq1,1:iyd,1:jnf,1:l9q,1:oji,1:mt1,1:fl0,1:h6h,1:i5j,1:iii,1:izg,1:muq,1:mzt,1:p7e,1:pc6,1:svo,1:tti,1:tvs,1:u1k,1:fpn,1:o1a,1:ss4,1:trs,1:j4x,1:fie,1:fyy,1:i5q,1:i7z,1:k2h,1:kxu,1:mha,1:ncy,1:q9o,1:sjg,1:vil,1:k94,1:tny,1:gax,1:kfv,1:kj7,1:lkx,1:luk,1:mx5,1:n6h,1:nsb,1:opc,1:u3i,1:g31,1:je6,1:tq0,1:fu3,1:ie1,1:lpm,1:sa2,1:ivf,1:j7o,1:kk7,1:mtj,1:tqe,1:g89,1:glr,1:i91,1:k5v,1:kem,1:ko8,1:lid,1:mx2,1:naa,1:p6h,1:r0v,1:r1d,1:sss,1:tsy,1:gfz,1:lve,1:gm5,1:mhc,1:n14,1:qgq,1:tr7,1:uvr,1:vbz,1:kgn,1:lor,1:pns,1:o97,1:obk,1:olu,1:mo0,1:m8p,1:riw,1:fk0,1:px2,1:g8q,1:g7b,1:ip2,1:jir,1:onq,1:i2t,1:ljy,1:kac,1:saj,1:qx8,1:tot,1:r63,1:iqb,1:g1s,1:gxs,3:hga,2:k8k,3:g66,1:mqy,1:ngq,1:ny4,1:nz2,1:nz9,1:o0f,1:tw6,1:on2,1:p8d,2:qhe,2:rg8,3:shk,1:sn1,4:u7j,1:u7w,1:u94,1:v5g,1:sm6,1:trr,1:fqm,1:fzb,1:g25,1:gcp,1:gdg,1:ggh,1:gwt,1:gzq,1:h2g,1:hfk,1:hig,1:i90,1:i9a,1:j2s,1:j8o,1:j9q,1:jci,1:k0f,1:k4i,1:k9d,1:kn9,1:lmf,1:lqy,1:lya,1:mem,1:mjv,1:mxu,1:ntd,1:ny6,1:nyh,1:nyg,1:nyo,1:nyu,1:nz1,1:o0d,1:o0e,1:o5c,1:o75,1:og0,1:ovo,1:ow9,1:oxt,1:p6a,1:pad,1:pnx,1:prt,1:prt,1:q53,1:r2o,1:r6e,1:rgh,1:ri1,1:rtf,1:ruw,1:sdy,1:shk,1:tsz,1:u0v,1:u2j,1:j1x,1:36cu,1:pp4,3:ffq,1:g51,1:g2w,1:fpc,1:g1x,1:g3k,1:gcn,1:ge2,1:gwt,1:gut,1:gwp,1:gyq,1:hga,1:hir,1:hms,1:hn8,1:huq,1:i08,1:iqa,1:iqh,1:iuh,1:iwd,1:j4o,1:j7y,1:j60,1:j9q,1:j8g,1:jci,1:jec,1:jpg,1:jrw,1:jte,1:k0m,1:k8k,1:kd3,1:kd7,1:keu,1:l89,1:la2,1:lkx,1:lwb,1:lvv,1:lya,1:m5a,1:mem,1:nmv,1:mk5,1:mnj,1:mqy,1:n01,1:n46,1:n5n,1:nbx,1:nbz,1:ngq,1:nh7,1:nhw,1:nka,1:nk0,1:nv0,1:o8h,1:og0,1:ol7,1:orf,1:ovo,1:p4u,1:pad,1:pxu,1:q27,1:qrd,1:r41,1:r5y,1:r6e,1:ren,1:rg8,1:rez,1:rgh,1:rge,1:rfx,1:ri1,1:rka,1:ruw,1:sag,1:sj6,1:srd,1:sxi,1:tq4,1:tsz,1:tw6,1:tzv,1:u0v,1:u17,1:u2j,1:umq,1:vj0,1:313e,1:3138,1:33dh,1:brx,1:cns,1:cop,1:39e1,1:3bgw,1:3i6r,1:vgj,1:vim,1w:15l.14k,2:16a.14n,b:161.14x,1:161.14y,1:161.14s.14x,1:161.14s.14y,1:15c.14n,1:15c.14o,1:15c.14s,1:15d.14s,1:15e.14s,1:15f.14s,1:15g.14s,1:15h.14s,1:15i.14s,2:15k.14s,1:15l.14s,1:15m.14s,1:15n.14s,1:15o.14s,2:15q.14s,2:15s.14s,1:15t.14s,2:15v.14s,1:15w.14s,2:15y.14s,1:15z.14s,1:160.14s,1:161.14s,1:162.14s,1:15h.14p,1:15d.14v,1:15n.14v,1:15w.14v,22j:1fpu.lj,r:1fq2.lj,246:1huh.1hve,2:1huj.1hve,f:1hut.1hve,3n:1hyp.1hyf,1:1hyq.1hyf,f0:1idj.1ida,1:1idj.1idz,1j:1if6.1ih5,2:1if8.1igr,9:1iff.1igy,3:1ifk.1ih5,1g:1igy.1igy,2:1igy.1igo,1:1igy.1ih5,6r:1int.1inu,1:1int.1ink,2:1int.1inx,70:1iuw.1iun,1:1iux.1iun,ot:1jjp.1jjk,e7d:1xr2.1xr2,1:1xr2.1xrd,1:1xr2.1xr3,1:1xrd.1xr3,1:1xr2.1xr4,1:1xr2.1xr2.1xr3,1:1xr2.1xrd.1xr3,1:1xr2.1xr2.1xr4,2f4:206f.206f,1:206b.206f,1:206b.206f.206f,jqs:2jx3.2jxh,1:2jx4.2jxh,1:2jx4.2jxh.2jxq,1:2jx4.2jxh.2jxr,1:2jx4.2jxh.2jxs,1:2jx4.2jxh.2jxt,1:2jx4.2jxh.2jxu,2f:2jzt.2jxh,1:2jzu.2jxh,1:2jzt.2jxh.2jxq,1:2jzu.2jxh.2jxq,1:2jzt.2jxh.2jxr,1:2jzu.2jxh.2jxr,1m4g:fgd,1:fg8,1:fgh,1:2tcy,1:fog,1:fqm,1:fqz,1:fsy,1:fwa,1:fx5,1:fzb,1:fyn,1:ae6,1:2ud6,1:g25,1:g2c,1:g2s,1:g3b,1:2u58,1:aex,1:g2v,1:g3x,1:2u6j,1:g47,1:g4k,1:fkc,1:g4s,1:g51,1:3ly7,1:g6t,1:g77,1:afz,1:g8r,1:g92,1:gaa,1:gaf,1:ahh,1:gcn,1:gcp,1:gdg,1:ge2,1:ged,1:gee,1:gev,1:gg9,1:ggh,1:ggq,1:ghf,1:ghp,1:ghr,1:ghr,1:ghr,1:2v58,1:m7k,1:gju,1:gkf,1:2vdv,1:gkr,1:gkx,1:gli,1:gpq,1:gmw,1:gnc,1:go8,1:gpu,1:gs6,1:gsw,1:gur,1:gv7,1:gw4,1:gw4,1:gwp,1:gx7,1:gxf,1:gxu,1:h7a,1:gzq,1:h7b,1:h1t,1:h2s,1:g7b,1:hke,1:hce,1:hdg,1:he5,1:haj,1:hf6,1:hf5,1:hik,1:2x9g,1:hki,1:hkn,1:hl2,1:hlm,1:hlu,1:hnm,1:2xm0,1:2xnu,1:hrg,1:hsr,1:ht3,1:hqw,1:huu,1:aum,1:av0,1:hzc,1:i0u,1:i0u,1:2y88,1:i4j,1:i54,1:i5j,1:i5v,1:2yhk,1:i67,1:i6e,1:itv,1:i76,1:ayp,1:i8w,1:i9a,1:ibk,1:ia5,1:2z1g,1:if7,1:2z1i,1:ige,1:igb,1:igs,1:ijl,1:ijm,1:b3j,1:ikd,1:ilk,1:im5,1:ind,1:b4y,1:2zr7,1:b5o,1:ipc,1:ipf,1:ipi,1:iq2,1:3pg2,1:iri,1:3035,1:3035,1:poh,1:isi,1:isi,1:b7r,1:335k,1:3cgq,1:iua,1:iuj,1:b8j,1:ivu,1:ix9,1:ixj,1:iyh,1:j29,1:bay,1:ba4,1:j2s,1:30t0,1:j47,1:j7s,1:j7w,1:j7y,1:j7w,1:j96,1:j9q,1:jaq,1:jac,1:jan,1:jby,1:jci,1:jcm,1:jdc,1:jdn,1:jfh,1:jht,1:jis,1:jm8,1:31n0,1:jlp,1:jjw,1:jmw,1:jnn,1:jqc,1:31td,1:js2,1:jph,1:jop,1:bhq,1:ju1,1:jum,1:jvh,1:juf,1:bjg,1:k0f,1:k18,1:32mi,1:k4j,1:kc8,1:k7d,1:bo9,1:k9d,1:bns,1:bms,1:g42,1:g45,1:kcg,1:k9o,1:pf1,1:deh,1:kd3,1:kd7,1:kdd,1:kf2,1:ker,1:33cz,1:bpl,1:kje,1:kg5,1:klu,1:kn9,1:33hp,1:kni,1:kkf,1:kr8,1:brx,1:ksi,1:kv7,1:kx6,1:l2g,1:33xf,1:l3v,1:bvc,1:l5t,1:34br,1:l78,1:bwu,1:l82,1:l9b,1:la2,1:la3,1:34p9,1:2yvf,1:34sa,1:le6,1:354s,1:lhb,1:lhp,1:lev,1:ljq,1:lku,1:lmf,1:lkx,1:lm1,1:lmg,1:lmt,1:357i,1:lkk,1:lrj,1:lta,1:c37,1:lvv,1:lvr,1:35jl,1:lq1,1:m0e,1:35ni,1:35ou,1:m2u,1:m61,1:m5a,1:m57,1:c5y,1:m6i,1:m7x,1:m7r,1:m99,1:2u5h,1:mdh,1:368z,1:mfw,1:36i3,1:mjs,1:mk5,1:mkw,1:36yw,1:mm8,1:mmt,1:3779,1:37dg,1:mt6,1:mtn,1:cdo,1:mud,1:ce0,1:ce0,1:myv,1:mzg,1:n01,1:n0l,1:n2i,1:cgr,1:n50,1:386u,1:n5q,1:389e,1:n74,1:2zrz,1:nbk,1:38v5,1:38vs,1:38zo,1:cn0,1:cnc,1:nhw,1:394j,1:394i,1:395l,1:396b,1:nj2,1:nj3,1:nj3,1:nka,1:cop,1:nm3,1:cp2,1:cra,1:39r1,1:nri,1:nt8,1:nv0,1:ctf,1:3a5i,1:nyu,1:3a8q,1:3a9x,1:o0f,1:o2z,1:cvj,1:o5c,1:o5m,1:o5r,1:3at8,1:3b1j,1:3b1j,1:oa6,1:d1e,1:3b8r,1:og6,1:og9,1:d2f,1:3beo,1:onm,1:d5s,1:oo8,1:oo3,1:oow,1:3c06,1:orn,1:d8h,1:ouf,1:ow2,1:oxx,1:d9w,1:3ciw,1:3cjr,1:dax,1:3cnt,1:p6i,1:3cqm,1:p79,1:pa2,1:pad,1:3d22,1:3d43,1:pcw,1:3d7s,1:pdc,1:33a7,1:ded,1:pf6,1:phf,1:dfv,1:pj2,1:hx1,1:3dlz,1:3dmd,1:33bn,1:33bw,1:poh,1:pok,1:sda,1:dij,1:psh,1:psb,1:pst,1:gc3,1:ptd,1:ptf,1:ptp,1:puu,1:3ebg,1:put,1:pwd,1:pyb,1:q0d,1:pwj,1:q0t,1:q1z,1:q53,1:pxv,1:q16,1:q18,1:q1o,1:3eie,1:3eqz,1:3emt,1:dnv,1:q9d,1:q9f,1:qae,1:3g0a,1:qck,1:3f3g,1:dp9,1:dpd,1:3f75,1:3ff6,1:dpn,1:qj4,1:qjg,1:qjr,1:qjt,1:qll,1:qko,1:qoe,1:qn6,1:qrd,1:qp4,1:qqz,1:qrq,1:dsn,1:qu9,1:qv5,1:dtl,1:qxs,1:qxv,1:3giv,1:r13,1:r1a,1:dv9,1:r22,1:aez,1:3gz2,1:3h46,1:dz2,1:dzb,1:rds,1:rfx,1:rka,1:rpx,1:3hrc,1:rsb,1:rsx,1:rvf,1:rxz,1:3i9b,1:2upw,1:s0b,1:rzw,1:s1c,1:2uvy,1:s7o,1:sag,1:3jki,1:3jl9,1:sk4,1:smp,1:snl,1:3ju6,1:snv,1:svs,1:t07,1:t08,1:sxo,1:t89,1:t91,1:3ksa,1:tjf,1:ej9,1:tkn,1:3l2v,1:eli,1:ts3,1:iia,1:tur,1:3ltx,1:3lzu,1:epa,1:epi,1:u00,1:3mdm,1:er6,1:3mhi,1:u17,1:u17,1:u21,1:3mpi,1:u76,1:eur,1:u95,1:ucn,1:ude,1:uf2,1:ez2,1:3nsg,1:umq,1:uv4,1:v0d,1:f66,1:f71,1:v3b,1:3owe,1:f7c,1:3oxx,1:3p5a,1:3p8x,1:vcr,1:f9y,1:veh,1:vem,1:vet,1:vf3,1:vfa,1:vgb,1:3pxc', ','), key = 0;
-  for (let i = 0; i < parts.length; i++) {
-    const p = parts[i], j = p.indexOf(':'), cps = I$splitStr(p.slice(j + 1), '.'), v = [];
-    for (let k = 0; k < cps.length; k++) I$push(v, parseInt(cps[k], 36));
-    key += parseInt(p.slice(0, j), 36);
-    t[key] = v;
-  }
-  return t;
-});
 const I$cccData = I$lazy(() => {
   const t = I$objCreate(null), parts = I$splitStr('lx:232,ly:220,lz:220,m0:220,m1:220,m2:232,m3:216,m4:220,m5:220,m6:220,m7:220,m8:220,m9:202,ma:202,mb:220,mc:220,md:220,me:220,mf:202,mg:202,mh:220,mi:220,mj:220,mk:220,ml:220,mm:220,mn:220,mo:220,mp:220,mq:220,mr:220,ms:1,mt:1,mu:1,mv:1,mw:1,mx:220,my:220,mz:220,n0:220,n9:240,nb:220,nc:220,nd:220,nh:220,ni:220,nj:0,nn:220,no:220,np:220,nq:220,ns:232,nt:220,nu:220,nw:233,nx:234,ny:234,nz:233,o0:234,o1:234,o2:233', ',');
   for (let i = 0; i < parts.length; i++) {
@@ -1988,31 +2016,12 @@ const I$combiningClass = c => {
   return v === undefined ? 230 : v;
 };
 const I$nfd = s => {
-  const out = [], d = I$decompData();
+  s = s.normalize('NFD');
+  const out = [];
   for (let i = 0; i < s.length; i++) {
     const c = s.codePointAt(i);
     if (c > 0xffff) i++;
-    if (c >= 0xac00 && c <= 0xd7a3) {
-      const si = c - 0xac00;
-      I$push(out, 0x1100 + Math.floor(si / 588));
-      I$push(out, 0x1161 + Math.floor((si % 588) / 28));
-      if (si % 28) I$push(out, 0x11a7 + si % 28);
-      continue;
-    }
-    const m = d[c];
-    if (m === undefined) I$push(out, c);
-    else for (let k = 0; k < m.length; k++) I$push(out, m[k]);
-  }
-  for (let i = 1; i < out.length; i++) {
-    let j = i;
-    while (j > 0) {
-      const a = I$combiningClass(out[j - 1]), b = I$combiningClass(out[j]);
-      if (b === 0 || a <= b) break;
-      const tmp = out[j - 1];
-      out[j - 1] = out[j];
-      out[j] = tmp;
-      j--;
-    }
+    I$push(out, c);
   }
   return out;
 };
@@ -2028,17 +2037,32 @@ const I$lowerCp = c => {
   const s = String.fromCodePoint(c), l = s.toLowerCase();
   return l.length === s.length ? l.codePointAt(0) : c;
 };
+// secondary order of the common combining marks, the rest go by code point
+const I$MARK_RANKS = I$lazy(() => {
+  const t = I$objCreate(null), order = I$splitStr('332,313,343,314,301,341,300,340,306,302,30c,30a,342,308,344,30b,303,307,338,327,328,304,335', ',');
+  for (let i = 0; i < order.length; i++) t[parseInt(order[i], 16)] = i + 1;
+  return t;
+});
+const I$markRank = c => I$MARK_RANKS()[c] || c;
+const I$LETTER_FOLDS = I$table('ø=o\u0338,đ=d\u0335,ð=d\u0336,ħ=h\u0335,ł=l\u0335,ŀ=l\u0336,ſ=s\u0336,æ=a\u0335e,œ=o\u0335e,ß=s\u0335s,ĳ=i\u0335j', ',', '=');
 const I$collationElements = (o, s) => {
   const cps = I$nfd(s), out = [];
   const expand = o.dataLocale === 'de' && (o.collation === 'phonebk' || o.usage === 'search');
   for (let i = 0; i < cps.length; i++) {
     const c = cps[i];
-    if (o.ignorePunctuation && I$isSpaceOrPunct(c)) continue;
+    // symbols still count
+    if (o.ignorePunctuation && I$isSpaceOrPunct(c) && '\x60^+<=>|~$'.indexOf(String.fromCharCode(c)) === -1) continue;
     if (I$isMark(c)) {
-      if (out.length) out[out.length - 1][1] += String.fromCharCode(c);
+      if (out.length) out[out.length - 1][1] += String.fromCharCode(I$markRank(c));
       continue;
     }
-    const l = I$lowerCp(c), upper = l !== c;
+    if ((c < 32 && (c < 9 || c > 13)) || c === 127) continue;
+    const l = I$lowerCp(c), upper = l !== c, fold = l >= 0xdf && l < 0x180 ? I$LETTER_FOLDS[String.fromCharCode(l)] : undefined;
+    if (fold !== undefined) {
+      I$push(out, [ fold.charCodeAt(0), String.fromCharCode(I$markRank(fold.charCodeAt(1))), upper ]);
+      if (fold.length > 2) I$push(out, [ fold.charCodeAt(2), '', upper ]);
+      continue;
+    }
     if (expand && cps[i + 1] === 0x308 && (l === 97 || l === 111 || l === 117)) {
       I$push(out, [ l, '', upper ]);
       I$push(out, [ 101, '\u0308', upper ]);
@@ -2059,13 +2083,60 @@ const I$collationElements = (o, s) => {
   }
   return out;
 };
-const I$primaryRank = c => {
-  if (I$isSpaceOrPunct(c)) return c;
-  if (c >= 48 && c <= 57) return 0x10000 + c;
-  return 0x20000 + c;
+const I$PUNCTUATION_ORDER = '\t\n\x0b\f\r _-,;:!?.\'"()[]{}@*/\\&#%\x60^+<=>|~$';
+const I$asciiRanks = I$lazy(() => {
+  const out = [];
+  for (let c = 0; c < 0x80; c++) {
+    const i = I$PUNCTUATION_ORDER.indexOf(String.fromCharCode(c));
+    I$push(out, i !== -1 ? i : (c >= 48 && c <= 57 ? 0x10000 : 0x20000) + c);
+  }
+  return out;
+});
+const I$primaryRank = c => c < 0x80 ? I$asciiRanks()[c] : I$isSpaceOrPunct(c) ? c : 0x20000 + c;
+// primary (-1: slow path), secondary and case up to \u024f
+const I$latinRanks = I$lazy(() => {
+  const primary = [], secondary = [], upper = [], o = { dataLocale: 'en', collation: 'default', usage: 'sort', ignorePunctuation: false, numeric: false };
+  for (let c = 0; c < 0x250; c++) {
+    const e = I$collationElements(o, String.fromCharCode(c)), one = e.length === 1 && e[0][1].length < 2;
+    I$push(primary, one ? I$primaryRank(e[0][0]) : -1);
+    I$push(secondary, one && e[0][1] !== '' ? e[0][1].charCodeAt(0) : 0);
+    I$push(upper, one && e[0][2]);
+  }
+  return [ primary, secondary, upper ];
+});
+// undefined when the strings need collation elements
+const I$compareLatin = (o, x, y) => {
+  const ranks = I$latinRanks(), primary = ranks[0], secondary = ranks[1], upper = ranks[2];
+  const n = x.length < y.length ? x.length : y.length;
+  let accents = 0, cases = 0;
+  for (let i = 0; i < n; i++) {
+    const a = x.charCodeAt(i), b = y.charCodeAt(i);
+    if (a === b) continue;
+    if (a >= 0x250 || b >= 0x250) return undefined;
+    // whole numbers are compared
+    if (o.numeric && ((a >= 48 && a <= 57) || (b >= 48 && b <= 57))) return undefined;
+    const pa = primary[a], pb = primary[b];
+    if (pa === -1 || pb === -1) return undefined;
+    if (pa !== pb) return pa < pb ? -1 : 1;
+    if (accents === 0 && secondary[a] !== secondary[b]) accents = secondary[a] < secondary[b] ? -1 : 1;
+    if (cases === 0 && upper[a] !== upper[b]) cases = upper[a] ? 1 : -1;
+  }
+  if (x.length !== y.length) {
+    const next = (x.length > n ? x : y).charCodeAt(n);
+    if (next >= 0x250 || primary[next] === -1 || (o.numeric && next >= 48 && next <= 57)) return undefined;
+    return x.length < y.length ? -1 : 1;
+  }
+  const sens = o.sensitivity;
+  if (accents !== 0 && (sens === 'accent' || sens === 'variant')) return accents;
+  if (cases !== 0 && (sens === 'case' || sens === 'variant')) return o.caseFirst === 'upper' ? -cases : cases;
+  return 0;
 };
 const I$compareStrings = (o, x, y) => {
   if (x === y) return 0;
+  if (!o.ignorePunctuation && o.usage === 'sort' && o.collation !== 'phonebk') {
+    const order = I$compareLatin(o, x, y);
+    if (order !== undefined) return order;
+  }
   const a = I$collationElements(o, x), b = I$collationElements(o, y);
   const n = a.length < b.length ? a.length : b.length;
   for (let i = 0; i < n; i++) {
@@ -2094,11 +2165,7 @@ const I$compareStrings = (o, x, y) => {
 };
 const I$collatorLocaleData = (locale, key) => {
   if (key === 'co') {
-    const r = I$tagInfo(locale);
-    const extra = { ar: 'compat', de: 'phonebk', es: 'trad', ko: 'searchjl', ln: 'phonetic', si: 'dict', zh: 'pinyin,stroke,unihan,zhuyin' }[r.lang];
-    let list = [ null, 'emoji', 'eor' ];
-    if (extra) list = list.concat(I$splitStr(extra, ','));
-    return list;
+    return I$tagInfo(locale).lang === 'de' ? [ null, 'emoji', 'eor', 'phonebk' ] : [ null, 'emoji', 'eor' ];
   }
   if (key === 'kf') return [ 'false', 'lower', 'upper' ];
   if (key === 'kn') return [ 'false', 'true' ];
@@ -2115,7 +2182,7 @@ const I$Collator = function Collator(locales, options) {
   if (numeric !== undefined) numeric = String(numeric);
   opt.kn = numeric;
   opt.kf = I$getOption(options, 'caseFirst', 'string', [ 'upper', 'lower', 'false' ], undefined);
-  const r = I$resolveLocale(requested, opt, [ 'co', 'kf', 'kn' ], I$collatorLocaleData);
+  const r = I$resolveLocale('Collator', requested, opt, [ 'co', 'kf', 'kn' ], I$collatorLocaleData);
   o.locale = r.locale;
   o.dataLocale = I$tagInfo(r.dataLocale).lang;
   o.collation = r.co === null ? 'default' : r.co;
@@ -2123,8 +2190,7 @@ const I$Collator = function Collator(locales, options) {
   o.caseFirst = r.kf;
   const sensitivity = I$getOption(options, 'sensitivity', 'string', [ 'base', 'accent', 'case', 'variant' ], undefined);
   o.sensitivity = sensitivity === undefined ? 'variant' : sensitivity;
-  const ip = I$getOption(options, 'ignorePunctuation', 'boolean', undefined, undefined);
-  o.ignorePunctuation = ip === undefined ? o.dataLocale === 'th' : ip;
+  o.ignorePunctuation = I$getOption(options, 'ignorePunctuation', 'boolean', undefined, false);
   I$setSlots(c, 'an Intl.Collator', o);
   return c;
 };
@@ -2142,6 +2208,9 @@ I$defineService(I$Collator, 0, 'Collator', {
     };
   }
 });
+
+// options of the default collator for a locale
+const I$localeCollator = I$memo(locale => I$internalSlots.get(new I$Collator(locale)));
 
 const I$MONTHS_LONG = [ 'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December' ];
 const I$MONTHS_SHORT = [ 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec' ];
@@ -2237,7 +2306,7 @@ const I$createDateTimeFormat = (locales, options, required, defaults, toLocaleSt
   let hourCycle = I$getOption(options, 'hourCycle', 'string', [ 'h11', 'h12', 'h23', 'h24' ], undefined);
   if (hour12 !== undefined) hourCycle = null;
   opt.hc = hourCycle;
-  const r = I$resolveLocale(requested, opt, [ 'ca', 'hc', 'nu' ], I$dtfLocaleData);
+  const r = I$resolveLocale('DateTimeFormat', requested, opt, [ 'ca', 'hc', 'nu' ], I$dtfLocaleData);
   o.locale = r.locale;
   o.dataLocale = r.dataLocale;
   o.calendar = r.ca;
@@ -2276,10 +2345,16 @@ const I$createDateTimeFormat = (locales, options, required, defaults, toLocaleSt
   const timeStyle = I$getOption(options, 'timeStyle', 'string', [ 'full', 'long', 'medium', 'short' ], undefined);
   o.dateStyle = dateStyle;
   o.timeStyle = timeStyle;
+  const english = c => {
+    if (!I$needsEnglish(o.dataLocale, o.calendar, hc, c)) return;
+    o.locale = o.dataLocale = I$DEFAULT_LOCALE;
+    if (hour12 === undefined && !r.hc) hc = o.hc = 'h12';
+  };
   if (dateStyle !== undefined || timeStyle !== undefined) {
     if (hasExplicit) throw new TypeError('Can\'t set option ' + (dateStyle !== undefined ? 'dateStyle' : 'timeStyle') + ' when other date/time components are set');
     if (required === 'date' && timeStyle !== undefined) throw new TypeError('Invalid option : timeStyle');
     if (required === 'time' && dateStyle !== undefined) throw new TypeError('Invalid option : dateStyle');
+    english(I$dtfComponents(o));
     if (timeStyle !== undefined) o.hourCycle = hc;
     return o;
   }
@@ -2300,6 +2375,7 @@ const I$createDateTimeFormat = (locales, options, required, defaults, toLocaleSt
     fmt.minute = 'numeric';
     fmt.second = 'numeric';
   }
+  english(fmt);
   I$bestFitComponents(fmt, hc);
   if (fmt.hour !== undefined) o.hourCycle = hc;
   for (let i = 0; i < I$DTF_COMPONENTS.length; i++) o[I$DTF_COMPONENTS[i][0]] = fmt[I$DTF_COMPONENTS[i][0]];
@@ -2544,7 +2620,19 @@ const I$dayPeriodName = (h, m, width) => {
   if (h >= 18 && h < 21) return 'in the evening';
   return 'at night';
 };
+// north american zones have names in american english: abbreviation, name, standard offset
+const I$NAMED_ZONES = I$table('America/New_York=E,America/Detroit=E,America/Indiana/Indianapolis=E,America/Kentucky/Louisville=E,America/Toronto=E,America/Chicago=C,America/Menominee=C,America/Winnipeg=C,' +
+  'America/Denver=M,America/Boise=M,America/Phoenix=M,America/Edmonton=M,America/Los_Angeles=P,America/Vancouver=P,America/Anchorage=AK,America/Juneau=AK,Pacific/Honolulu=H', ',', '=');
+const I$ZONE_NAMES = { E: [ 'Eastern', -300 ], C: [ 'Central', -360 ], M: [ 'Mountain', -420 ], P: [ 'Pacific', -480 ], AK: [ 'Alaska', -540 ], H: [ 'Hawaii-Aleutian', -600 ] };
 const I$tzName = (o, style, off) => {
+  const code = I$NAMED_ZONES[o.timeZone], ahead = code === undefined ? -1 : off - I$ZONE_NAMES[code][1];
+  if ((ahead === 0 || ahead === 60) && style.slice(-6) !== 'Offset' && (o.dataLocale === 'en' || o.dataLocale === 'en-US' || o.dataLocale === 'en-CA')) {
+    // arizona and hawaii have no daylight time
+    const name = I$ZONE_NAMES[code], fixed = o.timeZone === 'America/Phoenix' || code === 'H';
+    const kind = style.slice(-7) === 'Generic' && !fixed ? '' : ahead === 0 ? 'S' : 'D';
+    if (style === 'short' || style === 'shortGeneric') return code + kind + 'T';
+    return name[0] + (kind === '' ? '' : kind === 'S' ? ' Standard' : ' Daylight') + ' Time';
+  }
   if (o.timeZone === 'UTC' || o.timeZone === 'Etc/UTC' || o.timeZone === 'Etc/GMT' || o.timeZone === 'GMT') {
     if (style === 'short') return 'UTC';
     if (style === 'long') return 'Coordinated Universal Time';
@@ -2559,11 +2647,43 @@ const I$numStr = (o, n, twoDigit) => {
   if (twoDigit && s.length < 2) s = '0' + s;
   return I$transliterate(o, s);
 };
-const I$NUMERIC_DATES = I$table('de=d.m.y,fr=d/m/y,es=d/m/y,it=d/m/y,ja=y/m/d,ko=y. m. d.,zh=y/m/d,pt=d/m/y,nl=d-m-y,ru=d.m.y,pl=d.m.y,sv=y-m-d,en-GB=d/m/y,en-IN=d/m/y,en-AU=d/m/y,en-NZ=d/m/y,en-IE=d/m/y,en-ZA=y/m/d,hi=d/m/y,tr=d.m.y,th=d/m/y,id=d/m/y,vi=d/m/y,uk=d.m.y,cs=d. m. y,sk=d. m. y,da=d.m.y,fi=d.m.y,nb=d.m.y,no=d.m.y,he=d.m.y,el=d/m/y,hu=y. m. d.,ro=d.m.y,bg=d.m.y,hr=d. m. y.,sl=d. m. y,lt=y-m-d,lv=d.m.y,et=d.m.y,ca=d/m/y,eu=y/m/d,gl=d/m/y', ',', '=');
-const I$numericDatePattern = dataLocale => {
-  const r = I$tagInfo(dataLocale), t = I$NUMERIC_DATES;
-  if (r.region && t[r.lang + '-' + I$asciiUpper(r.region)] !== undefined) return t[r.lang + '-' + I$asciiUpper(r.region)];
-  return t[r.lang] !== undefined ? t[r.lang] : 'm/d/y';
+// numeric patterns: date | year month | month day | short style | date time separator (empty: unsupported) | time separator
+// dd and mm are always two digits, yy is short style only
+const I$NUMERIC_DATES = I$table('en=m/d/y|m/y|m/d|m/d/yy|, ;en-GB=dd/mm/y|mm/y|dd/mm|dd/mm/y|, ;en-AU=dd/mm/y|mm/y|d/m|d/m/yy|, ;en-NZ=d/mm/y|mm/y|d/m|dd/mm/y|, ;en-IE=d/m/y|mm/y|d/m|dd/mm/y|, ;en-IN=d/m/y|mm/y|dd/mm|dd/mm/yy|, ;' +
+  'en-ZA=y/mm/dd|mm/y|mm/dd|y/mm/dd|, ;en-CA=y-mm-dd|y-mm|mm-dd|y-mm-dd|, ;ca=d/m/y|m/y|d/m|d/m/yy| ;cs=d. m. y|m/y|d. m.|dd.mm.yy| ;da=d.m.y|m.y|d.m|dd.mm.y|, |.;de=d.m.y|m/y|d.m.|dd.mm.yy|, ;el=d/m/y|m/y|d/m|d/m/yy|, ;es=d/m/y|m/y|d/m|d/m/yy|, ;' +
+  'et=d.m.y|m.y|d.m|dd.mm.yy|, ;eu=y/m/d|y/m|m/d|yy/m/d|;fi=d.m.y|m.y|d.m.|d.m.y| klo |.;fr=dd/mm/y|mm/y|dd/mm|dd/mm/y| ;gl=d/m/y|m/y|d/m|dd/mm/yy|, ;he=d.m.y|m.y|d.m|d.m.y|, ;hi=d/m/y|m/y|d/m|d/m/yy|, ;' +
+  'hr=dd. mm. y.|mm. y.|dd. mm.|dd. mm. y.| ;hu=y. mm. dd.|y. m.|m. d.|y. mm. dd.| ;id=d/m/y|m/y|d/m|dd/mm/yy|, |.;it=dd/mm/y|mm/y|dd/mm|dd/mm/yy|, ;ja=y/m/d|y/m|m/d|y/mm/dd| ;ko=y. m. d.|y. m.|m. d.|yy. m. d.| ;' +
+  'lt=y-mm-dd|y-mm|mm-d|y-mm-dd| ;lv=d.mm.y.|mm.y.|dd.mm.|dd.mm.yy| ;nb=d.m.y|m.y|d.m.|dd.mm.y|, ;nl=d-m-y|m-y|d-m|dd-mm-y|, ;pl=d.mm.y|mm.y|d.mm|d.mm.y|, ;pt=dd/mm/y|mm/y|dd/mm|dd/mm/y|, ;ro=dd.mm.y|mm.y|dd.mm|dd.mm.y|, ;' +
+  'ru=dd.mm.y|mm.y|dd.mm|dd.mm.y|, ;sk=d. m. y|m/y|d. m.|d. m. y| ;sl=d. m. y|m/y|d. m.|d. m. y|, ;sv=y-mm-dd|y-mm|d/m|y-mm-dd| ;tr=dd.mm.y|mm/y|d/m|d.mm.y| ;uk=dd.mm.y|mm.y|dd.mm|dd.mm.yy|, ;vi=d/m/y|m/y|d/m|d/m/yy|;zh=y/m/d|y/m|m/d|y/m/d| ', ';', '=');
+const I$numericDates = I$memo(dataLocale => {
+  const r = I$tagInfo(dataLocale), row = I$NUMERIC_DATES[r.lang + '-' + I$asciiUpper(r.region || '')] || I$NUMERIC_DATES[r.lang];
+  return I$splitStr(row, '|');
+});
+// [ d, m or y, two digits, literal after ]
+const I$patternFields = I$memo(pattern => {
+  const out = [];
+  for (let i = 0; i < pattern.length;) {
+    const field = pattern[i++], twoDigit = pattern[i] === field;
+    if (twoDigit) i++;
+    const start = i;
+    while (i < pattern.length && I$indexOf('dmy', pattern[i]) === -1) i++;
+    I$push(out, [ field, twoDigit, pattern.slice(start, i) ]);
+  }
+  return out;
+});
+// day before month, am/pm spelling
+const I$ENGLISH_DATES = { GB: [ true, 'am', 'pm' ], AU: [ true, 'am', 'pm' ], NZ: [ true, 'am', 'pm' ], IE: [ true, 'am', 'pm' ], IN: [ true, 'am', 'pm' ], ZA: [ true, 'am', 'pm' ], CA: [ false, 'a.m.', 'p.m.' ] };
+const I$englishDates = dataLocale => I$ENGLISH_DATES[I$asciiUpper(I$tagInfo(dataLocale).region || '')] || [ false, 'AM', 'PM' ];
+// names only exist in english
+const I$needsEnglish = (dataLocale, calendar, hc, c) => {
+  const lang = I$tagInfo(dataLocale).lang;
+  if (lang === 'en') return false;
+  if (c.weekday !== undefined || c.era !== undefined || c.dayPeriod !== undefined || c.timeZoneName === 'long' || c.timeZoneName === 'longGeneric') return true;
+  if (c.month === 'long' || c.month === 'short' || c.month === 'narrow') return true;
+  if (calendar !== 'gregory' && calendar !== 'iso8601' && !(lang === 'zh' && (calendar === 'chinese' || calendar === 'dangi'))) return true;
+  if (c.hour === undefined && c.minute === undefined && c.second === undefined) return false;
+  if (c.hour !== undefined && (hc === 'h11' || hc === 'h12')) return true;
+  return I$numericDates(dataLocale)[4] === '' && (c.year !== undefined || c.month !== undefined || c.day !== undefined);
 };
 const I$STYLE_DATE = {
   full: { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' },
@@ -2607,7 +2727,9 @@ const I$dtParts = (o, v) => {
   // the hebrew calendar always spells out its months
   const monthWidth = hebrew && (c.month === 'numeric' || c.month === '2-digit') ? 'long' : c.month;
   const textMonth = monthWidth === 'long' || monthWidth === 'short' || monthWidth === 'narrow';
-  const yearStr = c.year === '2-digit' ? I$numStr(o, (year % 100 + 100) % 100, true) : I$transliterate(o, String(year));
+  const numeric = I$numericDates(o.dataLocale), english = I$englishDates(o.dataLocale), region = I$asciiUpper(I$tagInfo(o.dataLocale).region || '');
+  const twoDigitYear = c.year === '2-digit' && (o.dateStyle === undefined || numeric[3].indexOf('yy') !== -1);
+  const yearStr = twoDigitYear ? I$numStr(o, (year % 100 + 100) % 100, true) : I$transliterate(o, String(year));
   // non-gregorian calendars other than hebrew and the lunisolar ones show their era with the year
   const showEra = !lunar && (c.era !== undefined || (x !== null && !hebrew && c.year !== undefined));
   const eraWidth = c.era !== undefined ? c.era : textMonth || c.month === undefined ? 'long' : 'narrow';
@@ -2633,19 +2755,19 @@ const I$dtParts = (o, v) => {
     if (gregMonths) return monthWidth === 'long' ? I$MONTHS_LONG[month - 1] : monthWidth === 'short' ? I$MONTHS_SHORT[month - 1] : I$MONTHS_LONG[month - 1][0];
     return I$calMonthName(calendar, x, monthWidth);
   };
-  const monthNum = () => {
-    const m = I$numStr(o, month, c.month === '2-digit');
+  const monthNum = twoDigit => {
+    const m = I$numStr(o, month, twoDigit || c.month === '2-digit');
     return lunar && x.leap ? m + 'bis' : m;
   };
   if (hasDate) {
     if (c.weekday !== undefined) {
       const wd = c.weekday === 'long' ? I$DAYS_LONG[f.weekday] : c.weekday === 'short' ? I$DAYS_SHORT[f.weekday] : I$DAYS_LONG[f.weekday][0];
       add('weekday', wd, 'date');
-      if (c.year !== undefined || c.month !== undefined || c.day !== undefined) add('literal', ', ', 'date');
+      if (c.year !== undefined || c.month !== undefined || c.day !== undefined) add('literal', (region === 'IE' && monthWidth === 'long') || (region === 'GB' && c.year === undefined) ? ' ' : ', ', 'date');
     }
-    if (textMonth && hebrew) {
+    if (textMonth && (hebrew || english[0])) {
       if (c.day !== undefined) {
-        add('day', I$numStr(o, day, c.day === '2-digit'), 'date');
+        add('day', I$numStr(o, day, c.day === '2-digit' || region === 'ZA'), 'date');
         add('literal', ' ', 'date');
       }
       add('month', monthText(), 'date');
@@ -2664,23 +2786,15 @@ const I$dtParts = (o, v) => {
         addYear();
       }
     } else {
-      const pat = I$numericDatePattern(o.dataLocale), fields = [];
-      for (let k = 0; k < pat.length; k++) {
-        const ch = pat[k];
-        if (ch === 'd' || ch === 'm' || ch === 'y') I$push(fields, [ ch, '' ]);
-        else fields[fields.length - 1][1] += ch;
-      }
-      const shown = [];
-      for (let k = 0; k < fields.length; k++) {
-        const fc = fields[k][0];
-        if ((fc === 'd' && c.day !== undefined) || (fc === 'm' && c.month !== undefined) || (fc === 'y' && c.year !== undefined)) I$push(shown, k);
-      }
+      const y = c.year !== undefined, m = c.month !== undefined, d = c.day !== undefined;
+      const fields = I$patternFields(y && m && d ? numeric[o.dateStyle === 'short' ? 3 : 0] : y && m ? numeric[1] : m && d ? numeric[2] : numeric[0]);
+      const shown = fields.filter(x => x[0] === 'd' ? d : x[0] === 'm' ? m : y);
       for (let k = 0; k < shown.length; k++) {
-        const fld = fields[shown[k]];
-        if (fld[0] === 'd') add('day', I$numStr(o, day, c.day === '2-digit'), 'date');
-        else if (fld[0] === 'm') add('month', monthNum(), 'date');
+        const field = shown[k], twoDigit = field[1] && shown.length > 1;
+        if (field[0] === 'd') add('day', I$numStr(o, day, twoDigit || c.day === '2-digit'), 'date');
+        else if (field[0] === 'm') add('month', monthNum(twoDigit), 'date');
         else addYear();
-        if ((k < shown.length - 1 || shown[k] === fields.length - 1) && fld[1] !== '') add('literal', fld[1], 'date');
+        if (field[2] !== '' && (k < shown.length - 1 || shown.length === fields.length)) add('literal', field[2], 'date');
       }
     }
     if (showEra) {
@@ -2690,8 +2804,8 @@ const I$dtParts = (o, v) => {
   }
   const hasTime = c.hour !== undefined || c.minute !== undefined || c.second !== undefined || c.fractionalSecondDigits !== undefined || c.dayPeriod !== undefined;
   if (hasTime) {
-    if (hasDate) add('literal', c.month === 'long' && c.hour !== undefined ? ' at ' : ', ', 'shared');
-    let hc = o.hc, h = f.hour;
+    if (hasDate) add('literal', c.month === 'long' && c.hour !== undefined ? ' at ' : textMonth || c.weekday !== undefined ? ', ' : numeric[4], 'shared');
+    let hc = o.hc, h = f.hour, colon = numeric[5] || ':';
     let any = false;
     if (c.hour !== undefined) {
       if (hc === 'h11') h = h % 12;
@@ -2701,12 +2815,12 @@ const I$dtParts = (o, v) => {
       any = true;
     }
     if (c.minute !== undefined) {
-      if (any) add('literal', ':', 'time');
+      if (any) add('literal', colon, 'time');
       add('minute', I$numStr(o, f.minute, c.minute === '2-digit'), 'time');
       any = true;
     }
     if (c.second !== undefined) {
-      if (any) add('literal', ':', 'time');
+      if (any) add('literal', colon, 'time');
       add('second', I$numStr(o, f.second, c.second === '2-digit'), 'time');
       any = true;
     }
@@ -2722,7 +2836,7 @@ const I$dtParts = (o, v) => {
       add('dayPeriod', I$dayPeriodName(f.hour, f.minute, c.dayPeriod), 'time');
     } else if (c.hour !== undefined && (hc === 'h11' || hc === 'h12')) {
       add('literal', ' ', 'time');
-      add('dayPeriod', f.hour < 12 ? 'AM' : 'PM', 'time');
+      add('dayPeriod', english[f.hour < 12 ? 1 : 2], 'time');
     }
   }
   if (c.timeZoneName !== undefined && v.zone) {
@@ -2967,7 +3081,7 @@ const I$RelativeTimeFormat = function RelativeTimeFormat(locales, options) {
   const requested = I$canonicalizeLocaleList(locales);
   options = I$coerceOptionsToObject(options);
   const opt = { localeMatcher: I$getLocaleMatcher(options), nu: I$getUTypeOption(options, 'numberingSystem') };
-  const r = I$resolveLocale(requested, opt, [ 'nu' ], I$nfLocaleData);
+  const r = I$resolveLocale('RelativeTimeFormat', requested, opt, [ 'nu' ], I$nfLocaleData);
   const o = { locale: r.locale, dataLocale: r.dataLocale, numberingSystem: r.nu, style: '', numeric: '', nf: null };
   o.style = I$getOption(options, 'style', 'string', [ 'long', 'short', 'narrow' ], 'long');
   o.numeric = I$getOption(options, 'numeric', 'string', [ 'always', 'auto' ], 'always');
@@ -3027,7 +3141,7 @@ const I$ListFormat = function ListFormat(locales, options) {
   if (new.target === undefined) throw new TypeError('Constructor Intl.ListFormat requires \'new\'');
   const requested = I$canonicalizeLocaleList(locales);
   options = I$getOptionsObject(options);
-  const r = I$resolveLocale(requested, { localeMatcher: I$getLocaleMatcher(options) }, [], I$nfLocaleData);
+  const r = I$resolveLocale('ListFormat', requested, { localeMatcher: I$getLocaleMatcher(options) }, [], I$nfLocaleData);
   const o = { locale: r.locale, dataLocale: r.dataLocale, type: '', style: '' };
   o.type = I$getOption(options, 'type', 'string', [ 'conjunction', 'disjunction', 'unit' ], 'conjunction');
   o.style = I$getOption(options, 'style', 'string', [ 'long', 'short', 'narrow' ], 'long');
@@ -3099,7 +3213,7 @@ const I$DisplayNames = function DisplayNames(locales, options) {
   if (new.target === undefined) throw new TypeError('Constructor Intl.DisplayNames requires \'new\'');
   const requested = I$canonicalizeLocaleList(locales);
   options = I$getOptionsObject(options);
-  const r = I$resolveLocale(requested, { localeMatcher: I$getLocaleMatcher(options) }, [], I$nfLocaleData);
+  const r = I$resolveLocale('DisplayNames', requested, { localeMatcher: I$getLocaleMatcher(options) }, [], I$nfLocaleData);
   const o = { locale: r.locale, style: '', type: '', fallback: '', languageDisplay: undefined };
   o.style = I$getOption(options, 'style', 'string', [ 'narrow', 'short', 'long' ], 'long');
   const type = I$getOption(options, 'type', 'string', [ 'language', 'region', 'script', 'currency', 'calendar', 'dateTimeField' ], undefined);
@@ -3169,7 +3283,7 @@ const I$Segmenter = function Segmenter(locales, options) {
   if (new.target === undefined) throw new TypeError('Constructor Intl.Segmenter requires \'new\'');
   const requested = I$canonicalizeLocaleList(locales);
   options = I$getOptionsObject(options);
-  const r = I$resolveLocale(requested, { localeMatcher: I$getLocaleMatcher(options) }, [], I$nfLocaleData);
+  const r = I$resolveLocale('Segmenter', requested, { localeMatcher: I$getLocaleMatcher(options) }, [], I$nfLocaleData);
   const o = { locale: r.locale, granularity: '' };
   o.granularity = I$getOption(options, 'granularity', 'string', [ 'grapheme', 'word', 'sentence' ], 'grapheme');
   I$setSlots(this, 'an Intl.Segmenter', o);
@@ -3200,32 +3314,29 @@ const I$cpAt = (s, i) => {
   }
   return c;
 };
-const I$graphemeBreaks = s => {
-  let out = [ 0 ], i = 0, n = s.length;
-  while (i < n) {
-    let c = I$cpAt(s, i), j = i + (c > 0xffff ? 2 : 1);
-    if (c === 13 && s.charCodeAt(j) === 10) j++;
-    else if (c !== 10 && c !== 13) {
-      let prev = c, ri = c >= 0x1f1e6 && c <= 0x1f1ff ? 1 : 0;
-      while (j < n) {
-        const d = I$cpAt(s, j), w = d > 0xffff ? 2 : 1;
-        const hp = I$hangulType(prev), hd = I$hangulType(d);
-        const join = I$isExtendCp(d) ||
-          (prev === 0x200d && I$isPictographic(d)) ||
-          (ri === 1 && d >= 0x1f1e6 && d <= 0x1f1ff) ||
-          (hp === 'L' && (hd === 'L' || hd === 'V' || hd === 'LV' || hd === 'LVT')) ||
-          ((hp === 'LV' || hp === 'V') && (hd === 'V' || hd === 'T')) ||
-          ((hp === 'LVT' || hp === 'T') && hd === 'T');
-        if (!join) break;
-        if (ri === 1 && d >= 0x1f1e6 && d <= 0x1f1ff) ri = 2;
-        prev = d;
-        j += w;
-      }
-    }
-    I$push(out, j);
-    i = j;
+// where the segment starting at i ends
+const I$graphemeEnd = (s, i) => {
+  const n = s.length, c = I$cpAt(s, i);
+  let j = i + (c > 0xffff ? 2 : 1);
+  if (c === 10) return j;
+  if (c === 13) return s.charCodeAt(j) === 10 ? j + 1 : j;
+
+  let prev = c, ri = c >= 0x1f1e6 && c <= 0x1f1ff ? 1 : 0;
+  while (j < n) {
+    const d = I$cpAt(s, j);
+    const hp = I$hangulType(prev), hd = I$hangulType(d);
+    const join = I$isExtendCp(d) ||
+      (prev === 0x200d && I$isPictographic(d)) ||
+      (ri === 1 && d >= 0x1f1e6 && d <= 0x1f1ff) ||
+      (hp === 'L' && (hd === 'L' || hd === 'V' || hd === 'LV' || hd === 'LVT')) ||
+      ((hp === 'LV' || hp === 'V') && (hd === 'V' || hd === 'T')) ||
+      ((hp === 'LVT' || hp === 'T') && hd === 'T');
+    if (!join) break;
+    if (ri === 1 && d >= 0x1f1e6 && d <= 0x1f1ff) ri = 2;
+    prev = d;
+    j += d > 0xffff ? 2 : 1;
   }
-  return out;
+  return j;
 };
 const I$wordClass = c => {
   if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12 || I$isWS(c)) return 's';
@@ -3235,38 +3346,31 @@ const I$wordClass = c => {
   if (c >= 0xd800 && c <= 0xdfff) return 'p';
   return 'w';
 };
-const I$wordBreaks = s => {
-  const g = I$graphemeBreaks(s), out = [ 0 ], like = [];
-  let k = 0;
-  while (k < g.length - 1) {
-    let start = g[k], cls = I$wordClass(I$cpAt(s, start)), m = k + 1;
-    if (cls === 'w' || cls === 's') {
-      while (m < g.length - 1) {
-        const c = I$cpAt(s, g[m]), mc = I$wordClass(c);
-        if (mc === cls) {
-          m++;
-          continue;
-        }
-        // letters joined by apostrophe/period/colon, digits by comma/period
-        if (cls === 'w' && (c === 39 || c === 0x2019 || c === 46 || c === 44) && m + 1 < g.length - 1 && I$wordClass(I$cpAt(s, g[m + 1])) === 'w') {
-          const before = I$cpAt(s, g[m - 1]), after = I$cpAt(s, g[m + 1]);
-          const digits = before >= 48 && before <= 57 && after >= 48 && after <= 57;
-          if (digits || c === 39 || c === 0x2019 || (c === 46 && !(after >= 48 && after <= 57))) {
-            m += 2;
-            continue;
-          }
-        }
-        break;
-      }
+const I$wordEnd = (s, i) => {
+  const n = s.length, cls = I$wordClass(I$cpAt(s, i));
+  let last = i, end = I$graphemeEnd(s, i);
+  if (cls === 'p') return end;
+  while (end < n) {
+    const c = I$cpAt(s, end);
+    if (I$wordClass(c) === cls) {
+      last = end;
+      end = I$graphemeEnd(s, end);
+      continue;
     }
-    I$push(out, g[m]);
-    I$push(like, cls === 'w');
-    k = m;
+    // letters joined by apostrophe/period/colon, digits by comma/period
+    if (cls !== 'w' || (c !== 39 && c !== 0x2019 && c !== 46 && c !== 44)) break;
+    const next = I$graphemeEnd(s, end);
+    if (next >= n || I$wordClass(I$cpAt(s, next)) !== 'w') break;
+    const before = I$cpAt(s, last), after = I$cpAt(s, next);
+    const digits = before >= 48 && before <= 57 && after >= 48 && after <= 57;
+    if (!digits && c !== 39 && c !== 0x2019 && (c !== 46 || (after >= 48 && after <= 57))) break;
+    last = next;
+    end = I$graphemeEnd(s, next);
   }
-  return [ out, like ];
+  return end;
 };
-const I$sentenceBreaks = s => {
-  let out = [ 0 ], i = 0, n = s.length;
+const I$sentenceEnd = (s, i) => {
+  const n = s.length;
   while (i < n) {
     const c = s.charCodeAt(i);
     i++;
@@ -3280,29 +3384,22 @@ const I$sentenceBreaks = s => {
         const nc = s.charCodeAt(j);
         if (nc >= 97 && nc <= 122) continue;
       }
-      i = j;
-      if (i < n) I$push(out, i);
+      return j;
     }
   }
-  I$push(out, n);
-  return out;
+  return n;
 };
-const I$computeSegments = (granularity, s) => {
-  if (granularity === 'grapheme') return [ I$graphemeBreaks(s), null ];
-  if (granularity === 'word') return I$wordBreaks(s);
-  return [ s.length ? I$sentenceBreaks(s) : [ 0 ], null ];
-};
+const I$SEGMENT_END = { grapheme: I$graphemeEnd, word: I$wordEnd, sentence: I$sentenceEnd };
 const I$SegmentsPrototype = {};
 const I$SegmentIteratorPrototype = I$objCreate(I$getProto(I$getProto([][Symbol.iterator]())));
-const I$segmentData = (seg, k) => {
-  const b = seg.breaks, text = seg.string.slice(b[k], b[k + 1]);
-  if (seg.granularity === 'word') return { segment: text, index: b[k], input: seg.string, isWordLike: seg.like[k] };
-  return { segment: text, index: b[k], input: seg.string };
+const I$segmentData = (seg, start, end) => {
+  const text = seg.string.slice(start, end);
+  if (seg.granularity === 'word') return { segment: text, index: start, input: seg.string, isWordLike: I$wordClass(I$cpAt(seg.string, start)) === 'w' };
+  return { segment: text, index: start, input: seg.string };
 };
 const I$createSegments = (o, string) => {
   const segs = I$objCreate(I$SegmentsPrototype);
-  const c = I$computeSegments(o.granularity, string);
-  I$setSlots(segs, 'a Segments object', { string, granularity: o.granularity, breaks: c[0], like: c[1] });
+  I$setSlots(segs, 'a Segments object', { string, granularity: o.granularity, end: I$SEGMENT_END[o.granularity], breaks: [ 0 ] });
   return segs;
 };
 I$install(I$SegmentsPrototype, {
@@ -3311,24 +3408,31 @@ I$install(I$SegmentsPrototype, {
     let n = I$toNum(index);
     n = n !== n ? 0 : Math.trunc(n);
     if (n < 0 || n >= seg.string.length) return undefined;
-    const b = seg.breaks;
-    for (let k = 0; k < b.length - 1; k++) if (n >= b[k] && n < b[k + 1]) return I$segmentData(seg, k);
-    return undefined;
+
+    // breaks are found lazily
+    const breaks = seg.breaks;
+    while (breaks[breaks.length - 1] <= n) I$push(breaks, seg.end(seg.string, breaks[breaks.length - 1]));
+    let low = 0, high = breaks.length - 1;
+    while (high - low > 1) {
+      const mid = (low + high) >> 1;
+      if (breaks[mid] <= n) low = mid;
+      else high = mid;
+    }
+    return I$segmentData(seg, breaks[low], breaks[high]);
   },
   [Symbol.iterator]() {
     const seg = I$thisSlots(this, 'a Segments object');
     const it = I$objCreate(I$SegmentIteratorPrototype);
-    I$setSlots(it, 'a Segment Iterator', { seg, k: 0 });
+    I$setSlots(it, 'a Segment Iterator', { seg, at: 0 });
     return it;
   }
 });
 I$install(I$SegmentIteratorPrototype, {
   next() {
-    const st = I$thisSlots(this, 'a Segment Iterator');
-    if (st.k >= st.seg.breaks.length - 1) return { value: undefined, done: true };
-    const res = { value: I$segmentData(st.seg, st.k), done: false };
-    st.k++;
-    return res;
+    const st = I$thisSlots(this, 'a Segment Iterator'), seg = st.seg, start = st.at;
+    if (start >= seg.string.length) return { value: undefined, done: true };
+    st.at = seg.end(seg.string, start);
+    return { value: I$segmentData(seg, start, st.at), done: false };
   }
 });
 I$setTag(I$SegmentIteratorPrototype, 'Segmenter String Iterator');
@@ -3349,7 +3453,7 @@ const I$DurationFormat = function DurationFormat(locales, options) {
   const requested = I$canonicalizeLocaleList(locales);
   options = I$getOptionsObject(options);
   const opt = { localeMatcher: I$getLocaleMatcher(options), nu: I$getUTypeOption(options, 'numberingSystem') };
-  const r = I$resolveLocale(requested, opt, [ 'nu' ], I$nfLocaleData);
+  const r = I$resolveLocale('DurationFormat', requested, opt, [ 'nu' ], I$nfLocaleData);
   const o = I$objCreate(null);
   o.locale = r.locale;
   o.dataLocale = r.dataLocale;
@@ -3660,8 +3764,8 @@ $IntlHooks$ = {
   localeCompare(x, that, locales, options) {
     const s = I$requireCoercibleString(x, 'localeCompare');
     that = I$toStr(that);
-    const c = new I$Collator(locales, options);
-    return I$compareStrings(I$internalSlots.get(c), s, that);
+    if (options === undefined && (locales === undefined || typeof locales === 'string')) return I$compareStrings(I$localeCollator(locales === undefined ? I$DEFAULT_LOCALE : locales), s, that);
+    return I$compareStrings(I$internalSlots.get(new I$Collator(locales, options)), s, that);
   },
   lower(x, locales) { return I$transformCase(I$requireCoercibleString(x, 'toLocaleLowerCase'), locales, false); },
   upper(x, locales) { return I$transformCase(I$requireCoercibleString(x, 'toLocaleUpperCase'), locales, true); },

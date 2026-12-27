@@ -9,6 +9,13 @@ import shortenErrors from './uwebsockets/0002-shorten-uws-errors.patch' with { t
 import nodeHttpServer from './uwebsockets/0003-node-http-server.patch' with { type: 'text' };
 import sslWriteInsideRead from './uwebsockets/0004-ssl-write-inside-read.patch' with { type: 'text' };
 import flushHead from './uwebsockets/0005-flush-head.patch' with { type: 'text' };
+import sslCertWait from './uwebsockets/0006-ssl-cert-wait.patch' with { type: 'text' };
+import listenOptions from './uwebsockets/0007-listen-options.patch' with { type: 'text' };
+import requestTrailers from './uwebsockets/0008-request-trailers.patch' with { type: 'text' };
+import ownHeaders from './uwebsockets/0009-own-headers.patch' with { type: 'text' };
+import pausedReads from './uwebsockets/0010-paused-reads.patch' with { type: 'text' };
+import sslHandshakeFailures from './uwebsockets/0011-ssl-handshake-failures.patch' with { type: 'text' };
+import noHeaders from './uwebsockets/0012-no-headers.patch' with { type: 'text' };
 import uwsShim from './uwebsockets/porf_uws.cpp' with { type: 'text' };
 
 export { uwsShim };
@@ -22,7 +29,7 @@ const run = (cmd, args, opts = {}) => execFileSync(cmd, args, {
   ...opts
 });
 
-const patches = [ removeDefault404, shortenErrors, nodeHttpServer, sslWriteInsideRead, flushHead ];
+const patches = [ removeDefault404, shortenErrors, nodeHttpServer, sslWriteInsideRead, flushHead, sslCertWait, listenOptions, requestTrailers, ownHeaders, pausedReads, sslHandshakeFailures, noHeaders ];
 
 const cacheRoot = path.join(os.homedir(), '.cache', 'porffor', 'deps');
 
@@ -59,9 +66,9 @@ export const ensureUWebSockets = () => {
 };
 
 // uSockets on libuv (openssl for https), built once per compiler and flags into the checkout
-const ensureUSockets = (uwsDir, cc, cxx, cflags, ssl) => {
+const ensureUSockets = (uwsDir, cc, cxx, cflags, ssl, version) => {
   const srcDir = path.join(uwsDir, 'uSockets', 'src');
-  const buildDir = path.join(uwsDir, 'uSockets', `build-libuv${ssl ? '-ssl' : ''}-${hashId(`${cc} ${cxx} ${cflags.join(' ')}`)}`);
+  const buildDir = path.join(uwsDir, 'uSockets', `build-libuv${ssl ? '-ssl' : ''}-${hashId(`${cc} ${cxx} ${cflags.join(' ')} ${version}`)}`);
   const archive = path.join(buildDir, 'uSockets.a');
   if (fs.existsSync(archive)) return archive;
 
@@ -87,7 +94,7 @@ const ensureUSockets = (uwsDir, cc, cxx, cflags, ssl) => {
 };
 
 // what a program using runtime/node/internal/uws.js builds and links, ssl for internal/uws-ssl.js
-export const uwsBuild = (cc, cxx, cflags, ssl) => {
+export const uwsBuild = (cc, cxx, cflags, ssl, version) => {
   const uwsDir = ensureUWebSockets();
   return {
     unit: { name: 'porf_uws.cpp', c: uwsShim },
@@ -95,6 +102,6 @@ export const uwsBuild = (cc, cxx, cflags, ssl) => {
       '-std=c++20', '-fno-rtti', '-DUWS_NO_ZLIB', '-DUWS_HTTPRESPONSE_NO_WRITEMARK', '-DLIBUS_USE_LIBUV', ssl ? '-DLIBUS_USE_OPENSSL -DPORF_UWS_SSL' : '-DLIBUS_NO_SSL',
       `-I${path.join(uwsDir, 'src')}`, `-I${path.join(uwsDir, 'uSockets', 'src')}`, ...cflags
     ],
-    archive: ensureUSockets(uwsDir, cc, cxx, cflags, ssl)
+    archive: ensureUSockets(uwsDir, cc, cxx, cflags, ssl, version)
   };
 };

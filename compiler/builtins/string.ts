@@ -367,6 +367,20 @@ export const __Porffor_string_searchArg = (searchString: any): any => {
   return ecma262.ToString(searchString);
 };
 
+// a utf-16 string as latin-1, undefined if a char does not fit
+export const __Porffor_string_toLatin1 = (str: string): any => {
+  const len: i32 = str.length;
+  const out: bytestring = Porffor.malloc(6 + len);
+  for (let i: i32 = 0; i < len; i++) {
+    const c: i32 = Porffor.IR.loadU16(Porffor.IR.ptr(str) + i * 2, 4);
+    if (c > 0xff) return undefined;
+    Porffor.IR.storeU8(Porffor.IR.ptr(out) + i, 4, c);
+  }
+
+  out.length = len;
+  return out;
+};
+
 export const __Porffor_string_clampPos = (pos: any, len: i32): i32 => {
   const n: number = ecma262.ToIntegerOrInfinity(pos);
   if (n <= 0) return 0;
@@ -395,7 +409,8 @@ export const __ByteString_prototype_startsWith = function (this: bytestring, sea
   searchString = __Porffor_string_searchArg(searchString);
   const len: i32 = this.length;
   const start: i32 = __Porffor_string_clampPos(position, len);
-  if (Porffor.type(searchString) != Porffor.TYPES.bytestring) return Porffor.callThis(__String_prototype_startsWith, Porffor.bytestringToString(this), searchString, start);
+  if (Porffor.type(searchString) != Porffor.TYPES.bytestring) searchString = __Porffor_string_toLatin1(searchString);
+  if (searchString === undefined) return false;
 
   const searchLen: i32 = searchString.length;
   if (searchLen > len - start) return false;
@@ -430,7 +445,8 @@ export const __ByteString_prototype_endsWith = function (this: bytestring, searc
   searchString = __Porffor_string_searchArg(searchString);
   const len: i32 = this.length;
   const end: i32 = endPosition === undefined ? len : __Porffor_string_clampPos(endPosition, len);
-  if (Porffor.type(searchString) != Porffor.TYPES.bytestring) return Porffor.callThis(__String_prototype_endsWith, Porffor.bytestringToString(this), searchString, end);
+  if (Porffor.type(searchString) != Porffor.TYPES.bytestring) searchString = __Porffor_string_toLatin1(searchString);
+  if (searchString === undefined) return false;
 
   const searchLen: i32 = searchString.length;
   const start: i32 = end - searchLen;
@@ -445,94 +461,59 @@ export const __ByteString_prototype_endsWith = function (this: bytestring, searc
 };
 
 
-export const __String_prototype_indexOf = function (this: string, searchString: any, position: any = 0) {
-  searchString = ecma262.ToString(searchString);
-  if (Porffor.type(searchString) == Porffor.TYPES.bytestring) {
-    searchString = Porffor.bytestringToString(searchString);
-  }
-  position = ecma262.ToIntegerOrInfinity(position);
+// index of the first match from pos, else -1
+export const __Porffor_string_search = (str: string, search: any, pos: i32): i32 => {
+  if (Porffor.type(search) == Porffor.TYPES.bytestring) search = Porffor.bytestringToString(search);
+  const strPtr: i32 = Porffor.IR.ptr(str);
+  const searchPtr: i32 = Porffor.IR.ptr(search);
+  const searchLenX2: i32 = search.length * 2;
 
-  let thisPtr: i32 = Porffor.IR.ptr(this);
-  const searchPtr: i32 = Porffor.IR.ptr(searchString);
-
-  const searchLenX2: i32 = searchString.length * 2;
-
-  // todo/perf: make position oob handling optional (via pref or fast variant?)
-  const len: i32 = this.length;
-  if (position > 0) {
-    if (position > len) position = len;
-  } else position = 0;
-
-  // longer search than rest: negative end would saturate (i32) and scan all memory
-  if (searchString.length > len) return -1;
-
-  const thisPtrEnd: i32 = thisPtr + (len * 2) - searchLenX2;
-
-  thisPtr += position * 2;
-
-  while (thisPtr <= thisPtrEnd) {
+  const last: i32 = strPtr + str.length * 2 - searchLenX2;
+  for (let ptr: i32 = strPtr + pos * 2; ptr <= last; ptr += 2) {
     let match: boolean = true;
     for (let i: i32 = 0; i < searchLenX2; i += 2) {
-      let chr: i32 = Porffor.IR.loadU16(thisPtr + i, 4);
-      let expected: i32 = Porffor.IR.loadU16(searchPtr + i, 4);
-
-      if (chr != expected) {
+      if (Porffor.IR.loadU16(ptr + i, 4) != Porffor.IR.loadU16(searchPtr + i, 4)) {
         match = false;
         break;
       }
     }
 
-    if (match) return (thisPtr - Porffor.IR.ptr(this)) / 2;
-
-    thisPtr += 2;
+    if (match) return (ptr - strPtr) / 2;
   }
-
   return -1;
+};
+
+export const __String_prototype_indexOf = function (this: string, searchString: any, position: any = 0) {
+  searchString = ecma262.ToString(searchString);
+  return __Porffor_string_search(this, searchString, __Porffor_string_clampPos(position, this.length));
+};
+
+export const __Porffor_bytestring_search = (str: any, search: any, pos: i32): i32 => {
+  const len: i32 = str.length;
+  const searchLen: i32 = search.length;
+  if (searchLen > len - pos) return -1;
+  if (searchLen == 0) return pos;
+
+  let out: i32 = -1;
+  Porffor.c`
+    const u8* start = MEM + (u32)${str}.val + 4;
+    const u8* find = MEM + (u32)${search}.val + 4;
+    const u8* last = start + ${len} - ${searchLen};
+    for (const u8* p = start + ${pos}; p <= last && (p = memchr(p, *find, (size_t)(last - p) + 1)) != NULL; p++) {
+      if (memcmp(p, find, (size_t)${searchLen}) == 0) {
+        ${out} = (i32)(p - start);
+        break;
+      }
+    }`;
+  return out;
 };
 
 export const __ByteString_prototype_indexOf = function (this: bytestring, searchString: any, position: any = 0) {
   searchString = ecma262.ToString(searchString);
-  if (Porffor.type(searchString) != Porffor.TYPES.bytestring) {
-    return Porffor.callThis(__String_prototype_indexOf, Porffor.bytestringToString(this), searchString, position);
-  }
-  position = ecma262.ToIntegerOrInfinity(position);
-
-  let thisPtr: i32 = Porffor.IR.ptr(this);
-  const searchPtr: i32 = Porffor.IR.ptr(searchString);
-
-  const searchLen: i32 = searchString.length;
-
-  // todo/perf: make position oob handling optional (via pref or fast variant?)
-  const len: i32 = this.length;
-  if (position > 0) {
-    if (position > len) position = len;
-  } else position = 0;
-
-  // longer search than rest: negative end would saturate (i32) and scan all memory
-  if (searchLen > len) return -1;
-
-  const thisPtrEnd: i32 = thisPtr + len - searchLen;
-
-  thisPtr += position;
-
-  while (thisPtr <= thisPtrEnd) {
-    let match: boolean = true;
-    for (let i: i32 = 0; i < searchLen; i++) {
-      let chr: i32 = Porffor.IR.loadU8(thisPtr + i, 4);
-      let expected: i32 = Porffor.IR.loadU8(searchPtr + i, 4);
-
-      if (chr != expected) {
-        match = false;
-        break;
-      }
-    }
-
-    if (match) return thisPtr - Porffor.IR.ptr(this);
-
-    thisPtr++;
-  }
-
-  return -1;
+  if (Porffor.type(searchString) != Porffor.TYPES.bytestring) searchString = __Porffor_string_toLatin1(searchString);
+  position = __Porffor_string_clampPos(position, this.length);
+  if (searchString === undefined) return -1;
+  return __Porffor_bytestring_search(this, searchString, position);
 };
 
 
@@ -572,7 +553,8 @@ export const __String_prototype_lastIndexOf = function (this: string, searchStri
 export const __ByteString_prototype_lastIndexOf = function (this: bytestring, searchString: any, position: any = undefined) {
   searchString = ecma262.ToString(searchString);
   const pos: number = __Porffor_string_lastPos(position);
-  if (Porffor.type(searchString) != Porffor.TYPES.bytestring) return Porffor.callThis(__String_prototype_lastIndexOf, Porffor.bytestringToString(this), searchString, pos);
+  if (Porffor.type(searchString) != Porffor.TYPES.bytestring) searchString = __Porffor_string_toLatin1(searchString);
+  if (searchString === undefined) return -1;
 
   const len: i32 = this.length;
   const searchLen: i32 = searchString.length;
@@ -599,92 +581,15 @@ export const __ByteString_prototype_lastIndexOf = function (this: bytestring, se
 
 export const __String_prototype_includes = function (this: string, searchString: any, position: any = undefined) {
   searchString = __Porffor_string_searchArg(searchString);
-  position = __Porffor_string_clampPos(position, this.length);
-  if (Porffor.type(searchString) == Porffor.TYPES.bytestring) {
-    searchString = Porffor.bytestringToString(searchString);
-  }
-
-  let thisPtr: i32 = Porffor.IR.ptr(this);
-  const searchPtr: i32 = Porffor.IR.ptr(searchString);
-
-  const searchLenX2: i32 = searchString.length * 2;
-
-  // todo/perf: make position oob handling optional (via pref or fast variant?)
-  const len: i32 = this.length;
-  if (position > 0) {
-    if (position > len) position = len;
-  } else position = 0;
-
-  // longer search than rest: negative end would saturate (i32) and scan all memory
-  if (searchString.length > len) return false;
-
-  const thisPtrEnd: i32 = thisPtr + (len * 2) - searchLenX2;
-
-  thisPtr += position * 2;
-
-  while (thisPtr <= thisPtrEnd) {
-    let match: boolean = true;
-    for (let i: i32 = 0; i < searchLenX2; i += 2) {
-      let chr: i32 = Porffor.IR.loadU16(thisPtr + i, 4);
-      let expected: i32 = Porffor.IR.loadU16(searchPtr + i, 4);
-
-      if (chr != expected) {
-        match = false;
-        break;
-      }
-    }
-
-    if (match) return true;
-
-    thisPtr += 2;
-  }
-
-  return false;
+  return __Porffor_string_search(this, searchString, __Porffor_string_clampPos(position, this.length)) != -1;
 };
 
 export const __ByteString_prototype_includes = function (this: bytestring, searchString: any, position: any = undefined) {
   searchString = __Porffor_string_searchArg(searchString);
   position = __Porffor_string_clampPos(position, this.length);
-  if (Porffor.type(searchString) != Porffor.TYPES.bytestring) {
-    return Porffor.callThis(__String_prototype_includes, Porffor.bytestringToString(this), searchString, position);
-  }
-
-  let thisPtr: i32 = Porffor.IR.ptr(this);
-  const searchPtr: i32 = Porffor.IR.ptr(searchString);
-
-  const searchLen: i32 = searchString.length;
-
-  // todo/perf: make position oob handling optional (via pref or fast variant?)
-  const len: i32 = this.length;
-  if (position > 0) {
-    if (position > len) position = len;
-  } else position = 0;
-
-  // longer search than rest: negative end would saturate (i32) and scan all memory
-  if (searchLen > len) return false;
-
-  const thisPtrEnd: i32 = thisPtr + len - searchLen;
-
-  thisPtr += position;
-
-  while (thisPtr <= thisPtrEnd) {
-    let match: boolean = true;
-    for (let i: i32 = 0; i < searchLen; i++) {
-      let chr: i32 = Porffor.IR.loadU8(thisPtr + i, 4);
-      let expected: i32 = Porffor.IR.loadU8(searchPtr + i, 4);
-
-      if (chr != expected) {
-        match = false;
-        break;
-      }
-    }
-
-    if (match) return true;
-
-    thisPtr++;
-  }
-
-  return false;
+  if (Porffor.type(searchString) != Porffor.TYPES.bytestring) searchString = __Porffor_string_toLatin1(searchString);
+  if (searchString === undefined) return false;
+  return __Porffor_bytestring_search(this, searchString, position) != -1;
 };
 
 
@@ -1158,120 +1063,10 @@ export const __Porffor_string_indexOfLike = (str: any, searchString: any, positi
   return Porffor.callThis(__String_prototype_indexOf, str, searchString, position);
 };
 
-export const __Porffor_string_emptyLike = (str: any) => __Porffor_string_substringLike(str, 0, 0);
-
-export const __Porffor_string_getSubstitution = (str: any, match: any[], position: number, replacement: any) => {
-  replacement = ecma262.ToString(replacement);
-
-  let out: any = __Porffor_string_emptyLike(replacement);
-  let i: i32 = 0;
-  const len: i32 = replacement.length;
-
-  while (i < len) {
-    if (replacement.charCodeAt(i) != 36 || i + 1 >= len) {
-      out = __Porffor_strcat(out, __Porffor_string_substringLike(replacement, i, i + 1));
-      i++;
-      continue;
-    }
-
-    const next: i32 = replacement.charCodeAt(i + 1);
-    if (next == 36) {
-      out = __Porffor_strcat(out, __Porffor_string_substringLike(replacement, i, i + 1));
-      i += 2;
-      continue;
-    }
-
-    if (next == 38) {
-      const matchValue: any = match[0];
-      out = __Porffor_strcat(out, matchValue);
-      i += 2;
-      continue;
-    }
-
-    if (next == 96) {
-      out = __Porffor_strcat(out, __Porffor_string_substringLike(str, 0, position));
-      i += 2;
-      continue;
-    }
-
-    if (next == 39) {
-      const matchValue: any = match[0];
-      const matchLen: i32 = matchValue.length;
-      const thisLen: i32 = str.length;
-      out = __Porffor_strcat(out, __Porffor_string_substringLike(str, position + matchLen, thisLen));
-      i += 2;
-      continue;
-    }
-
-    if (next == 60) { // $<name>
-      const groups: any = match.groups;
-      if (groups !== undefined) {
-        let gt: i32 = -1;
-        for (let j: i32 = i + 2; j < len; j++) {
-          if (replacement.charCodeAt(j) == 62) { gt = j; break; }
-        }
-        if (gt != -1) {
-          const name: any = __Porffor_string_substringLike(replacement, i + 2, gt);
-          const capture: any = Porffor.object.get(groups, name);
-          if (capture !== undefined) out = __Porffor_strcat(out, ecma262.ToString(capture));
-          i = gt + 1;
-          continue;
-        }
-      }
-    }
-
-    if (next >= 48 && next <= 57) {
-      let captureIndex: i32 = next - 48;
-      let consumed: i32 = 2;
-
-      if (i + 2 < len) {
-        const nextNext: i32 = replacement.charCodeAt(i + 2);
-        if (captureIndex != 0 && nextNext >= 48 && nextNext <= 57) {
-          const twoDigit: i32 = captureIndex * 10 + nextNext - 48;
-          if (twoDigit < match.length) {
-            captureIndex = twoDigit;
-            consumed = 3;
-          }
-        }
-      }
-
-      if (captureIndex > 0 && captureIndex < match.length) {
-        const capture: any = match[captureIndex];
-        if (capture !== undefined) out = __Porffor_strcat(out, capture);
-        i += consumed;
-        continue;
-      }
-    }
-
-    out = __Porffor_strcat(out, __Porffor_string_substringLike(replacement, i, i + 1));
-    i++;
-  }
-
-  return out;
-};
-
-export const __Porffor_array_getI32 = (arr: any[], index: i32): any => {
-  return arr[index];
-};
-
-export const __Porffor_string_applyReplacer = (str: any, match: any[], position: number, replaceValue: any) => {
-  if (Porffor.type(replaceValue) == Porffor.TYPES.function) {
-    const len: i32 = match.length;
-    const m0: any = __Porffor_array_getI32(match, 0);
-    if (len <= 1) return ecma262.ToString(replaceValue(m0, position, str));
-    const m1: any = __Porffor_array_getI32(match, 1);
-    if (len == 2) return ecma262.ToString(replaceValue(m0, m1, position, str));
-    const m2: any = __Porffor_array_getI32(match, 2);
-    if (len == 3) return ecma262.ToString(replaceValue(m0, m1, m2, position, str));
-    const m3: any = __Porffor_array_getI32(match, 3);
-    if (len == 4) return ecma262.ToString(replaceValue(m0, m1, m2, m3, position, str));
-    const m4: any = __Porffor_array_getI32(match, 4);
-    if (len == 5) return ecma262.ToString(replaceValue(m0, m1, m2, m3, m4, position, str));
-
-    throw new RangeError('String.prototype.replace callback supports up to 4 capture groups');
-  }
-
-  return __Porffor_string_getSubstitution(str, match, position, replaceValue);
+export const __Porffor_string_replacement = (str: any, matched: any, position: number, replaceValue: any): any => {
+  if (Porffor.type(replaceValue) == Porffor.TYPES.function) return ecma262.ToString(replaceValue(matched, position, str));
+  if (!__Porffor_regex_flagIn(replaceValue, 36)) return replaceValue; // no $
+  return __Porffor_regex_getSubstitution(matched, str, position, Porffor.array.new(0), undefined, replaceValue);
 };
 
 export const __Porffor_string_replace = (str: any, searchValue: any, replaceValue: any) => {
@@ -1291,14 +1086,7 @@ export const __Porffor_string_replace = (str: any, searchValue: any, replaceValu
   const matchIndex: i32 = searchLen == 0 ? 0 : __Porffor_string_indexOfLike(str, searchValue, 0);
   if (matchIndex == -1) return str;
 
-  const match: any[] = Porffor.array.new(1);
-  match[0] = searchValue;
-  match.index = matchIndex;
-  match.input = str;
-
-  let out: any = __Porffor_string_emptyLike(str);
-  out = __Porffor_strcat(out, __Porffor_string_substringLike(str, 0, matchIndex));
-  out = __Porffor_strcat(out, __Porffor_string_applyReplacer(str, match, matchIndex, replaceValue));
+  const out: any = __Porffor_strcat(__Porffor_string_substringLike(str, 0, matchIndex), __Porffor_string_replacement(str, searchValue, matchIndex, replaceValue));
   return __Porffor_strcat(out, __Porffor_string_substringLike(str, matchIndex + searchLen, thisLen));
 };
 
@@ -1331,11 +1119,8 @@ export const __Porffor_string_replaceAll = (str: any, searchValue: any, replaceV
   searchValue = ecma262.ToString(searchValue);
   if (Porffor.type(replaceValue) != Porffor.TYPES.function) replaceValue = ecma262.ToString(replaceValue);
   const searchLen: i32 = searchValue.length;
-  const match: any[] = Porffor.array.new(1);
-  match[0] = searchValue;
-  match.input = str;
 
-  let out: any = __Porffor_string_emptyLike(str);
+  let out: any = '';
   let appendIndex: i32 = 0;
   let searchIndex: i32 = 0;
   let matched: boolean = false;
@@ -1345,9 +1130,8 @@ export const __Porffor_string_replaceAll = (str: any, searchValue: any, replaceV
     if (matchIndex == -1) break;
 
     matched = true;
-    match.index = matchIndex;
     out = __Porffor_strappend(out, __Porffor_string_substringLike(str, appendIndex, matchIndex));
-    out = __Porffor_strappend(out, __Porffor_string_applyReplacer(str, match, matchIndex, replaceValue));
+    out = __Porffor_strappend(out, __Porffor_string_replacement(str, searchValue, matchIndex, replaceValue));
 
     appendIndex = matchIndex + searchLen;
     if (searchLen == 0) {
@@ -1621,73 +1405,316 @@ export const __ByteString_prototype_split = function (this: bytestring, separato
 };
 
 
-// todo: unicode normalization
-export const __Porffor_string_normalizeForm = (form: any): void => {
-  if (Porffor.type(form) == Porffor.TYPES.undefined) return;
-  form = ecma262.ToString(form);
-  if (form != 'NFC' && form != 'NFD' && form != 'NFKC' && form != 'NFKD') throw new RangeError('Invalid normalization form');
+// decoded normalization data: page number per cp >> 8 (u8), pages of record indices (u16),
+// records (i32 mapping length << 10 | not composed back << 9 | compat << 8 | ccc, then its cps), hash of composed cps (i32)
+let __Porffor_string_normData: any = 0;
+let __Porffor_string_normPages: i32 = 0;
+let __Porffor_string_normRecords: i32 = 0;
+let __Porffor_string_normPairs: i32 = 0;
+let __Porffor_string_normPos: i32 = 0;
+
+export const __Porffor_string_normVarint = (): i32 => {
+  let v: i32 = 0;
+  let shift: i32 = 0;
+  while (true) {
+    const b: i32 = Porffor.IR.loadU8(__Porffor_string_normPos, 0);
+    __Porffor_string_normPos += 1;
+    v |= (b & 127) << shift;
+    if (b < 128) return v;
+    shift += 7;
+  }
 };
 
-export const __String_prototype_normalize = function (this: string, form: any = undefined) {
-  __Porffor_string_normalizeForm(form);
-  return this;
+export const __Porffor_string_normSetRecord = (cp: i32, index: i32): void => {
+  const data: i32 = Porffor.IR.ptr(__Porffor_string_normData);
+  let page: i32 = Porffor.IR.loadU8(data + (cp >> 8), 0);
+  if (page == 0) {
+    page = ++__Porffor_string_normPages;
+    Porffor.IR.storeU8(data + (cp >> 8), 0, page);
+  }
+  Porffor.IR.storeU16(data + 768 + page * 512 + (cp & 255) * 2, 0, index);
 };
-export const __ByteString_prototype_normalize = function (this: bytestring, form: any = undefined) {
-  __Porffor_string_normalizeForm(form);
-  return this;
+
+// address of cp's record, an empty one for most
+export const __Porffor_string_normRecord = (cp: i32): i32 => {
+  if (cp >= 0x30000) return __Porffor_string_normRecords;
+  const data: i32 = Porffor.IR.ptr(__Porffor_string_normData);
+  return __Porffor_string_normRecords + Porffor.IR.loadU16(data + 768 + Porffor.IR.loadU8(data + (cp >> 8), 0) * 512 + (cp & 255) * 2, 0) * 4;
 };
 
+export const __Porffor_string_normPair = (a: i32, b: i32): i32 => (a * 67 + b * 3) & 2047;
 
-export const __String_prototype_localeCompare = function (this: string, compareString: any) {
-  compareString = ecma262.ToString(compareString);
+// see compiler/gen/unicode.mjs for the encoding
+export const __Porffor_string_normInit = (): void => {
+  if (__Porffor_string_normData != 0) return;
+  __Porffor_string_normPos = Porffor.IR.ptr(__Porffor_regex_ucdNorm()) + 4;
+  const pagesSize: i32 = 768 + (__Porffor_string_normVarint() + 1) * 512;
+  const recordsSize: i32 = __Porffor_string_normVarint() * 4;
+  __Porffor_string_normData = __Porffor_regex_alloc(pagesSize + recordsSize + 2048 * 4);
+  const data: i32 = Porffor.IR.ptr(__Porffor_string_normData);
+  Porffor.IR.fill(data, 0, pagesSize + recordsSize + 2048 * 4);
+  __Porffor_string_normRecords = data + pagesSize;
+  __Porffor_string_normPairs = data + pagesSize + recordsSize;
 
-  const thisLen: i32 = this.length;
-  const compareLen: i32 = compareString.length;
-  const maxLen: i32 = thisLen > compareLen ? thisLen : compareLen;
-  const thisPtr: i32 = Porffor.IR.ptr(this);
-  const comparePtr: i32 = Porffor.IR.ptr(compareString);
-  const thisString: boolean = Porffor.type(this) == Porffor.TYPES.string;
-  const compareStringType: i32 = Porffor.type(compareString);
-  const compareStringString: boolean = compareStringType == Porffor.TYPES.string;
+  const column: i32 = Porffor.malloc(18 * 4);
+  Porffor.IR.fill(column, 0, 18 * 4);
+  let next: i32 = 1;
+  let cp: i32 = 0;
+  for (let runs: i32 = __Porffor_string_normVarint(); runs > 0; runs--) {
+    cp += __Porffor_string_normVarint();
+    const flags: i32 = __Porffor_string_normVarint();
+    const count: i32 = __Porffor_string_normVarint() + 1;
+    const len: i32 = (flags >> 2) + 1;
+    for (let i: i32 = 0; i < count; i++) {
+      __Porffor_string_normSetRecord(cp + i, next + i * (len + 1));
+      Porffor.IR.storeI32(__Porffor_string_normRecords + (next + i * (len + 1)) * 4, 0, len << 10 | (flags & 3) << 8);
+    }
 
-  for (let i: i32 = 0; i < maxLen; i++) {
-    const a: i32 = thisString ? Porffor.IR.loadU16(thisPtr + i * 2, 4) : Porffor.IR.loadU8(thisPtr + i, 4);
-    const b: i32 = compareStringString ? Porffor.IR.loadU16(comparePtr + i * 2, 4) : Porffor.IR.loadU8(comparePtr + i, 4);
+    for (let j: i32 = 0; j < len; j++) {
+      let x: i32 = Porffor.IR.loadI32(column + j * 4, 0);
+      let delta: i32 = 0;
+      let repeats: i32 = 0;
+      for (let i: i32 = 0; i < count; i++) {
+        if (repeats > 0) repeats--;
+          else {
+            delta = __Porffor_string_normVarint();
+            if (delta == 1) {
+              delta = __Porffor_string_normVarint();
+              repeats = __Porffor_string_normVarint() + 2;
+            } else if (delta > 0) delta--;
+          }
 
-    if (a > b) return 1;
-    if (b > a) return -1;
+        if (delta & 1) x -= (delta + 1) >> 1;
+          else x += delta >> 1;
+        Porffor.IR.storeI32(__Porffor_string_normRecords + (next + i * (len + 1) + j) * 4, 4, x);
+      }
+      Porffor.IR.storeI32(column + j * 4, 0, x);
+    }
+
+    if ((flags & 3) == 0) for (let i: i32 = 0; i < count; i++) {
+      const record: i32 = __Porffor_string_normRecord(cp + i);
+      let slot: i32 = __Porffor_string_normPair(Porffor.IR.loadI32(record, 4), Porffor.IR.loadI32(record, 8));
+      while (Porffor.IR.loadI32(__Porffor_string_normPairs + slot * 4, 0) != 0) slot = (slot + 1) & 2047;
+      Porffor.IR.storeI32(__Porffor_string_normPairs + slot * 4, 0, cp + i);
+    }
+
+    next += count * (len + 1);
+    cp += count;
   }
 
-  if (thisLen > compareLen) return 1;
-  if (compareLen > thisLen) return -1;
+  cp = 0;
+  for (let runs: i32 = __Porffor_string_normVarint(); runs > 0; runs--) {
+    cp += __Porffor_string_normVarint();
+    const end: i32 = cp + __Porffor_string_normVarint() + 1;
+    // starters here can follow in a composition
+    const ccc: i32 = Porffor.IR.loadU8(__Porffor_string_normPos, 0);
+    __Porffor_string_normPos += 1;
+    Porffor.IR.storeI32(__Porffor_string_normRecords + next * 4, 0, 0x200 | ccc);
+    for (; cp < end; cp++) __Porffor_string_normSetRecord(cp, next);
+    next++;
+  }
+};
 
+// buffer: count, capacity, then cp << 8 | ccc in canonical order, moves to grow
+export const __Porffor_string_normPush = (_buffer: i32, cp: i32, ccc: i32): i32 => {
+  let buffer: i32 = _buffer;
+  let i: i32 = Porffor.IR.loadI32(buffer, 0);
+  if (i == Porffor.IR.loadI32(buffer, 4)) {
+    buffer = Porffor.malloc(8 + i * 8);
+    Porffor.IR.copy(buffer, _buffer, 8 + i * 4);
+    Porffor.IR.storeI32(buffer, 4, i * 2);
+  }
+  Porffor.IR.storeI32(buffer, 0, i + 1);
+
+  if (ccc != 0) while (i > 0) {
+    const last: i32 = Porffor.IR.loadI32(buffer + i * 4, 4);
+    if ((last & 255) <= ccc) break;
+    Porffor.IR.storeI32(buffer + i * 4, 8, last);
+    i--;
+  }
+  Porffor.IR.storeI32(buffer + i * 4, 8, cp << 8 | ccc);
+  return buffer;
+};
+
+export const __Porffor_string_normDecompose = (_buffer: i32, cp: i32, compat: boolean): i32 => {
+  let buffer: i32 = _buffer;
+  if (Porffor.fastAnd(cp >= 0xAC00, cp <= 0xD7A3)) {
+    const s: i32 = cp - 0xAC00;
+    const t: i32 = s % 28;
+    buffer = __Porffor_string_normPush(buffer, 0x1100 + Math.floor(s / 588), 0);
+    buffer = __Porffor_string_normPush(buffer, 0x1161 + Math.floor((s % 588) / 28), 0);
+    if (t != 0) buffer = __Porffor_string_normPush(buffer, 0x11A7 + t, 0);
+    return buffer;
+  }
+
+  const record: i32 = __Porffor_string_normRecord(cp);
+  const flags: i32 = Porffor.IR.loadI32(record, 0);
+  const len: i32 = flags >> 10;
+  if (len == 0 || ((flags & 0x100) != 0 && !compat)) return __Porffor_string_normPush(buffer, cp, flags & 255);
+  for (let i: i32 = 0; i < len; i++) buffer = __Porffor_string_normDecompose(buffer, Porffor.IR.loadI32(record + i * 4, 4), compat);
+  return buffer;
+};
+
+// 0 if a and b do not compose
+export const __Porffor_string_normCompose = (a: i32, b: i32): i32 => {
+  if (Porffor.fastAnd(a >= 0x1100, a <= 0x1112, b >= 0x1161, b <= 0x1175)) return 0xAC00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28;
+  if (Porffor.fastAnd(a >= 0xAC00, a <= 0xD7A3, b >= 0x11A8, b <= 0x11C2)) return (a - 0xAC00) % 28 == 0 ? a + (b - 0x11A7) : 0;
+
+  let slot: i32 = __Porffor_string_normPair(a, b);
+  while (true) {
+    const cp: i32 = Porffor.IR.loadI32(__Porffor_string_normPairs + slot * 4, 0);
+    if (cp == 0) return 0;
+    const record: i32 = __Porffor_string_normRecord(cp);
+    if (Porffor.fastAnd(Porffor.IR.loadI32(record, 4) == a, Porffor.IR.loadI32(record, 8) == b)) return cp;
+    slot = (slot + 1) & 2047;
+  }
+};
+
+export const __Porffor_string_cpAt = (str: string, i: i32): i32 => {
+  const c: i32 = str.charCodeAt(i);
+  if (Porffor.fastAnd(c >= 0xD800, c <= 0xDBFF, i + 1 < str.length)) {
+    const lo: i32 = str.charCodeAt(i + 1);
+    if (Porffor.fastAnd(lo >= 0xDC00, lo <= 0xDFFF)) return 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+  }
+  return c;
+};
+
+// may miss some normalized strings
+export const __Porffor_string_isNormalized = (str: string, i: i32, compat: boolean, compose: boolean): boolean => {
+  const len: i32 = str.length;
+  for (; i < len; i++) {
+    const cp: i32 = __Porffor_string_cpAt(str, i);
+    if (cp > 0xFFFF) i++;
+    if (Porffor.fastAnd(!compose, cp >= 0xAC00, cp <= 0xD7A3)) return false;
+    let record: i32 = __Porffor_string_normRecord(cp);
+    let flags: i32 = Porffor.IR.loadI32(record, 0);
+    while (flags != 0) {
+      if (compat || !compose || (flags & 0x300) != 0) return false;
+      // composed, but its first part could follow in another composition
+      record = __Porffor_string_normRecord(Porffor.IR.loadI32(record, 4));
+      flags = Porffor.IR.loadI32(record, 0);
+    }
+  }
+  return true;
+};
+
+export const __Porffor_string_normalize = (_str: any, form: any): any => {
+  let compat: boolean = false;
+  let compose: boolean = true;
+  if (form !== undefined) {
+    form = ecma262.ToString(form);
+    compat = form == 'NFKC' || form == 'NFKD';
+    compose = form == 'NFC' || form == 'NFKC';
+    if (!compat && !compose && form != 'NFD') throw new RangeError('Invalid normalization form');
+  }
+
+  // the first char the form could change
+  let limit: i32 = 0xC0;
+  if (compat) limit = 0xA0;
+    else if (compose) limit = 0x300;
+
+  const len: i32 = _str.length;
+  let start: i32 = 0;
+  while (start < len && _str.charCodeAt(start) < limit) start++;
+  if (start == len) return _str;
+
+  __Porffor_string_normInit();
+  let str: string = _str;
+  if (Porffor.type(_str) == Porffor.TYPES.bytestring) str = Porffor.bytestringToString(_str);
+  if (__Porffor_string_isNormalized(str, start, compat, compose)) return _str;
+
+  let buffer: i32 = Porffor.malloc(8 + (len + 16) * 4);
+  Porffor.IR.storeI32(buffer, 0, 0);
+  Porffor.IR.storeI32(buffer, 4, len + 16);
+  for (let i: i32 = 0; i < len; i++) {
+    const cp: i32 = __Porffor_string_cpAt(str, i);
+    if (cp > 0xFFFF) i++;
+    if (cp < 0xA0) buffer = __Porffor_string_normPush(buffer, cp, 0);
+      else buffer = __Porffor_string_normDecompose(buffer, cp, compat);
+  }
+
+  let count: i32 = Porffor.IR.loadI32(buffer, 0);
+  if (compose) {
+    const all: i32 = count;
+    let starter: i32 = 0; // address of the last starter
+    let lastCcc: i32 = 0;
+    count = 0;
+    for (let i: i32 = 0; i < all; i++) {
+      const x: i32 = Porffor.IR.loadI32(buffer + i * 4, 8);
+      const ccc: i32 = x & 255;
+      // blocked by a mark of the same or a higher class in between
+      if (starter != 0 && (lastCcc == 0 || lastCcc < ccc)) {
+        const cp: i32 = __Porffor_string_normCompose(Porffor.IR.loadI32(starter, 8) >> 8, x >> 8);
+        if (cp != 0) {
+          Porffor.IR.storeI32(starter, 8, cp << 8);
+          continue;
+        }
+      }
+
+      Porffor.IR.storeI32(buffer + count * 4, 8, x);
+      if (ccc == 0) starter = buffer + count * 4;
+      lastCcc = ccc;
+      count++;
+    }
+  }
+
+  let units: i32 = count;
+  let bits: i32 = 0;
+  for (let i: i32 = 0; i < count; i++) {
+    const cp: i32 = Porffor.IR.loadI32(buffer + i * 4, 8) >> 8;
+    bits |= cp;
+    if (cp > 0xFFFF) units++;
+  }
+
+  if (bits < 0x100) {
+    const out: bytestring = Porffor.malloc(6 + units);
+    for (let i: i32 = 0; i < count; i++) Porffor.IR.storeU8(Porffor.IR.ptr(out) + i, 4, Porffor.IR.loadI32(buffer + i * 4, 8) >> 8);
+    out.length = units;
+    return out;
+  }
+
+  const out: string = Porffor.malloc(6 + units * 2);
+  let ptr: i32 = Porffor.IR.ptr(out);
+  for (let i: i32 = 0; i < count; i++) {
+    let cp: i32 = Porffor.IR.loadI32(buffer + i * 4, 8) >> 8;
+    if (cp > 0xFFFF) {
+      cp -= 0x10000;
+      Porffor.IR.storeU16(ptr, 4, 0xD800 + (cp >> 10));
+      ptr += 2;
+      cp = 0xDC00 + (cp & 0x3FF);
+    }
+    Porffor.IR.storeU16(ptr, 4, cp);
+    ptr += 2;
+  }
+  out.length = units;
+  return out;
+};
+
+// 22.1.3.15 String.prototype.normalize ([ form ])
+// https://tc39.es/ecma262/#sec-string.prototype.normalize
+export const __String_prototype_normalize = function (this: string, form: any = undefined) { return __Porffor_string_normalize(this, form); };
+export const __ByteString_prototype_normalize = function (this: bytestring, form: any = undefined) { return __Porffor_string_normalize(this, form); };
+
+
+// replaced by intl when the program names localeCompare
+export const __Porffor_string_compare = (a: any, b: any): i32 => {
+  const aLen: i32 = a.length;
+  const bLen: i32 = b.length;
+  const len: i32 = aLen < bLen ? aLen : bLen;
+  for (let i: i32 = 0; i < len; i++) {
+    const x: i32 = a.charCodeAt(i);
+    const y: i32 = b.charCodeAt(i);
+    if (x > y) return 1;
+    if (y > x) return -1;
+  }
+
+  if (aLen > bLen) return 1;
+  if (bLen > aLen) return -1;
   return 0;
 };
 
-export const __ByteString_prototype_localeCompare = function (this: bytestring, compareString: any) {
-  compareString = ecma262.ToString(compareString);
-
-  const thisLen: i32 = this.length;
-  const compareLen: i32 = compareString.length;
-  const maxLen: i32 = thisLen > compareLen ? thisLen : compareLen;
-  const thisPtr: i32 = Porffor.IR.ptr(this);
-  const comparePtr: i32 = Porffor.IR.ptr(compareString);
-  const compareStringType: i32 = Porffor.type(compareString);
-  const compareStringString: boolean = compareStringType == Porffor.TYPES.string;
-
-  for (let i: i32 = 0; i < maxLen; i++) {
-    const a: i32 = Porffor.IR.loadU8(thisPtr + i, 4);
-    const b: i32 = compareStringString ? Porffor.IR.loadU16(comparePtr + i * 2, 4) : Porffor.IR.loadU8(comparePtr + i, 4);
-
-    if (a > b) return 1;
-    if (b > a) return -1;
-  }
-
-  if (thisLen > compareLen) return 1;
-  if (compareLen > thisLen) return -1;
-
-  return 0;
-};
+export const __String_prototype_localeCompare = function (this: string, compareString: any) { return __Porffor_string_compare(this, ecma262.ToString(compareString)); };
+export const __ByteString_prototype_localeCompare = function (this: bytestring, compareString: any) { return __Porffor_string_compare(this, ecma262.ToString(compareString)); };
 
 
 export const __String_prototype_isWellFormed = function (this: string) {

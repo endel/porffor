@@ -1,5 +1,5 @@
 import {
-  K, T, FX, nKind, nType, nFx, isIrNode, N_A, N_B, N_C, resetIrCaches,
+  K, T, FX, nKind, nType, nFx, isIrNode, N_A, N_B, N_C, N_D, resetIrCaches,
   Const, JvConst, DataRef, Local, BoundedLocal, Global, Assign,
   Bin, Un, Select, Convert, CONVERT_SIGNED, StrJoin, CONVERT_RANGE_KNOWN, CONVERT_CHECKED,
   Box, JvType, JvNum, JvPtr, JvBits, JvIsNum, Eq, Add, Cmp, JvTruthy, JvFalsy, JvNullish,
@@ -18,7 +18,7 @@ import { patternNames } from './modules.js';
 import temporalPolyfillSource from './intl/temporal.js';
 import intlPolyfillSource from './intl/intl.js';
 import tzSource from './intl/tz.js';
-import desugarUsing from './using.js';
+import desugarUsing, { desugarTopLevelUsing } from './using.js';
 import { sawUsing } from './parser/index.js';
 import './prefs.js';
 
@@ -263,8 +263,11 @@ const reuseNamed = (scope, expr) => {
 const assign = (scope, target, value) => stmt(scope, Assign(target, value));
 
 const emitIf = (scope, cond, thenFn, elseFn = null) => {
+  inferBranchStart(scope);
   const then = collect(scope, thenFn);
+  if (elseFn) inferBranchElse(scope);
   const els = elseFn ? collect(scope, elseFn) : null;
+  inferBranchEnd(scope);
   stmt(scope, If(cond, then, els));
 };
 
@@ -816,7 +819,6 @@ const generate = (scope, decl, name = undefined, valueUnused = false) => {
       if (type.type === TYPES.bigint) return Box(numValue(value), Const(T.i32, TYPES.bigint));
       if (type.type != null && nType(value) !== T.jsval)
         return Box(type.type === TYPES.number ? numValue(value) : value, Const(T.i32, type.type));
-      if (type.type === TYPES.numberobject) return Box(numValue(value), Const(T.i32, type.type));
       if (type.type > 5) return Box(JvPtr(value), Const(T.i32, type.type));
       return value;
     }
@@ -1019,12 +1021,6 @@ const generateIdent = (scope, decl) => {
 const generateYield = (scope, decl) => {
   let arg = decl.argument ?? DEFAULT_VALUE;
 
-  if (!scope.generator) {
-    // todo: access upper-scoped generator. evaluate for effects, value undefined
-    exprStmt(scope, generate(scope, arg));
-    return valUndefined();
-  }
-
   if (decl.delegate) {
     const gen = !scope.async && knownType(scope, getNodeType(scope, arg)) === TYPES.__porffor_generator ? reuse(scope, generate(scope, arg)) : null;
     const rec = gen ? null : reuse(scope, builtinCall(scope, scope.async ? '__Porffor_iterator_getAsync' : '__Porffor_iterator_get', [ generate(scope, arg) ]));
@@ -1205,11 +1201,14 @@ const ropeMemberAppend = (scope, obj, key, hash, right, strict, set) => {
     cur = reuse(scope, builtinCall(scope, '__Porffor_object_getAppend', [ obj, key, keyHash, ic ]));
   }
   const r = reuse(scope, coerceValue(generate(scope, right), T.jsval));
+  return ropeMemberStore(scope, obj, key, keyHash, cur, r, getNodeType(scope, right), strict, set);
+};
+const ropeMemberStore = (scope, obj, key, keyHash, cur, r, rightType, strict, set) => {
   const t = JvType(cur);
   const value = tmp(scope, T.jsval);
   emitIf(scope, Bin('||', T.i32, Bin('==', T.i32, Bin('|', T.i32, t, Const(T.i32, 0b10000000)), Const(T.i32, TYPES.bytestring)), Bin('==', T.i32, t, Const(T.i32, TYPES.__porffor_rope))),
     () => assign(scope, value, builtinCall(scope, '__Porffor_rope_add', [ cur, r ])),
-    () => assign(scope, value, coerceValue(performOp(scope, '+', cur, r, null, getNodeType(scope, right)), T.jsval)));
+    () => assign(scope, value, coerceValue(performOp(scope, '+', cur, r, null, rightType), T.jsval)));
   const out = tmp(scope, T.jsval);
   emitIf(scope, Bin('==', T.i32, JvType(value), Const(T.i32, TYPES.__porffor_rope)),
     () => assign(scope, out, builtinCall(scope, '__Porffor_object_setAppend', [ obj, key, keyHash, value, Const(T.i32, strict ? 1 : 0) ])),
@@ -1284,7 +1283,11 @@ const nullish = (scope, node, type = null) => {
 
 // exact f64 integer arithmetic (< 2^53) wraps the same in u32: [ u32 value, magnitude bits ]
 const exactUint32 = d => {
-  if (nKind(d) === K.Convert && (nType(d[N_B]) === T.i32 || nType(d[N_B]) === T.u32)) return [ Convert(T.u32, d[N_B], 0), 32 ];
+  if (nKind(d) === K.Convert && (nType(d[N_B]) === T.i32 || nType(d[N_B]) === T.u32)) {
+    // a u32 load has an i32 type but stays unsigned in c
+    const v = nKind(d[N_B]) === K.Load && d[N_B][N_A] === 'u32' ? Load('i32', d[N_B][N_B], d[N_B][N_C], d[N_B][N_D]) : d[N_B];
+    return [ Convert(T.u32, v, 0), 32 ];
+  }
   if (nKind(d) === K.Convert && isWide(d[N_B])) return [ Convert(T.u32, d[N_B], 0), wideBits(d[N_B]) ];
   if (nKind(d) === K.Const && nType(d) === T.f64 && Number.isInteger(d[N_A]) && Math.abs(d[N_A]) < 2 ** 32) return [ Const(T.u32, d[N_A] >>> 0), Math.max(1, Math.ceil(Math.log2(Math.abs(d[N_A]) + 1))) ];
   if (nKind(d) !== K.Bin || nType(d) !== T.f64 || (d[N_A] !== '+' && d[N_A] !== '-' && d[N_A] !== '*')) return null;
@@ -1583,7 +1586,6 @@ const generateBinaryExp = (scope, decl) => {
   if (decl.operator === 'instanceof') {
     if (definedKeys.has('#hasInstance')) includeBuiltin(scope, '__Porffor_object_hasInstanceUsed');
 
-    // hack: check type for primitive objects
     const rightName = decl.right.name;
     if (rightName && !decl.right._resolvedVariable) {
       let checkType = TYPES[rightName.toLowerCase()];
@@ -1624,7 +1626,7 @@ const generateBinaryExp = (scope, decl) => {
   if (decl.operator === 'in') {
     // the builtin takes the object first, but the key is evaluated first
     const key = snapshot(scope, coerceValue(generate(scope, decl.left), T.jsval));
-    if (decl._forIn || globalThis.precompile) return builtinCall(scope, '__Porffor_object_in', [ generate(scope, decl.right), key ]);
+    if (globalThis.precompile) return builtinCall(scope, '__Porffor_object_in', [ generate(scope, decl.right), key ]);
     const obj = reuse(scope, coerceValue(generate(scope, decl.right), T.jsval));
     emitIf(scope, Un('!', T.i32, jvIsObject(obj, JvType(obj))), () => internalThrow(scope, 'TypeError', "Cannot use 'in' operator on a value that is not an object"));
     return builtinCall(scope, '__Porffor_object_in', [ obj, key ]);
@@ -1861,8 +1863,6 @@ const asmFunc = (name, func) => {
 
 const ownIterators = new Set([ '__Porffor_array_spread', '__Porffor_iterator_get', '__Porffor_iterator_owned', '__Array_from', 'Set', 'Map' ]);
 const includeBuiltin = (scope, builtin) => {
-  scope.includes ??= new Set();
-  scope.includes.add(builtin);
   // regexps can exist without a literal (RegExp()), generic gets on them need the lazy prototype
   if (builtinFuncs[builtin]?.returnType === TYPES.regexp || builtin === 'RegExp') {
     typeUsed(scope, TYPES.regexp);
@@ -1904,25 +1904,26 @@ const generateLogicExp = (scope, decl, valueUnused = false) => {
   const check = logicalChecks[decl.operator];
   mayLack(decl.left);
   const res = tmp(scope, T.jsval, coerceValue(generate(scope, decl.left), T.jsval));
-  // the right may not run
-  inferBranchStart(scope);
   emitIf(scope, check(scope, res, getNodeType(scope, decl.left)), () => {
     if (valueUnused) exprStmt(scope, generate(scope, decl.right, undefined, true));
       else assign(scope, res, coerceValue(generate(scope, decl.right), T.jsval));
   });
-  inferBranchEnd(scope);
   return res;
 };
 
 const getInferred = (scope, name, global = false) => {
   if (!global && scope.loopTypes?.has(name)) return scope.loopTypes.get(name);
-  const isConst = getVarMetadata(scope, name, global)?.kind === 'const';
+  const metadata = getVarMetadata(scope, name, global);
+  const isConst = metadata?.kind === 'const';
   if (global) {
-    if (name in globalInfer && (isConst || inferLoopPrev.length === 0)) return globalInfer[name];
+    // later writes can change it, builtins keep their initial type
+    const settled = metadata && (globalThis.precompile || !metadata.writes || (scope.topLevel && !metadata.foreignWrite) || (metadata.storageType === TYPES.number && globalInfer[name] === TYPES.number));
+    if (name in globalInfer && (isConst || (settled && inferLoopPrev.length === 0))) return globalInfer[name];
   } else if (scope.inferTree) {
     for (let i = scope.inferTree.length - 1; i >= 0; i--) {
       const x = scope.inferTree[i];
-      if (name in x) return x[name];
+      // todo/opt: do not just wipe the infer tree for loops
+      if (name in x) return isConst || i >= (scope.inferLoopStart ?? 0) ? x[name] : null;
     }
   }
 
@@ -1990,7 +1991,7 @@ const setType = (scope, name, type, noInfer = false) => {
 };
 
 // top-level `this` is undefined in modules, scripts get the global object even if strict
-const moduleThis = scope => scope.ast?.type === 'Program' && (Prefs.module || scope.ast._module);
+const moduleThis = scope => scope.ast?.type === 'Program' && !scope.ast._script && (Prefs.module || scope.ast._module);
 
 // the names an expression itself assigns, or null
 const writtenVars = node => {
@@ -2218,18 +2219,17 @@ const generateSequence = (scope, decl) => {
   return generate(scope, exprs[exprs.length - 1]);
 };
 
-const generateChain = (scope, decl) => {
-  const expression = decl.expression.type === 'CallExpression' && decl.expression.callee?.optional ?
-    { ...decl.expression, optional: true } :
-    decl.expression;
-
+const generateChain = (scope, decl, expr = x => generate(scope, x)) => {
   const label = fresh(scope);
   const res = tmp(scope, T.jsval);
   const prevLabel = scope.chainLabel, prevRes = scope.chainRes;
   scope.chainLabel = label;
   scope.chainRes = res;
 
-  const body = collect(scope, () => assign(scope, res, generate(scope, expression)));
+  // the rest may not run
+  inferBranchStart(scope);
+  const body = collect(scope, () => assign(scope, res, expr(decl.expression)));
+  inferBranchEnd(scope);
 
   scope.chainLabel = prevLabel;
   scope.chainRes = prevRes;
@@ -2241,13 +2241,6 @@ const generateChain = (scope, decl) => {
 const getObjProp = (obj, prop) => objectHack(memberNode(
   identNode(obj), identNode(prop), false, { optional: false }
 ));
-
-const setObjProp = (obj, prop, value) => objectHack({
-  type: 'AssignmentExpression',
-  operator: '=',
-  left: memberNode(identNode(obj), identNode(prop), false, { optional: false }),
-  right: value
-});
 
 const protoOwnerOf = name => name.slice(2, name.indexOf('_prototype'));
 const primitiveOwners = new Set([ 'String', 'ByteString', 'Number', 'Boolean', 'Symbol', 'BigInt', 'Object' ]);
@@ -2479,18 +2472,14 @@ const buildDirectArgs = (scope, decl, func, userArgs, newTargetVal, thisVal, env
   return out;
 };
 
-// runtime check: can this jsval hold a GC reference? (not undefined/number/boolean or their objects)
+// runtime check: can this jsval hold a GC reference? (not undefined/number/boolean)
 const canReferenceCheck = (scope, v) => {
   const t = reuse(scope, JvType(v));
   return Bin('&&', T.i32,
     Bin('&&', T.i32,
       Bin('!=', T.i32, t, Const(T.i32, TYPES.undefined)),
       Bin('!=', T.i32, t, Const(T.i32, TYPES.number))),
-    Bin('&&', T.i32,
-      Bin('!=', T.i32, t, Const(T.i32, TYPES.boolean)),
-      Bin('&&', T.i32,
-        Bin('!=', T.i32, t, Const(T.i32, TYPES.numberobject)),
-        Bin('!=', T.i32, t, Const(T.i32, TYPES.booleanobject)))));
+    Bin('!=', T.i32, t, Const(T.i32, TYPES.boolean)));
 };
 
 const generateIRIntrinsic = (scope, op, args) => {
@@ -2690,12 +2679,10 @@ const generateCall = (scope, decl, valueUnused = false) => {
     }
   }
 
-  const member = decl.callee.expression ?? decl.callee;
+  const member = decl.callee;
   if (!decl._new && !name && member.type === 'MemberExpression' && member.object.type !== 'Super' && member.property.type !== 'PrivateIdentifier') {
-    const prop = member.property;
-    const object = member.object;
-    protoName = prop?.name;
-    target = object;
+    protoName = member.computed ? null : member.property.name;
+    target = member.object;
   }
 
   // super.method(): the receiver is this, not the home object's prototype, so no builtin dispatch on it
@@ -2706,13 +2693,28 @@ const generateCall = (scope, decl, valueUnused = false) => {
     if (!globalThis.precompile && mayBeIterator(targetKnownType)) iteratorDemands.add(protoName);
     if (!decl._protoInternalCall && builtinProtoCands.length > 0) {
       const targetVal = generate(scope, target);
-      const targetTmp = reuseNamed(scope, targetVal);
+      const runs = decl.arguments.some(runsCode), spreads = decl.arguments.some(x => x.type === 'SpreadElement');
+      const targetTmp = reuseNamed(scope, runs && !unwrittenIn(target, decl.arguments[0].start, decl.arguments.at(-1).end) ? snapshot(scope, targetVal) : targetVal);
       const targetIdent = { type: 'Identifier', name: targetTmp[N_A] };
 
-      // don't duplicate function literals in typeSwitch
-      const args = decl.arguments.map(x => isFuncType(x?.type)
-        ? { type: 'Identifier', name: reuseNamed(scope, generate(scope, x))[N_A] }
-        : x);
+      let calleeMember = decl.callee.type === 'MemberExpression' ? decl.callee : null;
+      if (calleeMember?.optional) {
+        emitIf(scope, nullish(scope, targetTmp, targetKnownType), () => {
+          assign(scope, scope.chainRes, valUndefined());
+          stmt(scope, Break(scope.chainLabel));
+        });
+        calleeMember = { ...calleeMember, optional: false };
+      }
+
+      // look the method up before running the arguments, builtins cannot tell if it is replaced
+      if (decl.optional && (runs || spreads || globalThis.precompile) && targetKnownType == null && calleeMember) return generate(scope, { ...decl, callee: { ...calleeMember, object: targetIdent }, _protoInternalCall: true });
+
+      // don't duplicate arguments in typeSwitch
+      const once = targetKnownType == null && runs && !spreads;
+      if (calleeMember && targetKnownType == null && (spreads ? !decl._sharedDispatch : runs)) emitIf(scope, nullish(scope, targetTmp), () => internalThrow(scope, 'TypeError', propertyErrorMessage('read', 'null or undefined', calleeMember)));
+      const argIdent = (value, type) => ({ type: 'Identifier', name: reuseNamed(scope, value)[N_A], _type: type });
+      const args = once ? generateArgs(scope, decl.arguments).map((x, i) => argIdent(nType(x) === T.f64 ? x : coerceValue(x, T.jsval), getNodeType(scope, decl.arguments[i])))
+        : decl.arguments.map(x => isFuncType(x.type) ? argIdent(generate(scope, x), TYPES.function) : x);
 
       // charCodeAt of a byte string at a number index in range reads the byte inline
       const byteAt = protoName === 'charCodeAt' && args.length === 1 && args[0].type !== 'SpreadElement' && !decl.optional && !decl._sharedDispatch &&
@@ -2723,10 +2725,8 @@ const generateCall = (scope, decl, valueUnused = false) => {
       if (byteAt) args[0] = { type: 'Identifier', name: byteName[N_A] };
 
       // the target is already evaluated (targetTmp), so the generic call must not evaluate it again
-      const calleeMember = (decl.callee.expression ?? decl.callee).type === 'MemberExpression' ? (decl.callee.expression ?? decl.callee) : null;
       const fallbackCall = !calleeMember ? { ...decl, _protoInternalCall: true }
-        : decl.callee.type === 'MemberExpression' ? { ...decl, callee: { ...calleeMember, object: targetIdent }, arguments: args, _protoInternalCall: true }
-        : { ...decl, callee: { ...decl.callee, expression: { ...calleeMember, object: targetIdent } }, arguments: args, _protoInternalCall: true };
+        : { ...decl, callee: { ...calleeMember, object: targetIdent }, arguments: args, _protoInternalCall: true };
 
       const protoBC = {};
       let typedArrayCall;
@@ -2749,7 +2749,8 @@ const generateCall = (scope, decl, valueUnused = false) => {
           callee: { type: 'Identifier', name: x === '__Array_prototype_splice' && valueUnused && !globalThis.precompile && !process.env.PORF_NO_SPLICE_DROP && args.length === 2 && !args.some(a => a?.type === 'SpreadElement') && !decl.optional ? '__Porffor_array_spliceDrop' : x },
           arguments: args,
           _thisArg: targetIdent,
-          _protoInternalCall: true
+          _protoInternalCall: true,
+          _sharedDispatch: decl._sharedDispatch
         };
         // every receiver but a primitive can shadow its methods: by a subclass's or by one set on itself
         const shadowable = calleeMember && !globalThis.precompile && definedKeys.has(protoName);
@@ -2817,8 +2818,11 @@ const generateCall = (scope, decl, valueUnused = false) => {
 
       const dispatch = () => {
         // dispatch on an unknown receiver is shared per method and argument count
-        if (targetKnownType == null && calleeMember && !calleeMember.computed && !decl.optional && !inOptionalChain(calleeMember) && !decl._sharedDispatch && !globalThis.precompile &&
-          Object.keys(protoBC).length > 1 && !decl.arguments.some(x => x?.type === 'SpreadElement')) {
+        if (targetKnownType == null && calleeMember && !calleeMember.computed && !decl.optional && !decl._sharedDispatch && !globalThis.precompile && (spreads || Object.keys(protoBC).length > 1)) {
+          if (spreads) {
+            const func = sharedFunc(`((r, a) => r.${protoName}(...a))`);
+            return Call(func.index, [ targetTmp, generate(scope, { type: 'ArrayExpression', elements: args, _doNotMarkTypeUsed: true }) ], func.retType);
+          }
           const params = decl.arguments.map((_, i) => 'a' + i);
           const func = sharedFunc(`((${[ 'r', ...params ].join(', ')}) => r.${protoName}(${params.join(', ')}))`);
           // a plain object is none of the builtin owners (their types are their own), so its call is the generic one:
@@ -2854,8 +2858,9 @@ const generateCall = (scope, decl, valueUnused = false) => {
   }
 
   const hasSpread = decl.arguments.some(x => x?.type === 'SpreadElement');
-  // spread args go in one array, built once the callee is evaluated
-  const spreadArgs = () => hasSpread ? generate(scope, { type: 'ArrayExpression', elements: decl.arguments, _doNotMarkTypeUsed: true }) : null;
+  // spread args go in one array, built after the callee
+  const spreadArgs = () => !hasSpread ? null : decl._sharedDispatch ? generate(scope, decl.arguments[0].argument)
+    : generate(scope, { type: 'ArrayExpression', elements: decl.arguments, _doNotMarkTypeUsed: true });
   const userArgs = hasSpread ? [] : decl.arguments;
 
   // super(): construct with the parent, field initializers follow the marker
@@ -2957,7 +2962,7 @@ const generateCall = (scope, decl, valueUnused = false) => {
     // a late body is generated after everything else, so it can see every module's declarations
     if (func.ast?._lateBody) func.referenced = true;
       else func.generate?.();
-    if (func && !decl._new && !decl._insideIndirect) func.onlyNew = false;
+    if (!decl._new) func.onlyNew = false;
 
     coroTypeUsed(func);
 
@@ -2979,7 +2984,7 @@ const generateCall = (scope, decl, valueUnused = false) => {
       !func.params.some(p => p.name === '#allargs' || p.name === '#rest')) {
     if (func.ast?._lateBody) func.referenced = true;
       else func.generate?.();
-    if (!decl._insideIndirect) func.onlyNew = false;
+    func.onlyNew = false;
     coroTypeUsed(func);
     const src = reuseNamed(scope, generate(scope, decl.arguments[0].argument));
     const srcNode = () => identNode(src[N_A]);
@@ -3000,7 +3005,7 @@ const generateCall = (scope, decl, valueUnused = false) => {
   }
 
   let calleeVal, thisVal = null;
-  const callee = decl.callee.expression ?? decl.callee;
+  const callee = decl.callee;
   if (!decl._new && callee.type === 'MemberExpression' && callee.object.type === 'Super') {
     thisVal = reuse(scope, generate(scope, callee.object._this));
     calleeVal = generateSuperMember(scope, callee, thisVal);
@@ -3009,6 +3014,13 @@ const generateCall = (scope, decl, valueUnused = false) => {
     // a method's read: its cache is checked inline on the prototype too (see icProtoHit)
     callee._methodRead = true;
     calleeVal = generateMember(scope, callee, thisVal);
+  } else if (callee.type === 'ChainExpression' && callee.expression.type === 'MemberExpression') {
+    // (a?.b)() still calls with a as this
+    thisVal = tmp(scope, T.jsval);
+    calleeVal = generateChain(scope, callee, member => {
+      assign(scope, thisVal, coerceValue(generate(scope, member.object), T.jsval));
+      return generateMember(scope, member, thisVal);
+    });
   } else {
     calleeVal = generate(scope, decl.callee);
     if (!decl._new) thisVal = decl._thisArg ? reuse(scope, generate(scope, decl._thisArg)) : createThisArg(scope, decl);
@@ -3184,15 +3196,6 @@ const typeUsed = (scope, x) => {
   // no BigInt value can exist then, so its type switch cases are dead
   if (x == null || (x === TYPES.bigint && !mayHaveBigInt)) return;
   usedTypes.add(x);
-
-  scope.usedTypes ??= new Set();
-  scope.usedTypes.add(x);
-};
-
-// a?.b.c() short-circuits as a whole
-const inOptionalChain = node => {
-  for (; node && (node.type === 'MemberExpression' || node.type === 'CallExpression'); node = node.object ?? node.callee) if (node.optional) return true;
-  return false;
 };
 
 // one function for a dispatch many sites would otherwise inline, whose own body takes the inline path
@@ -3447,7 +3450,7 @@ const extractTypeAnnotation = (decl, unwrapPromise = false) => {
   if (unwrapPromise && a.type === 'TSTypeReference' && a.typeName?.name === 'Promise') a = a.typeParameters?.params?.[0];
   if (!a) return {};
 
-  let types = null, type = null, elementType = null, irType = null;
+  let types = null, type = null, irType = null;
   if (a.typeName) {
     type = a.typeName.name;
   }
@@ -3458,7 +3461,6 @@ const extractTypeAnnotation = (decl, unwrapPromise = false) => {
     if (type === 'void') type = 'undefined';
   } else if (a.type === 'TSArrayType') {
     type = 'array';
-    elementType = extractTypeAnnotation(a.elementType).type;
   } else if (a.type === 'TSUnionType') {
     types = [];
     for (const x of a.types) {
@@ -3481,7 +3483,7 @@ const extractTypeAnnotation = (decl, unwrapPromise = false) => {
   }
   if (!globalThis.precompile && type === TYPES.object) type = types = null;
 
-  return { type, types, elementType, irType };
+  return { type, types, irType };
 };
 
 const setLocalWithType = (scope, name, isGlobal, decl, tee = false, overrideType = undefined) => {
@@ -3635,9 +3637,24 @@ const generateVarDstr = (scope, kind, pattern, init, defaultValue, global) => {
   const topLevel = scope.topLevel;
   if (pattern.type === 'Identifier') {
     const name = pattern.name;
+    if (pattern._boxed) {
+      // the box exists before the initializer runs, closures in it snapshot the box too
+      generateVarDstr(scope, kind, { ...pattern, _boxed: false }, { type: 'ObjectExpression', properties: [] }, undefined, global);
+      const value = memberNode(pattern, identNode('v'));
+      const write = x => {
+        if (isFuncType(x.type)) setDefaultFuncName(x, name);
+        genStmt(scope, { type: 'AssignmentExpression', operator: '=', left: value, right: x });
+      };
+      if (init) write(init);
+      if (defaultValue) emitIf(scope, Bin('==', T.jsval, generate(scope, value), valUndefined()), () => write(defaultValue));
+      return valUndefined();
+    }
+
     // const p = list[i] in the loop counting i up: the elements ahead are asked for
     if (init?.type === 'MemberExpression' && init.computed && init.property.type === 'Identifier' && scope.inductions?.length > 0 &&
       scope.inductions[scope.inductions.length - 1] === init.property.name && prefetches()) init._prefetch = true;
+    // redeclarations share the last one's writes
+    const binding = pattern._variable?.node ?? pattern;
 
     if (init?.type === 'ClassExpression' && (init.decorators.length > 0 || init._inLoop)) setDefaultFuncName(init, name);
     else if (init && isFuncType(init.type)) {
@@ -3670,7 +3687,7 @@ const generateVarDstr = (scope, kind, pattern, init, defaultValue, global) => {
       // var/let function exprs need their binding value immediately (e.g. constructor .prototype reads), const stays lazy
       if (kind !== 'const' || hoistRead || hasClosureCaptures(func) || scope.closureOwnLocals?.[name]) {
         allocVar(scope, name, global);
-        setVarMetadata(scope, name, global, { kind });
+        setVarMetadata(scope, name, global, { kind, writes: binding._writes, foreignWrite: binding._foreignWrite });
         setLocalWithType(scope, name, global, materializeFunctionValue(scope, func), false, TYPES.function);
       }
 
@@ -3698,7 +3715,7 @@ const generateVarDstr = (scope, kind, pattern, init, defaultValue, global) => {
     const redecl = name in (global ? globals : scope.locals);
     allocVar(scope, name, global, typed?.irType ?? T.jsval);
 
-    const metadata = { kind };
+    const metadata = { kind, writes: binding._writes, foreignWrite: binding._foreignWrite };
     if (pattern._appended) metadata.appended = true;
     // read before any write it can observe undefined, so no raw slot
     if (pattern._storageType != null && !((pattern._uninitialized || kind === 'var') && pattern._storageHazardRef)) {
@@ -3706,14 +3723,6 @@ const generateVarDstr = (scope, kind, pattern, init, defaultValue, global) => {
       if (storageInt(pattern)) {
         metadata.storageInt = true;
         if (storageWide(pattern)) { metadata.storageWide = true; metadata.storageBits = storageBits(pattern); }
-      }
-    }
-    if (init?.type === 'ObjectExpression') {
-      metadata.ownProperties = new Set();
-      for (const prop of init.properties) {
-        if (prop.type === 'SpreadElement') continue;
-        const propName = prop.computed ? prop.key.value : (prop.key.name ?? prop.key.value);
-        if (propName != null) metadata.ownProperties.add(String(propName));
       }
     }
     if (redecl) {
@@ -3724,7 +3733,6 @@ const generateVarDstr = (scope, kind, pattern, init, defaultValue, global) => {
         delete oldMd.type;
         delete oldMd.types;
         delete oldMd.typeAnnotation;
-        delete oldMd.elementType;
         delete oldMd.storageType;
       }
       addVarMetadata(scope, name, global, { ...metadata, read: true });
@@ -3770,21 +3778,6 @@ const generateVarDstr = (scope, kind, pattern, init, defaultValue, global) => {
   if (pattern.type === 'ObjectPattern') {
     generatePatternDstr(scope, '#destructure', pattern, init, defaultValue,
       (target, value, def) => generateVarDstr(scope, kind, target, value, def, global));
-    return valUndefined();
-  }
-
-  if (pattern.type === 'MemberExpression') {
-    genStmt(scope, {
-      type: 'AssignmentExpression',
-      operator: '=',
-      left: pattern,
-      right: !defaultValue ? init : {
-        type: 'LogicalExpression',
-        operator: '??',
-        left: init,
-        right: defaultValue
-      }
-    });
     return valUndefined();
   }
 };
@@ -3869,21 +3862,10 @@ const generateVar = (scope, decl) => {
     const c = d.id.type === 'Identifier' ? classOf(d.init) : null;
     if (c) classThisSlots.set(d.id.name, getKnownThisSlots(c));
   }
-  const topLevel = scope.topLevel;
-  const global = decl._global ?? (topLevel || decl._bare);
+  const global = scope.topLevel;
 
   for (const x of decl.declarations) {
     const m = mark(scope);
-    if (x.id._boxed) {
-      // the box exists before the initializer runs, closures in it snapshot the box too
-      generateVarDstr(scope, decl.kind, x.id, { type: 'ObjectExpression', properties: [] }, undefined, global);
-      if (x.init) {
-        if (isFuncType(x.init.type)) setDefaultFuncName(x.init, x.id.name);
-        genStmt(scope, { type: 'AssignmentExpression', operator: '=', left: memberNode(x.id, { type: 'Identifier', name: 'v' }), right: x.init });
-      }
-      release(scope, m);
-      continue;
-    }
     // var initializers inside with statements assign through them
     generateVarDstr(scope, decl.kind, x.id, x.id._withs ? undefined : x.init, undefined, global);
     if (x.id._withs && x.init) genStmt(scope, { type: 'AssignmentExpression', operator: '=', left: x.id, right: x.init });
@@ -3973,10 +3955,15 @@ const bindMemberTarget = (scope, member, prefix, coerceKey = false) => {
     const keyName = prefix + 'key' + id;
     generateVarDstr(scope, 'const', keyName, member.property, undefined, false);
     property = identNode(keyName);
-    if (coerceKey) {
+    if (coerceKey && knownType(scope, getType(scope, keyName)) !== TYPES.number) {
       // a nullish base throws before its key is converted
       if (member.object.type !== 'Super') emitIf(scope, nullish(scope, generate(scope, identNode(objName)), knownType(scope, getType(scope, objName))), () => internalThrow(scope, 'TypeError', 'Cannot read properties of null or undefined'));
-      generateVarDstr(scope, 'const', keyName + 'p', { type: 'CallExpression', callee: identNode('__ecma262_ToPropertyKey'), arguments: [ property ] }, undefined, false);
+      generateVarDstr(scope, 'const', keyName + 'p', {
+        type: 'ConditionalExpression',
+        test: { type: 'BinaryExpression', operator: '===', left: { type: 'UnaryExpression', operator: 'typeof', prefix: true, argument: property }, right: { type: 'Literal', value: 'number' } },
+        consequent: property,
+        alternate: { type: 'CallExpression', callee: identNode('__ecma262_ToPropertyKey'), arguments: [ property ] }
+      }, undefined, false);
       property = identNode(keyName + 'p');
     }
   }
@@ -4061,6 +4048,48 @@ const generateArgs = (scope, args) => {
   let last = args.length - 1;
   while (last >= 0 && runsNoCode(scope, args[last])) last--;
   return args.map((a, i) => i < last && !unwrittenIn(a, args[i + 1].start, args[last].end) ? snapshot(scope, generate(scope, a)) : reuse(scope, generate(scope, a)));
+};
+
+// too big or stateful to repeat per type
+const CODE_NODES = new Set([ 'CallExpression', 'NewExpression', 'ImportExpression', 'TaggedTemplateExpression', 'AssignmentExpression', 'UpdateExpression', 'AwaitExpression', 'YieldExpression',
+  'FunctionExpression', 'ArrowFunctionExpression', 'ClassExpression' ]);
+const runsCode = node => findAny(node, n => CODE_NODES.has(n.type));
+
+// obj[key] op= right, with right generated once
+const generateSplitAssign = (scope, decl, op, object, property, objectKnown, propertyKnown) => {
+  const obj = tmp(scope, T.jsval, coerceValue(object, T.jsval)), key = tmp(scope, T.jsval, coerceValue(property, T.jsval));
+  if (propertyKnown !== TYPES.number) {
+    // a nullish base throws before its key is converted
+    emitIf(scope, nullish(scope, obj, objectKnown), () => internalThrow(scope, 'TypeError', 'Cannot read properties of null or undefined'));
+    emitIf(scope, Un('!', T.i32, JvIsNum(key)), () => assign(scope, key, builtinCall(scope, '__ecma262_ToPropertyKey', [ key ])));
+  }
+  const name = (value, type) => ({ type: 'Identifier', name: reuseNamed(scope, value)[N_A], _type: type });
+  const target = memberNode(name(obj, objectKnown), name(key, propertyKnown), true);
+
+  const cur = tmp(scope, T.jsval), res = tmp(scope, T.jsval);
+  const read = () => assign(scope, cur, coerceValue(generate(scope, target), T.jsval));
+  const write = value => generate(scope, { type: 'AssignmentExpression', operator: '=', left: target, right: name(value) });
+  const rightType = knownType(scope, getNodeType(scope, decl.right));
+  const right = () => reuse(scope, coerceValue(generate(scope, decl.right), T.jsval));
+
+  // only plain objects hold ropes
+  if (op === '+' && objectKnown == null && rightType !== TYPES.number) {
+    const isObject = Bin('==', T.i32, JvType(obj), Const(T.i32, TYPES.object));
+    const hash = tmp(scope, T.i32);
+    emitIf(scope, isObject, () => {
+      assign(scope, key, builtinCall(scope, '__ecma262_ToPropertyKey', [ key ]));
+      assign(scope, hash, builtinCall(scope, '__Porffor_object_hash', [ key ], T.i32));
+      assign(scope, cur, builtinCall(scope, '__Porffor_object_getAppend', [ obj, key, hash, Const(T.i32, 0) ]));
+    }, read);
+    const r = right();
+    emitIf(scope, isObject,
+      () => assign(scope, res, ropeMemberStore(scope, obj, key, hash, cur, r, rightType, scope.strict, value => builtinCall(scope, scope.strict ? '__Porffor_object_setStrict' : '__Porffor_object_set', [ obj, key, value ]))),
+      () => assign(scope, res, coerceValue(write(performOp(scope, op, cur, r, null, rightType)), T.jsval)));
+    return builtinCall(scope, '__Porffor_rope_flat', [ res ]);
+  }
+
+  read();
+  return write(performOp(scope, op, cur, right(), null, rightType));
 };
 
 const generateAssign = (scope, decl, valueUnused = false) => {
@@ -4223,25 +4252,24 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       return newVal;
     };
 
-    // of the types that keep a length in their first word, arrays alone let a program set it
-    if (known != null && (globalThis.precompile ? (known & TYPE_FLAGS.length) !== 0 : known === TYPES.array)) {
+    // only array lengths are writable, builtins write others directly
+    if (globalThis.precompile ? known != null && (known & TYPE_FLAGS.length) !== 0 : known === TYPES.array) {
       const v = storeLength(JvPtr(generate(scope, decl.left.object)), known === TYPES.array);
       return valueUnused ? valUndefined() : v;
     }
     if (known != null) return generate(scope, { ...decl, _internalAssign: true }, undefined, valueUnused);
 
-    const obj = reuse(scope, generate(scope, decl.left.object));
+    const obj = tmp(scope, T.jsval, coerceValue(generate(scope, decl.left.object), T.jsval));
+    decl = { ...decl, left: { ...decl.left, object: identNode(obj[N_A]) } };
+    if (runsCode(decl.right)) {
+      const value = op === '=' ? decl.right : { type: 'BinaryExpression', operator: op, left: decl.left, right: decl.right };
+      return generateAssign(scope, { ...decl, operator: '=', right: identNode(tmp(scope, T.jsval, coerceValue(generate(scope, value), T.jsval))[N_A]) }, valueUnused);
+    }
     const res = tmp(scope, T.jsval);
     const isArray = Bin('==', T.i32, JvType(obj), Const(T.i32, TYPES.array));
-    // each branch makes the right anew, neither with the types the other assigned
-    inferBranchStart(scope);
     emitIf(scope, globalThis.precompile ? Bin('!=', T.i32, Bin('&', T.i32, JvType(obj), Const(T.i32, TYPE_FLAGS.length)), Const(T.i32, 0)) : isArray,
       () => assign(scope, res, coerceValue(storeLength(JvPtr(obj), globalThis.precompile ? isArray : true), T.jsval)),
-      () => {
-        inferBranchElse(scope);
-        assign(scope, res, generate(scope, { ...decl, _internalAssign: true }));
-      });
-    inferBranchEnd(scope);
+      () => assign(scope, res, generate(scope, { ...decl, _internalAssign: true })));
     return valueUnused ? valUndefined() : res;
   }
 
@@ -4260,10 +4288,12 @@ const generateAssign = (scope, decl, valueUnused = false) => {
     if (object?.property?.name === 'prototype' && isFuncType(decl.right.type)) decl.right._doNotMarkFuncRef = true;
 
     const snapshotRef = v => nKind(v) === K.Local || nKind(v) === K.Global ? tmp(scope, nType(v), v) : reuse(scope, v);
-    const needSnapshot = op === '=' && decl.right.type !== 'Literal' && decl.right.type !== 'Identifier';
+    const needSnapshot = op === '=' ? decl.right.type !== 'Literal' && decl.right.type !== 'Identifier' : runsCode(decl.right);
     const obj = needSnapshot ? snapshotRef(generate(scope, object)) : reuse(scope, generate(scope, object));
     const key = generate(scope, property);
     const prop = reuseKey(scope, key) ?? (needSnapshot ? snapshotRef(key) : reuse(scope, key));
+    if (op !== '=' && decl.left.computed && (objectKnown == null || objectKnown === TYPES.array) && (propertyKnown == null || canFastComputedIndex) && runsCode(decl.right))
+      return generateSplitAssign(scope, decl, op, obj, prop, objectKnown, propertyKnown);
     const simpleValue = op === '=' ? reuse(scope, generate(scope, decl.right)) : null;
 
     const hash = ctHash(decl.left);
@@ -4311,7 +4341,8 @@ const generateAssign = (scope, decl, valueUnused = false) => {
       const arr = reuse(scope, JvPtr(obj));
       const { idx, valid } = denseArrayIndexKey(scope, prop);
       const res = tmp(scope, T.jsval);
-      emitIf(scope, valid, () => {
+      // a hole can have an inherited setter
+      emitIf(scope, decl._update && !globalThis.precompile ? Bin('&&', T.i32, valid, Call('porf_arr_has_own', [ arr, idx ], T.i32)) : valid, () => {
         let old = null;
         if (op !== '=' && globalThis.precompile) old = ArrGet(arr, idx);
         else if (op !== '=') {
@@ -4419,7 +4450,7 @@ const generateAssign = (scope, decl, valueUnused = false) => {
   }
 
   if (local === undefined) {
-    if (type === 'Identifier' && name === 'arguments' && !scope.arrow) {
+    if (name === 'arguments' && !scope.arrow) {
       allocVar(scope, name, false);
       setVarMetadata(scope, name, false, { kind: 'var' });
 
@@ -4429,14 +4460,6 @@ const generateAssign = (scope, decl, valueUnused = false) => {
 
     // only allow = for this, or if in strict mode always throw
     const assignable = isIdentAssignable(scope, name, op);
-    if (!assignable && type !== 'Identifier') return internalThrow(scope, 'ReferenceError', `${unhackName(name)} is not defined`);
-
-    if (type !== 'Identifier') {
-      const tmpName = '#rhs' + uniqId(scope);
-      generateVarDstr(scope, 'const', tmpName, decl.right, undefined, true);
-      generateVarDstr(scope, 'var', decl.left, identNode(tmpName), undefined, true);
-      return generate(scope, identNode(tmpName));
-    }
 
     if (name in builtinVars) {
       if (scope.strict) return internalThrow(scope, 'TypeError', `Cannot assign to non-writable global ${name}`);
@@ -4775,6 +4798,7 @@ const generateUpdate = (scope, decl, valueUnused = false) => {
 
   const assignNode = {
     type: 'AssignmentExpression',
+    _update: true,
     operator: '=',
     left: target,
     right: {
@@ -4817,22 +4841,17 @@ const inferBranchElse = scope => {
 const inferLoopPrev = [];
 const inferLoopAssigned = [];
 const inferLoopStart = scope => {
-  // todo/opt: do not just wipe the infer tree for loops
-  const prev = scope.inferTree ?? [ Object.create(null) ];
-  inferLoopPrev.push(prev);
+  scope.inferTree ??= [ Object.create(null) ];
+  inferLoopPrev.push(scope.inferLoopStart);
   inferLoopAssigned.push(new Set());
-  // but consts
-  const kept = Object.create(null);
-  for (const x of prev) for (const name in x) {
-    if (x[name] != null && getVarMetadata(scope, name, false)?.kind === 'const') kept[name] = x[name];
-      else delete kept[name];
-  }
-  scope.inferTree = [ kept ];
+  scope.inferLoopStart = scope.inferTree.length;
+  scope.inferTree.push(Object.create(null));
 };
 
 const inferLoopEnd = scope => {
   const assigned = inferLoopAssigned.pop();
-  scope.inferTree = inferLoopPrev.pop();
+  scope.inferLoopStart = inferLoopPrev.pop();
+  scope.inferTree.pop();
 
   for (const name of assigned) {
     for (const tree of scope.inferTree) {
@@ -4869,29 +4888,15 @@ const generateIf = (scope, decl) => {
 
     inferBranchStart(scope);
     const then = collect(scope, () => genStmt(scope, decl.consequent));
-    let els = [];
-    if (decl.alternate) {
-      inferBranchElse(scope);
-      els = collect(scope, () => genStmt(scope, decl.alternate));
-      inferBranchEnd(scope);
-    } else inferBranchEnd(scope);
+    if (decl.alternate) inferBranchElse(scope);
+    const els = decl.alternate ? collect(scope, () => genStmt(scope, decl.alternate)) : [];
+    inferBranchEnd(scope);
 
     stmt(scope, { __porfComptimeFlag: [ kind, kind === 'hasType' ? TYPES[value] : value, then, els ] });
     return valUndefined();
   }
 
-  const cond = condOf(scope, decl.test);
-
-  inferBranchStart(scope);
-  const then = collect(scope, () => genStmt(scope, decl.consequent));
-  let els = null;
-  if (decl.alternate) {
-    inferBranchElse(scope);
-    els = collect(scope, () => genStmt(scope, decl.alternate));
-    inferBranchEnd(scope);
-  } else inferBranchEnd(scope);
-
-  stmt(scope, If(cond, then, els));
+  emitIf(scope, condOf(scope, decl.test), () => genStmt(scope, decl.consequent), decl.alternate && (() => genStmt(scope, decl.alternate)));
   return valUndefined();
 };
 
@@ -4900,20 +4905,34 @@ const generateConditional = (scope, decl) => {
   const resType = getNodeType(scope, decl) === TYPES.number ? T.f64 : T.jsval;
   const res = tmp(scope, resType);
 
-  inferBranchStart(scope);
-  const then = collect(scope, () => assign(scope, res, coerceValue(generate(scope, decl.consequent), resType)));
-  inferBranchElse(scope);
-  const els = collect(scope, () => assign(scope, res, coerceValue(generate(scope, decl.alternate), resType)));
-  inferBranchEnd(scope);
-
-  stmt(scope, If(cond, then, els));
+  emitIf(scope, cond,
+    () => assign(scope, res, coerceValue(generate(scope, decl.consequent), resType)),
+    () => assign(scope, res, coerceValue(generate(scope, decl.alternate), resType)));
   return resType === T.f64 ? valNumber(res) : res;
+};
+
+// types from before a loop only hold in it while its writes keep them
+const inferLoopWrites = (scope, loop) => {
+  let changed;
+  do {
+    changed = false;
+    for (const [ node, value ] of loop._loopWrites ?? []) {
+      const name = node.name ?? node.id.name;
+      for (const tree of scope.topLevel ? [ ...scope.inferTree, globalInfer ] : scope.inferTree) {
+        if (tree[name] == null || (value && getNodeType(scope, value) === tree[name])) continue;
+        tree[name] = null;
+        changed = true;
+      }
+    }
+  } while (changed);
 };
 
 // L: the label a break goes to
 const genLoop = (scope, decl, type, L = fresh(scope)) => {
   if (type === 'for' && decl.init) genStmt(scope, decl.init);
 
+  scope.inferTree ??= [ Object.create(null) ];
+  inferLoopWrites(scope, decl);
   let cond = null;
   const condStmts = [];
   if (decl.test) {
@@ -4922,7 +4941,11 @@ const genLoop = (scope, decl, type, L = fresh(scope)) => {
     finally { scope.blockStack.pop(); }
   }
 
+  inferLoopWrites(scope, decl);
+  // may not run
+  scope.inferTree.push(Object.create(null));
   const updateStmts = type === 'for' && decl.update ? collect(scope, () => genStmt(scope, decl.update)) : [];
+  scope.inferTree.pop();
   // (its fast way comes back to before the test and before the update)
   const { way } = scope, head = way && BlockStmt([], freshRare(scope)), next = way && BlockStmt([], freshRare(scope));
   if (way) way.loops.set(decl.body, { head, next });
@@ -6108,7 +6131,7 @@ const fastWayOnce = (scope, decl, type, way, out, refused) => {
     if (ofs.has(node)) return ofs.get(node);
     const at = way.loops.get(node.body), { left } = node;
     let of = null;
-    if (at && !node.await && !node._forInObject && left.type === 'VariableDeclaration' && left.kind !== 'using' && !definedKeys.has('#arrayIterator')) {
+    if (at && !node.await && left.type === 'VariableDeclaration' && left.kind !== 'using' && !definedKeys.has('#arrayIterator')) {
       const r = { type: 'Identifier', name: '#r' + at.id, _taken: true, _slot: at.root, _from: node.right }, i = { type: 'Identifier', name: '#c' + at.id, _taken: true, _slot: at.counter };
       const member = (property, computed) => ({ type: 'MemberExpression', object: r, property, computed, optional: false });
       of = { at, r, i, test: { type: 'BinaryExpression', operator: '<', left: i, right: member({ type: 'Identifier', name: 'length' }, false) },
@@ -7333,7 +7356,7 @@ const genStretch = (scope, list) => {
 const genWay = (scope, decl, type) => {
   if (type === 'dowhile' || noWays(scope)) return null;
   if (find(decl, x => /^(Function|ArrowFunction|Class)|^Yield|^Await/.test(x.type)).length > 0 || makesGlobal(scope, { ...decl, init: null })) return null;
-  if (find(decl.body, x => x.type === 'MemberExpression').length < 4 || type === 'forof' && (decl.await || decl._forInObject || !decl.body)) return null;
+  if (find(decl.body, x => x.type === 'MemberExpression').length < 4 || type === 'forof' && (decl.await || !decl.body)) return null;
   if (decl.init) genStmt(scope, decl.init);
   const plain = { ...decl, init: null }, L = fresh(scope), way = scope.way = { marks: new Map(), loops: new Map(), runs: [] };
   let ordinary;
@@ -7402,6 +7425,7 @@ const genForOf = (scope, decl) => {
         assign(scope, order, Const(T.i32, 1));
         stmt(scope, Store('i32', pointer, 20, order));
       });
+      assign(scope, counter, Load('i32', pointer, 24));
     };
     if (rootKnown != null) begin();
       else emitIf(scope, setOrMap.map(t => Bin('==', T.i32, JvType(root), Const(T.i32, t))).reduce((a, b) => Bin('||', T.i32, a, b)), begin);
@@ -7555,14 +7579,9 @@ const genForOf = (scope, decl) => {
       : steps.map(([ types, next ]) => [ types, types === 'default' ? next : () => awaitValue(scope, next()) ]));
 
     setLocalWithType(scope, valName, false, nextVal);
-    const visit = () => {
-      generateLoopBinding(scope, decl.left, identNode(valName));
-      if (decl.body.type !== 'BlockStatement') wayMark(scope, decl.body);
-      genStmt(scope, decl.body);
-    };
-    // for-in skips keys deleted before they are visited; what it goes over may be a string, so no TypeError here
-    if (decl._forInObject) emitIf(scope, truthy(scope, generate(scope, { type: 'BinaryExpression', operator: 'in', left: identNode(valName), right: identNode(decl._forInObject), _forIn: true })), visit);
-      else visit();
+    generateLoopBinding(scope, decl.left, identNode(valName));
+    if (decl.body.type !== 'BlockStatement') wayMark(scope, decl.body);
+    genStmt(scope, decl.body);
   });
 
   inferLoopEnd(scope);
@@ -7579,77 +7598,83 @@ const genForOf = (scope, decl) => {
 };
 
 const generateForIn = (scope, decl) => {
-  const objName = tmp(scope, T.jsval)[N_A];
-  setLocalWithType(scope, objName, false, decl.right);
+  const obj = tmp(scope, T.jsval, coerceValue(generate(scope, decl.right), T.jsval));
 
   if (decl.left.type === 'Identifier' && !isIdentAssignable(scope, decl.left.name))
     return internalThrow(scope, 'ReferenceError', `${decl.left.name} is not defined`);
 
   const objKnown = knownType(scope, getNodeType(scope, decl.right));
-  // each generated loop takes the statement's labels
-  const labels = pendingLabels;
-  const keysLoop = (callee, arg) => {
-    pendingLabels = labels;
-    return { type: 'ForOfStatement', left: decl.left, body: decl.body, right: { type: 'CallExpression', callee: identNode(callee), arguments: [ arg ] } };
+  const mayBeObject = objKnown == null || objKnown === TYPES.object;
+  // shape is listed when walking a list of keys
+  const listed = Const(T.u32, 0x10000);
+  const objPtr = tmp(scope, T.u32), shape = tmp(scope, T.u32), pointer = tmp(scope, T.u32);
+  const keys = tmp(scope, T.jsval);
+  const counter = tmp(scope, T.i32), length = tmp(scope, T.i32);
+  const listKeys = () => {
+    assign(scope, shape, listed);
+    assign(scope, keys, builtinCall(scope, '__Porffor_object_forInKeys', [ obj ]));
+    assign(scope, length, LenGet(JvPtr(keys)));
   };
-  // for..of over the keys, own and inherited
-  const forInKeys = () => keysLoop('__Porffor_object_forInKeys', identNode(objName));
+  assign(scope, objPtr, Const(T.u32, 0));
+  if (mayBeObject) {
+    assign(scope, shape, Const(T.u32, 0));
+    emitIf(scope, Bin('==', T.i32, JvType(obj), Const(T.i32, TYPES.object)), () => {
+      assign(scope, objPtr, JvPtr(obj));
+      assign(scope, shape, Load('u16', objPtr, 6));
+    });
+    // inherited keys come after own ones, array index keys before others
+    emitIf(scope, Bin('||', T.i32, Bin('||', T.i32, Bin('==', T.u32, shape, Const(T.u32, 0)),
+      builtinCall(scope, '__Porffor_object_hasInheritedEnumerable', [ obj ], T.i32)),
+      builtinCall(scope, '__Porffor_object_shapeHasIndexKey', [ shape ], T.i32)), listKeys, () => {
+      assign(scope, length, Load('u16', objPtr, 0));
+      assign(scope, pointer, Bin('+', T.u32, builtinCall(scope, '__Porffor_object_shapeDescriptors', [ shape ], T.i32), Const(T.u32, 8)));
+    });
+  } else listKeys();
+  assign(scope, counter, Const(T.i32, 0));
+  const deletes = () => builtinCall(scope, '__Porffor_object_deleteCount', [], T.i32);
+  const startDeletes = globalThis.precompile ? null : reuse(scope, deletes());
 
-  return typeSwitch(scope, Local(objName, T.jsval), objKnown, {
-    [TYPES.object]: () => {
-      // a delete in the body shifts the entries the fast path walks
-      if (find(decl.body, n => n.operator === 'delete').length > 0) {
-        genStmt(scope, { ...forInKeys(), _forInObject: objName });
-        return valUndefined();
+  const L = fresh(scope), C = fresh(scope);
+  const d = { type: 'forin', brk: L, cont: C, contViaBreak: true };
+  consumePendingLabels(scope, d);
+  depth.push(d);
+  inferLoopStart(scope);
+
+  const key = tmp(scope, T.jsval);
+  const body = collect(scope, () => {
+    stmt(scope, BlockStmt(collect(scope, () => {
+      const listKey = () => assign(scope, key, ArrGet(JvPtr(keys), counter));
+      const shapeKey = () => {
+        emitIf(scope, Bin('||', T.i32, Bin('==', T.i32, Bin('&', T.i32, Load('u8', pointer, 8), Const(T.i32, 0b0100)), Const(T.i32, 0)), Bin('==', T.i32, Load('u8', pointer, 9), Const(T.i32, TYPES.symbol))),
+          () => stmt(scope, Break(C)));
+        assign(scope, key, Box(Load('u32', pointer, 4), Load('u8', pointer, 9)));
+      };
+      if (mayBeObject) emitIf(scope, Bin('==', T.u32, shape, listed), listKey, shapeKey);
+        else listKey();
+
+      // skip keys deleted since, builtins want the initial ones
+      if (!globalThis.precompile) {
+        let mayBeDeleted = Bin('||', T.i32, Bin('!=', T.i32, JvType(obj), Const(T.i32, TYPES.object)), Bin('!=', T.i32, deletes(), startDeletes));
+        if (mayBeObject) mayBeDeleted = Bin('&&', T.i32, Bin('!=', T.u32, Load('u16', objPtr, 6), shape), mayBeDeleted);
+        emitIf(scope, mayBeDeleted, () =>
+          emitIf(scope, JvFalsy(builtinCall(scope, '__Porffor_object_forInHas', [ obj, key ])), () => stmt(scope, Break(C))));
       }
 
-      // dictionaries and objects with inherited enumerable keys take the slow path, else the shape's keys
-      const objPtr = reuse(scope, JvPtr(Local(objName, T.jsval)));
-      const shape = reuse(scope, Load('u16', objPtr, 6));
-      // as do objects with array index keys
-      emitIf(scope, Bin('||', T.i32, Bin('||', T.i32, Bin('==', T.u32, shape, Const(T.u32, 0)),
-        truthy(scope, builtinCall(scope, '__Porffor_object_hasInheritedEnumerable', [ Local(objName, T.jsval) ], T.i32))),
-        builtinCall(scope, '__Porffor_object_shapeHasIndexKey', [ shape ], T.i32)), () => genStmt(scope, forInKeys()), () => {
-        pendingLabels = labels;
-        const counter = tmp(scope, T.i32);
-        const pointer = tmp(scope, T.u32);
-        const length = tmp(scope, T.i32);
-        assign(scope, counter, Const(T.i32, 0));
-        assign(scope, length, Load('u16', objPtr, 0));
-        assign(scope, pointer, Bin('+', T.u32, builtinCall(scope, '__Porffor_object_shapeDescriptors', [ shape ], T.i32), Const(T.u32, 8)));
-
-        const L = fresh(scope), C = fresh(scope);
-        const d = { type: 'forin', brk: L, cont: C, contViaBreak: true };
-        consumePendingLabels(scope, d);
-        depth.push(d);
-        inferLoopStart(scope);
-
-        const tmpName = tmp(scope, T.jsval)[N_A];
-        const body = collect(scope, () => {
-          stmt(scope, BlockStmt(collect(scope, () => {
-            setLocalWithType(scope, tmpName, false, Box(Load('u32', pointer, 4), Load('u8', pointer, 9)));
-            generateLoopBinding(scope, decl.left, identNode(tmpName));
-            const outerSlot = scope.forInSlot;
-            const key = decl.left.type === 'VariableDeclaration' ? decl.left.declarations[0].id : decl.left;
-            if (decl.right.type === 'Identifier' && key.type === 'Identifier') scope.forInSlot = { obj: decl.right.name, key: key.name, objPtr, shape, counter, pointer };
-            emitIf(scope, Bin('&&', T.i32, Bin('!=', T.i32, Bin('&', T.i32, Load('u8', pointer, 8), Const(T.i32, 0b0100)), Const(T.i32, 0)), Bin('!=', T.i32, Load('u8', pointer, 9), Const(T.i32, TYPES.symbol))),
-              () => genStmt(scope, decl.body));
-            scope.forInSlot = outerSlot;
-          }), C));
-          assign(scope, counter, Bin('+', T.i32, counter, Const(T.i32, 1)));
-          assign(scope, pointer, Bin('+', T.u32, pointer, Const(T.u32, 12)));
-        });
-
-        inferLoopEnd(scope);
-        depth.pop();
-        stmt(scope, Loop(Bin('!=', T.i32, counter, length), null, body, L));
-      });
-      return valUndefined();
-    },
-
-    // wrap as for..of Object.keys(obj ?? 0)
-    default: () => generate(scope, keysLoop('__Object_keys', { type: 'LogicalExpression', left: identNode(objName), operator: '??', right: { type: 'Literal', value: 0 } }))
+      generateLoopBinding(scope, decl.left, identNode(key[N_A]));
+      const outerSlot = scope.forInSlot;
+      const left = decl.left.type === 'VariableDeclaration' ? decl.left.declarations[0].id : decl.left;
+      if (mayBeObject && decl.right.type === 'Identifier' && left.type === 'Identifier') scope.forInSlot = { obj: decl.right.name, key: left, objPtr, shape, counter, pointer };
+      genStmt(scope, decl.body);
+      scope.forInSlot = outerSlot;
+    }), C));
+    assign(scope, counter, Bin('+', T.i32, counter, Const(T.i32, 1)));
+    if (mayBeObject) assign(scope, pointer, Bin('+', T.u32, pointer, Const(T.u32, 12)));
   });
+
+  inferLoopEnd(scope);
+  depth.pop();
+  stmt(scope, Loop(Bin('!=', T.i32, counter, length), null, body, L));
+  return valUndefined();
 };
 
 const generateSwitch = (scope, decl) => {
@@ -7727,10 +7752,12 @@ const generateSwitch = (scope, decl) => {
     });
     stmt(scope, Break(labels[N - 1 - cases.findIndex(x => x.test == null)]));
   }) : collect(scope, () => {
+    inferBranchStart(scope);
     for (let i = 0; i < N; i++) {
       if (cases[i].test) emitIf(scope, JvTruthy(generate(scope, { type: 'BinaryExpression', operator: '===', left: { type: 'Identifier', name: discName }, right: cases[i].test })),
         () => stmt(scope, Break(labels[N - 1 - i])));
     }
+    inferBranchEnd(scope);
     // default is taken last, wherever it is
     stmt(scope, Break(labels[N - 1 - cases.findIndex(x => x.test == null)]));
   });
@@ -8006,6 +8033,26 @@ const staticArraySeg = (scope, items) => {
   return dataSeg(unitOf(scope), null, seg);
 };
 
+// c compilers are quadratic on huge functions, split top-level code past this
+const INIT_SIZE = 32;
+const isData = node => node?.type === 'Literal' || (node?.type === 'UnaryExpression' && isData(node.argument)) || (node?.type === 'ArrayExpression' && node.elements.every(isData)) ||
+  (node?.type === 'ObjectExpression' && node.properties.every(x => !x.computed && isData(x.value)));
+// whether a literal's items only use globals, or for huge ones in functions, are all literals
+const splitsLiteral = (scope, items) => !scope.inEval && !globalThis.precompile && (scope.topLevel && !scope.loops ?
+  items.length > INIT_SIZE && !scope.overrideThis && !findAny(items, n => n.type === 'Identifier' && (n.name in scope.locals || n._closureFunc?.type === 'Program')) :
+  items.length > 1024 && items.every(x => isData(x?.type === 'Property' ? x.value : x)));
+// the first items stay in the literal, spread adds the rest
+const generateSplitLiteral = (scope, decl, key, spread) => {
+  const items = decl[key];
+  const literal = reuse(scope, generate(scope, { ...decl, [key]: items.slice(0, INIT_SIZE) }));
+  for (let i = INIT_SIZE; i < items.length; i += INIT_SIZE) {
+    const part = { type: 'CallExpression', callee: identNode(spread), arguments: [ identNode('#literal'), { type: decl.type, [key]: items.slice(i, i + INIT_SIZE) } ] };
+    const func = generateInit(scope, [ { type: 'ExpressionStatement', expression: part } ], scope.unit, scope.strict, scope.namedFuncBindings, [ identNode('#literal') ]);
+    stmt(scope, Call(func.index, [ literal ], T.none));
+  }
+  return literal;
+};
+
 const generateArray = (scope, decl, name = '$undeclared', staticAlloc = false) => {
   const elements = decl.elements;
   if (!globalThis.precompile && !staticAlloc && !decl._staticAlloc && elements.length > 0) {
@@ -8020,6 +8067,7 @@ const generateArray = (scope, decl, name = '$undeclared', staticAlloc = false) =
     typeUsed(scope, TYPES.array);
     return builtinCall(scope, '__Porffor_array_ofSpread', [ generate(scope, elements[0].argument) ]);
   }
+  if (splitsLiteral(scope, elements) && elements.every(x => x && x.type !== 'SpreadElement') && !definedKeys.has('#arrayIterator')) return generateSplitLiteral(scope, decl, 'elements', '__Porffor_array_spread');
   const length = elements.length;
   const capacity = Math.max(length, 2);
 
@@ -8314,17 +8362,21 @@ const newSite = scope => {
 const sitedNew = scope => !globalThis.precompile && !runsOnce(scope) && process.env.PORF_NO_NEW_SITES == null;
 
 const generateObject = (scope, decl) => {
+  if (splitsLiteral(scope, decl.properties) && !decl._home?._refs && decl.properties.every(x => x.kind === 'init' && !x.computed && x.key.name !== '__proto__' && x.key.value !== '__proto__'))
+    return generateSplitLiteral(scope, decl, 'properties', '__Porffor_object_spread');
+
   // static keys are stored as values (inline, the capacity covers them) and their shape cached per site
   // values first: stores right after the allocation take no barrier
   let obj;
   const vals = [], keys = new Set();
-  let slot = 0;
+  // a shape per key is not worth it for big literals
+  let slot = decl.properties.length > 1024 ? -1 : 0;
   const put = (i, val) => {
     stmt(scope, Store('f64', JvPtr(obj), 16 + 8 + i * 8 + ((i >> 3) << 3), JvNum(val)));
     stmt(scope, Store('u8', JvPtr(obj), 16 + i + ((i >> 3) << 6), JvType(val)));
   };
   const alloc = () => {
-    const room = Const(T.i32, Math.max(decl.properties.length, 2));
+    const room = Const(T.i32, slot < 0 ? 2 : Math.max(decl.properties.length, 2));
     obj = reuse(scope, sitedNew(scope) ? builtinCall(scope, '__Porffor_object_newAt', [ room, newSite(scope) ])
       : builtinCall(scope, '__Porffor_object_new', [ room ]));
     for (let i = 0; i < vals.length; i++) put(i, vals[i]);
@@ -8899,7 +8951,7 @@ const resolveMemberDemands = scope => {
   }
 };
 
-let icSites;
+let icSites, templateSites;
 
 // the literal x.k reads when x is a const object literal never written or escaping
 const constMember = decl => {
@@ -8924,7 +8976,7 @@ const generateMember = (scope, decl, objValue = null) => {
   // obj[key] in a for..in over obj reads the loop's slot while obj keeps the shape the loop walks
   const slot = scope.forInSlot;
   if (slot && !objValue && decl.computed && !decl.optional && decl.object.type === 'Identifier' && decl.property.type === 'Identifier' &&
-    decl.object.name === slot.obj && decl.property.name === slot.key) {
+    decl.object.name === slot.obj && decl.property.name === slot.key.name) {
     const obj = reuse(scope, generate(scope, decl.object)), key = reuse(scope, generate(scope, decl.property));
     if (nType(obj) === T.jsval && nType(key) === T.jsval) {
       const and = (...xs) => xs.reduce((a, b) => Bin('&&', T.i32, a, b));
@@ -8933,8 +8985,10 @@ const generateMember = (scope, decl, objValue = null) => {
         Bin('==', T.i32, JvType(obj), Const(T.i32, TYPES.object)),
         Bin('==', T.u32, JvPtr(obj), slot.objPtr),
         Bin('==', T.u32, Load('u16', slot.objPtr, 6), slot.shape),
-        Bin('==', T.u32, JvPtr(key), Load('u32', slot.pointer, 4)),
-        Bin('==', T.i32, JvType(key), Load('u8', slot.pointer, 9)),
+        ...(decl.property._resolvedVariable?.node === slot.key && decl.property._resolvedVariable.kind !== 'var' && !slot.key._writes ? [] : [
+          Bin('==', T.u32, JvPtr(key), Load('u32', slot.pointer, 4)),
+          Bin('==', T.i32, JvType(key), Load('u8', slot.pointer, 9))
+        ]),
         Bin('==', T.i32, Bin('&', T.i32, Load('u8', slot.pointer, 8), Const(T.i32, 0b0001)), Const(T.i32, 0))),
         () => assign(scope, out, builtinCall(scope, '__Porffor_object_slotValue', [ obj, slot.counter ], T.jsval)),
         () => {
@@ -9633,21 +9687,22 @@ const generateTaggedTemplate = (scope, decl) => {
     return valUndefined();
   }
 
-  const strings = reuseNamed(scope, generate(scope, {
-    type: 'ArrayExpression',
-    elements: quasis.map(x => ({ type: 'Literal', value: x.value.cooked }))
-  }));
-
-  const tmpIdent = { type: 'Identifier', name: strings[N_A], _type: TYPES.array };
-  exprStmt(scope, generate(scope, setObjProp(tmpIdent, 'raw', {
-    type: 'ArrayExpression',
-    elements: quasis.map(x => ({ type: 'Literal', value: x.value.raw }))
-  })));
+  // one frozen strings array per site
+  const unit = unitOf(scope);
+  const name = decl.quasi._site ??= allocVar(scope, `#template_${unit}_${templateSites[unit] = (templateSites[unit] ?? 0) + 1}`, true);
+  const site = Global(name, T.jsval);
+  emitIf(scope, Bin('==', T.i32, JvType(site), Const(T.i32, TYPES.undefined)), () => {
+    const array = values => reuse(scope, generate(scope, { type: 'ArrayExpression', elements: values.map(x => x == null ? DEFAULT_VALUE : { type: 'Literal', value: x }) }));
+    const strings = array(quasis.map(x => x.value.cooked)), raw = array(quasis.map(x => x.value.raw));
+    exprStmt(scope, builtinCall(scope, '__Object_freeze', [ raw ]));
+    exprStmt(scope, builtinCall(scope, '__Porffor_object_define', [ strings, makeString(scope, 'raw'), raw, Const(T.i32, 0) ]));
+    assign(scope, site, builtinCall(scope, '__Object_freeze', [ strings ]));
+  });
 
   return generate(scope, {
     type: 'CallExpression',
     callee: decl.tag,
-    arguments: [ tmpIdent, ...expressions ]
+    arguments: [ { type: 'Identifier', name, _type: TYPES.array }, ...expressions ]
   });
 };
 
@@ -10102,16 +10157,7 @@ const objectHack = node => {
   return node;
 };
 
-const funcByIndex = idx => {
-  if (idx == null) return null;
-
-  if (funcsByIndex[idx]) return funcsByIndex[idx];
-
-  const func = funcs[idx];
-  if (func && func.index === idx) return func;
-
-  return funcs.find(x => x.index === idx);
-};
+const funcByIndex = idx => idx == null ? null : funcsByIndex[idx];
 const funcByName = name => funcByIndex(funcIndex[name]);
 // a closure is only callable from within its defining function
 const globalFuncByName = (scope, name) => {
@@ -10187,6 +10233,13 @@ const flatLocals = locals => {
   return out;
 };
 
+const MAX_GENERATE_DEPTH = 32;
+let generateDepth = 0, deferredFuncs = [];
+const generateDeferred = () => {
+  for (const func of deferredFuncs) func.generate?.();
+  deferredFuncs = [];
+};
+
 const generateFunc = (scope, decl, forceNoExpr = false) => {
   doNotMarkFuncRef = false;
 
@@ -10214,7 +10267,7 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
     index: currentFuncIndex++,
     arrow,
     topLevel,
-    isModule: !!decl._module,
+    isModule: !!decl._module && decl._unit != null,
     constr: !directCallOnly && !arrow && !decl.generator && !decl.async && !decl._method && !decl._builtinShadow,
     method: !arrow && (decl._method || decl._builtinShadow || decl.generator || decl.async),
     async: decl.async,
@@ -10225,6 +10278,7 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
     ast: decl,
     unit: decl._unit ?? decl._hoistedUnit ?? scope.unit,
     parentFunc: scope.name ? scope : null,
+    namedFuncBindings: decl._bindings ?? null,
     selfAware: !!decl._selfAware,
     directCallOnly,
     inEval: decl._evalBody ? '#completion' : null,
@@ -10250,7 +10304,14 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
     returnType: topLevel ? TYPES.undefined : undefined,
 
     generate() {
-      if (func.body) return func.body;
+      if (func.body) return;
+      // past this depth functions wait for generateDeferred instead of recursing
+      if (generateDepth === MAX_GENERATE_DEPTH) return void deferredFuncs.push(func);
+      generateDepth++;
+      try { func.generateBody(); } finally { generateDepth--; }
+    },
+
+    generateBody() {
       initBuilder(func);
       for (const p of func.params) func.locals[p.name] = { type: p.type, metadata: { param: true } };
 
@@ -10293,8 +10354,6 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
       // module units' classes too, so earlier units can reach them
       if (body.type === 'BlockStatement') for (const x of body.body) if (x.type === 'ClassDeclaration' && x._refs && !x._classFunc) declareClass(func, x);
 
-      func.identFailEarly = true;
-
       if (hasClosureOwnEnv(func)) {
         const count = closureLayout(func).count;
         const parent = reuse(func, func.closureAware ? valOf(Local('#env', T.ptr), TYPES.__porffor_closureenv) : valUndefined());
@@ -10334,7 +10393,10 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
           const guard = () => internalThrow(func, 'TypeError', `${prettyName} expects 'this' to be a ${TYPE_NAMES[t]}`);
           emitIf(func, Bin('!=', T.i32, JvType(thisRef()), Const(T.i32, t)),
             t === TYPES.number || t === TYPES.boolean
-              ? () => emitIf(func, Bin('!=', T.i32, JvType(thisRef()), Const(T.i32, primObjAlias[t])), guard)
+              ? () => {
+                emitIf(func, Bin('!=', T.i32, JvType(thisRef()), Const(T.i32, primObjAlias[t])), guard);
+                assign(func, thisRef(), Load('jsval', JvPtr(thisRef()), 0));
+              }
               : t === TYPES.function
                 ? () => emitIf(func, Bin('!=', T.i32, JvType(thisRef()), Const(T.i32, TYPES.proxy)), guard)
                 : guard);
@@ -10377,14 +10439,12 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
         if (hasClosureOwnEnv(func) && func.closureOwnLocals?.[argName]) mirrorToClosureEnv(func, argName);
       }
 
-      func.identFailEarly = false;
-
       if (func.coroInit) exprStmt(func, Yield(valUndefined()));
 
       if (decl._baseClassFieldInit) stmt(func, CLASS_FIELD_INIT_MARKER);
 
       const plan = !moduleInits && !globalThis.precompile && typeFeedback ? feedbackPlan(func, decl, body) : null;
-      if (moduleInits) generateModules(func, body.body);
+      if (moduleInits || (decl.type === 'Program' && !decl._module && !globalThis.precompile && body.body.length > INIT_SIZE)) generateModules(func, body.body);
       else if (plan) {
         // the fast copy first, ending in its own return; the generic one after it, entered only from a failed check.
         // What the fast copy learnt of its locals' types is put back to what it was, for the generic one to learn
@@ -10417,10 +10477,8 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
           func.locals = flatLocals(func.locals);
           func.tmpPool = func.tmpBusy = func.tmpCount = func.blockStack = func.hoists = null;
         }
-        func.generate = null;
+        func.generate = func.generateBody = null;
       }
-
-      return func.body;
     }
   };
   decl._porfforFunc = func;
@@ -10543,24 +10601,42 @@ const generateFunc = (scope, decl, forceNoExpr = false) => {
   return [ func, out ];
 };
 
-// each module's top level becomes an init function in its unit, unitless statements stay in #main
+const generateInit = (scope, body, unit, strict, bindings, params = []) => generateFunc(scope, {
+  type: 'Program', id: { name: unit == null ? '#main_part' : `#mod_${unit}` }, _module: true, _script: unit == null && !Prefs.module, _unit: unit, strict, _bindings: bindings, params,
+  _capturedVars: scope.ast._capturedVars, _capturedThis: scope.ast._capturedThis, _variables: scope.ast._variables,
+  body: { type: 'BlockStatement', body }
+})[0];
+
+// each module's top level becomes init functions, short unitless code stays in #main
 const generateModules = (scope, body) => {
   let unit = null, group = [];
   const flush = () => {
-    if (group.length === 0) return;
-    const [ func ] = generateFunc(scope, {
-      type: 'Program', id: { name: `#mod_${unit}` }, _module: true, _unit: unit, strict: scope.strict,
-      _capturedVars: scope.ast._capturedVars, _capturedThis: scope.ast._capturedThis, _variables: scope.ast._variables,
-      body: { type: 'BlockStatement', body: group }
-    });
-    exprStmt(scope, Call(func.index, [], T.none));
+    if (unit == null && group.length <= INIT_SIZE) {
+      for (const x of group) genStmt(scope, x);
+      group = [];
+      return;
+    }
+
+    let parts = [ group ];
+    if (group.length > INIT_SIZE) {
+      const funcs = group.filter(x => x.type === 'FunctionDeclaration'), rest = group.filter(x => x.type !== 'FunctionDeclaration');
+      parts = [ funcs.concat(rest.splice(0, INIT_SIZE)) ];
+      while (rest.length > 0) parts.push(rest.splice(0, INIT_SIZE));
+    }
+
+    const strict = scope.strict || group[0].directive === 'use strict';
+    // later parts call functions the first declares
+    const bindings = unit == null ? scope.namedFuncBindings ??= Object.create(null) : Object.create(null);
+    for (const part of parts) stmt(scope, Call(generateInit(scope, part, unit, strict, bindings).index, [], T.none));
     group = [];
   };
   for (let i = 0; i < body.length; i++) {
     const x = body[i];
     if (!globalThis.precompile) body[i] = null;
-    if (x._unit == null) { flush(); genStmt(scope, x); continue; }
-    if (x._unit !== unit) { flush(); unit = x._unit; }
+    if (x._unit != unit) {
+      flush();
+      unit = x._unit;
+    }
     group.push(x);
   }
   flush();
@@ -10746,9 +10822,8 @@ const staticDirectArgType = node => {
     const l = staticDirectArgType(node.left), r = staticDirectArgType(node.right);
     if (l === TYPES.bigint || r === TYPES.bigint)
       return l === TYPES.bigint && r === TYPES.bigint ? TYPES.bigint : null;
-    // arithmetic other than + with a number on one side gives a number: the other side is converted to one, and a
-    // BigInt there throws
-    if (node.operator !== '+') return l === TYPES.number || r === TYPES.number ? TYPES.number : null;
+    // mixing with a BigInt throws
+    if (node.operator !== '+') return !mayHaveBigInt || l === TYPES.number || r === TYPES.number ? TYPES.number : null;
     return l === TYPES.number && r === TYPES.number ? TYPES.number : null;
   }
   if (node.type === 'UpdateExpression') {
@@ -10762,7 +10837,7 @@ const staticDirectArgType = node => {
     if (node.operator !== '+=') {
       if (l === TYPES.bigint || r === TYPES.bigint)
         return l === TYPES.bigint && r === TYPES.bigint ? TYPES.bigint : null;
-      return l === TYPES.number && r === TYPES.number ? TYPES.number : null;
+      return !mayHaveBigInt || l === TYPES.number || r === TYPES.number ? TYPES.number : null;
     }
     return l === TYPES.number && r === TYPES.number ? TYPES.number : null;
   }
@@ -10776,6 +10851,9 @@ const staticDirectArgType = node => {
   if (node.type === 'ObjectExpression') return TYPES.object;
   return null;
 };
+
+const directArgType = (call, i) => call.arguments.slice(0, i + 1).some(x => x.type === 'SpreadElement') ? null :
+  i < call.arguments.length ? staticDirectArgType(call.arguments[i]) : TYPES.undefined;
 
 const inferDirectCallParamTypes = root => {
   const infos = new Map();
@@ -10795,10 +10873,7 @@ const inferDirectCallParamTypes = root => {
         let inferred = null;
         let valid = calls.length > 0;
         for (const call of calls) {
-          let spread = false;
-          for (let j = 0; j <= i; j++) if (call.arguments[j]?.type === 'SpreadElement') spread = true;
-          const arg = call.arguments[i];
-          const type = spread ? null : arg == null ? TYPES.undefined : staticDirectArgType(arg);
+          const type = directArgType(call, i);
           if (type == null || (inferred != null && inferred !== type)) { valid = false; break; }
           inferred = type;
         }
@@ -10882,6 +10957,7 @@ export default (program, opts = {}) => {
   icSites = Object.create(null);
   onceSites = new Map();
   newSites = Object.create(null);
+  templateSites = Object.create(null);
   sharedFuncs = new Map();
   newProtoSites = 0;
   usedTypes = new Set([ TYPES.undefined, TYPES.number, TYPES.boolean, TYPES.function ]);
@@ -10993,6 +11069,7 @@ export default (program, opts = {}) => {
   namesFloat32 = !globalThis.precompile && find(program, x => x.type === 'Identifier' && x.name === 'Float32Array').length > 0;
   namesFloat64 = !globalThis.precompile && find(program, x => x.type === 'Identifier' && x.name === 'Float64Array').length > 0;
   if (Prefs.closures) program = semantic(program);
+  if (sawUsing()) program.body = desugarTopLevelUsing(program.body);
   takenFrom(globalThis.precompile || process.env.PORF_NO_NUMBER_RUNS ? null : program, methodFuncs, builtinMethodName);
   // module classes are declared before their unit runs, their hidden bindings with them
   for (const x of program.body) if (x._unit != null && x._home && x.type === 'ClassDeclaration') {
@@ -11082,6 +11159,7 @@ export default (program, opts = {}) => {
   }
 
   for (const f of funcs.slice()) if (f.referenced || f.export) f.generate?.();
+  generateDeferred();
 
   for (let pass = 0; pass < 64; pass++) {
     const beforeFinalizers = irFinalizerCount;
@@ -11095,6 +11173,7 @@ export default (program, opts = {}) => {
     }
     irFinalizers.length = w;
     for (const f of funcs.slice()) if (f.referenced || f.export) f.generate?.();
+    generateDeferred();
 
     if (irFinalizerCount === beforeFinalizers && funcs.length === beforeFuncs && usedTypes.size === beforeTypes &&
       // a body generated in this pass may have been the first to reference a function before it in the list
@@ -11175,7 +11254,7 @@ export default (program, opts = {}) => {
   globals = funcs = funcsByIndex = userFuncByName = internalFuncByName = funcIndex = funcNameCollisions = depth = null;
   data = dataUnits = dataKeys = dataCache = null;
   rawHead = linkLibs = builtinGlobalInits = includedBuiltinGlobalInits = usedTypes = globalInfer = topLevelFunc = null;
-  sharedFuncs = suspendAt = memberDemands = globalDemands = iteratorDemands = icSites = scriptVariables = null;
+  sharedFuncs = suspendAt = memberDemands = globalDemands = iteratorDemands = icSites = templateSites = scriptVariables = null;
   methodFuncs = newSites = onceSites = unitFuncCounts = null;
   takenFrom(null, null, null);
   irFinalizers = irLateFinalizers = null;

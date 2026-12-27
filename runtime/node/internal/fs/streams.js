@@ -1,5 +1,6 @@
 import { Buffer } from '../../buffer.js';
-import { Readable, Writable, finished } from '../../stream.js';
+import { Readable, finished } from '../../stream.js';
+import { Writable } from '../streams/writable.js';
 import { nextTick } from '../loop.js';
 import { errOutOfRange } from '../errors.js';
 import * as binding from './binding.js';
@@ -135,6 +136,10 @@ WriteStream.prototype._write = function (data, encoding, cb) {
     if (this.destroyed) this.emit(kIoDone, err);
   });
   writeFrom(0);
+};
+
+WriteStream.prototype._writev = function (chunks, cb) {
+  WriteStream.prototype._write.call(this, Buffer.concat(chunks.map(x => x.chunk)), undefined, cb);
 };
 
 WriteStream.prototype.close = function (cb) {

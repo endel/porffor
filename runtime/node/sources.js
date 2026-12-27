@@ -20,6 +20,7 @@ import http from './http.js' with { type: 'text' };
 import http2 from './http2.js' with { type: 'text' };
 import https from './https.js' with { type: 'text' };
 import inspector from './inspector.js' with { type: 'text' };
+import internalAtomics from './internal/atomics.js' with { type: 'text' };
 import internalBlob from './internal/blob.js' with { type: 'text' };
 import internalBlocklist from './internal/blocklist.js' with { type: 'text' };
 import internalBytes from './internal/bytes.js' with { type: 'text' };
@@ -30,9 +31,11 @@ import internalDotenv from './internal/dotenv.js' with { type: 'text' };
 import internalEncoding from './internal/encoding.js' with { type: 'text' };
 import internalErrors from './internal/errors.js' with { type: 'text' };
 import internalEventTarget from './internal/event_target.js' with { type: 'text' };
+import internalFinalization from './internal/finalization.js' with { type: 'text' };
 import internalFetch from './internal/fetch.js' with { type: 'text' };
 import internalFetchClient from './internal/fetch-client.js' with { type: 'text' };
 import internalFsBinding from './internal/fs/binding.js' with { type: 'text' };
+import internalFsDir from './internal/fs/dir.js' with { type: 'text' };
 import internalFsStreams from './internal/fs/streams.js' with { type: 'text' };
 import internalFsUtils from './internal/fs/utils.js' with { type: 'text' };
 import internalFsWatchers from './internal/fs/watchers.js' with { type: 'text' };
@@ -47,8 +50,10 @@ import internalIpcChild from './internal/ipc-child.js' with { type: 'text' };
 import internalLoop from './internal/loop.js' with { type: 'text' };
 import internalReadlineCallbacks from './internal/readline/callbacks.js' with { type: 'text' };
 import internalServe from './internal/serve.js' with { type: 'text' };
+import internalSignals from './internal/signals.js' with { type: 'text' };
 import internalStatus from './internal/status.js' with { type: 'text' };
 import internalStdin from './internal/stdin.js' with { type: 'text' };
+import internalStdio from './internal/stdio.js' with { type: 'text' };
 import internalStreamsCompose from './internal/streams/compose.js' with { type: 'text' };
 import internalStreamsDestroy from './internal/streams/destroy.js' with { type: 'text' };
 import internalStreamsDuplex from './internal/streams/duplex.js' with { type: 'text' };
@@ -60,6 +65,7 @@ import internalStreamsReadable from './internal/streams/readable.js' with { type
 import internalStreamsTransform from './internal/streams/transform.js' with { type: 'text' };
 import internalStreamsUtils from './internal/streams/utils.js' with { type: 'text' };
 import internalStreamsWritable from './internal/streams/writable.js' with { type: 'text' };
+import internalTerminal from './internal/terminal.js' with { type: 'text' };
 import internalUndici from './internal/undici.js' with { type: 'text' };
 import internalUv from './internal/uv.js' with { type: 'text' };
 import internalUws from './internal/uws.js' with { type: 'text' };
@@ -125,6 +131,7 @@ export default {
   [root + 'http2.js']: http2,
   [root + 'https.js']: https,
   [root + 'inspector.js']: inspector,
+  [root + 'internal/atomics.js']: internalAtomics,
   [root + 'internal/blob.js']: internalBlob,
   [root + 'internal/blocklist.js']: internalBlocklist,
   [root + 'internal/bytes.js']: internalBytes,
@@ -135,9 +142,11 @@ export default {
   [root + 'internal/encoding.js']: internalEncoding,
   [root + 'internal/errors.js']: internalErrors,
   [root + 'internal/event_target.js']: internalEventTarget,
+  [root + 'internal/finalization.js']: internalFinalization,
   [root + 'internal/fetch.js']: internalFetch,
   [root + 'internal/fetch-client.js']: internalFetchClient,
   [root + 'internal/fs/binding.js']: internalFsBinding,
+  [root + 'internal/fs/dir.js']: internalFsDir,
   [root + 'internal/fs/streams.js']: internalFsStreams,
   [root + 'internal/fs/utils.js']: internalFsUtils,
   [root + 'internal/fs/watchers.js']: internalFsWatchers,
@@ -152,8 +161,10 @@ export default {
   [root + 'internal/loop.js']: internalLoop,
   [root + 'internal/readline/callbacks.js']: internalReadlineCallbacks,
   [root + 'internal/serve.js']: internalServe,
+  [root + 'internal/signals.js']: internalSignals,
   [root + 'internal/status.js']: internalStatus,
   [root + 'internal/stdin.js']: internalStdin,
+  [root + 'internal/stdio.js']: internalStdio,
   [root + 'internal/streams/compose.js']: internalStreamsCompose,
   [root + 'internal/streams/destroy.js']: internalStreamsDestroy,
   [root + 'internal/streams/duplex.js']: internalStreamsDuplex,
@@ -165,6 +176,7 @@ export default {
   [root + 'internal/streams/transform.js']: internalStreamsTransform,
   [root + 'internal/streams/utils.js']: internalStreamsUtils,
   [root + 'internal/streams/writable.js']: internalStreamsWritable,
+  [root + 'internal/terminal.js']: internalTerminal,
   [root + 'internal/undici.js']: internalUndici,
   [root + 'internal/uv.js']: internalUv,
   [root + 'internal/uws.js']: internalUws,
@@ -208,7 +220,7 @@ export default {
   [root + 'zlib.js']: zlib
 };
 
-// free globals that pull in a runtime module: name -> [ module, export, enumerable ]
+// free globals (.x is any member x) linking a module: [ module, export, enumerable ]
 export const globals = {
   process: [ 'process', 'default' ],
   Buffer: [ 'buffer', 'Buffer' ],
@@ -249,6 +261,8 @@ export const globals = {
   PerformanceEntry: [ 'perf_hooks', 'PerformanceEntry' ],
   PerformanceMark: [ 'perf_hooks', 'PerformanceMark' ],
   PerformanceMeasure: [ 'perf_hooks', 'PerformanceMeasure' ],
+  'Atomics.waitAsync': [ 'internal/atomics' ],
+  FinalizationRegistry: [ 'internal/finalization' ],
   'Error.captureStackTrace': [ 'internal/web', 'captureStackTrace' ],
   ReadableStream: [ 'internal/webstreams/readablestream', 'ReadableStream' ],
   ReadableStreamDefaultReader: [ 'internal/webstreams/readablestream', 'ReadableStreamDefaultReader' ],
@@ -267,5 +281,5 @@ export const globals = {
   'process.channel': [ 'internal/ipc-child', 'channel' ],
   'process.connected': [ 'internal/ipc-child', 'connected' ],
   'process.disconnect': [ 'internal/ipc-child', 'disconnect' ],
-  'process.stdin': [ 'internal/stdin', 'stdin' ]
+  '.stdin': [ 'internal/stdin' ]
 };

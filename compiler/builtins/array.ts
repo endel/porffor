@@ -430,7 +430,7 @@ export const __Porffor_array_truncate = (arr: any[], newLen: number): number => 
   let finalLen: number = newLen;
   const u: any = __Porffor_object_underlyingIfAny(arr);
   if (u != null) {
-    for (let n: i32 = Porffor.IR.loadU16(u, 0) - 1; n >= 0; n--) {
+    for (let n: i32 = __Porffor_object_size(u) - 1; n >= 0; n--) {
       const key: any = __Porffor_object_slotKey(u, n);
       if (Porffor.type(key) == Porffor.TYPES.symbol) continue;
 
@@ -438,7 +438,7 @@ export const __Porffor_array_truncate = (arr: any[], newLen: number): number => 
       if (index >= finalLen) if ((__Porffor_object_slotFlags(u, n) & 0b0010) == 0) finalLen = index + 1;
     }
 
-    for (let n: i32 = Porffor.IR.loadU16(u, 0) - 1; n >= 0; n--) {
+    for (let n: i32 = __Porffor_object_size(u) - 1; n >= 0; n--) {
       const key: any = __Porffor_object_slotKey(u, n);
       if (Porffor.type(key) == Porffor.TYPES.symbol) continue;
 
@@ -813,7 +813,7 @@ export const __Porffor_array_fastMutable = (arr: any[]): boolean => {
   if (u == null) return true;
   if (Porffor.object.isInextensible(u)) return false;
 
-  const size: i32 = Porffor.IR.loadU16(u, 0);
+  const size: i32 = __Porffor_object_size(u);
   for (let n: i32 = 0; n < size; n++) {
     const key: any = __Porffor_object_slotKey(u, n);
     if (Porffor.type(key) == Porffor.TYPES.symbol) continue;
@@ -834,6 +834,7 @@ export const __Porffor_array_dense = (arr: any[], start: i32, end: i32): boolean
 };
 
 export const __Porffor_array_fastMove = (arr: any[], start: i32, end: i32): boolean => {
+  if (end > Porffor.IR.loadI32(arr, 8)) return false; // length past capacity
   if (__Porffor_array_holeEmpty(arr)) return true;
   return Porffor.fastAnd(__Porffor_array_fastMutable(arr), __Porffor_array_dense(arr, start, end));
 };

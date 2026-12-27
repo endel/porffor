@@ -37,14 +37,14 @@ const BIN_PREC = {
 // inlining these has little perf benefit and significantly increases binary size
 const NEVER_INLINE = new Set([
   '__Porffor_object_get_icSlow', '__Porffor_object_get_icMiss', '__Porffor_object_set_icMiss', '__Porffor_object_get_withHash', '__Porffor_array_holeGet', '__Porffor_array_undefinedGet',
-  '__ecma262_ToNumeric', '__RegExp_prototype_exec'
+  '__ecma262_ToNumeric', '__RegExp_prototype_exec', '#main_part'
 ]);
 
 // hot property lookup helpers: inlined into the generic get/set paths
 const ALWAYS_INLINE = new Set([
   '__Porffor_object_lookup', '__Porffor_object_lookupEntry', '__Porffor_object_hash', '__Porffor_object_hashAvalanche', '__Porffor_object_underlyingPtr',
   '__Porffor_object_find', '__Porffor_object_shapeFind', '__Porffor_object_shapeDescriptors', '__Porffor_object_valueAt', '__Porffor_object_typeAt',
-  '__Porffor_object_slotFlags', '__Porffor_object_slotValue', '__Porffor_object_slotWrite', '__Porffor_object_slotRead', '__Porffor_object_entryIs', '__Porffor_strcmp'
+  '__Porffor_object_slotFlags', '__Porffor_object_slotValue', '__Porffor_object_slotWrite', '__Porffor_object_slotRead', '__Porffor_object_entryIs', '__Porffor_strcmp', '__Porffor_object_instanceofType', '__Porffor_object_getWith', '__Porffor_object_deleteWith'
 ]);
 
 // ryu power of 5 tables: 5^i scaled to 125 bits, and 2^(bits + 124) / 5^i rounded up
@@ -74,15 +74,15 @@ const RUNTIME_BUILTINS = { toStr: '__ecma262_ToString', iterClose: '__Porffor_it
 const MATH_UNARY = new Set([ 'abs', 'floor', 'ceil', 'trunc', 'sqrt', 'round', 'nearest', 'touint32' ]);
 const uniqueName = (name, used) => {
   if (cleanIdentRe.test(name)) name = name.replace(/\W/g, '_');
-  const prev = used[name];
-  if (prev === undefined) {
-    used[name] = name;
+  let n = used[name];
+  if (n === undefined) {
+    used[name] = 1;
     return name;
   }
-  let cur = prev + '_';
-  while (used[cur] !== undefined) cur += '_';
-  used[name] = cur;
-  used[cur] = cur;
+  let cur;
+  do cur = name + '_' + ++n; while (used[cur] !== undefined);
+  used[name] = n;
+  used[cur] = 1;
   return cur;
 };
 
@@ -2896,7 +2896,7 @@ static inline i32 porf_found(u32 p, u32 o) { // its slot + 1, or 0
   if (c->p != p || c->in != in || c->ep != porf_gc_epoch || c->n != *(u32*)(MEM + p)) return 0;
   if (shape == 0) {
     const u32 e = *(u32*)(MEM + o + 12u) + c->at * 20u;
-    if (c->at >= *(u16*)(MEM + o) || *(u32*)(MEM + e + 4u) != c->key || (*(u8*)(MEM + e + 16u) & 9u) != 8u) return 0;
+    if (c->at >= *(u32*)(MEM + o) || *(u32*)(MEM + e + 4u) != c->key || (*(u8*)(MEM + e + 16u) & 9u) != 8u) return 0;
   }
   return (i32)c->at + 1;
 }
@@ -3040,6 +3040,7 @@ ${sti}void porf_gc_barrier_slot(u32 owner, u32 block, u32 slot) { (void)owner; (
 ${sti}void porf_gc_entries_moved(u32 from, u32 to) { (void)from; (void)to; }
 ${sti}int porf_gc_type_can_reference(i32 type) { (void)type; return 0; }
 ${st}i64 porf_gc_idle_due(void) { return -1; }
+${st}void porf_gc_usage(f64* used, f64* total) { *used = *total = porf_heap_cur - porf_heap_base; }
 ${st}void porf_gc_idle(void) {}
 static inline u32 porf_gc_barrier_ptr_u32(u32 p) { return p; }
 static inline u32 porf_gc_barrier_ptr_i32(i32 p) { return (u32)p; }
@@ -3051,6 +3052,9 @@ ${sti}u32 porf_gc_alloc_size(u32 p, u32 req) { (void)p; return req; }
 static void* porf_c_stack_top = NULL;
 ${st}i32 porf_gc_native_root_add(f64 value, i32 type) { (void)value; (void)type; return -1; }
 ${st}void porf_gc_native_root_remove(i32 slot) { (void)slot; }
+${st}void porf_weak_keep(u32 ref) { (void)ref; }
+${st}void porf_weak_job_end(void) {}
+${st}u32 porf_finalization_take(void) { return 0; }
 ${st}void porf_gc_collect(int minor) { (void)minor; }
 ${st}u32 porf_gc_epoch = 1;
 ${foundRuntime}
@@ -3186,13 +3190,20 @@ static u64 porf_gc_young_survived = 0;
 static int porf_gc_minor_mode = 0;
 static int porf_gc_scan_young_seen = 0;
 
-static u32* porf_gc_touched = NULL;
-static i32 porf_gc_touched_len = 0;
-static i32 porf_gc_touched_cap = 0;
-
-static u32* porf_gc_weakmaps = NULL;
-static i32 porf_gc_weakmaps_len = 0;
-static i32 porf_gc_weakmaps_cap = 0;
+struct porf_gc_list {
+  u32* items;
+  i32 len, cap;
+};
+// dead registries can still have callbacks to run
+static struct porf_gc_list porf_gc_touched = {0}, porf_gc_weakmaps = {0}, porf_gc_weakrefs = {0}, porf_gc_registries = {0}, porf_gc_dead_registries = {0};
+static void porf_gc_push(struct porf_gc_list* list, u32 item) {
+  if (list->len == list->cap) {
+    list->cap = list->cap == 0 ? 64 : list->cap * 2;
+    list->items = realloc(list->items, (size_t)list->cap * sizeof(u32));
+    if (!list->items) abort();
+  }
+  list->items[list->len++] = item;
+}
 
 struct porf_gc_mark_item { u32 body; i32 type; u32 from; i32 from_type; };
 // diagnostic: the block whose scan reached each queued one (1: the stack), for the closure env check
@@ -3201,10 +3212,6 @@ static struct porf_gc_mark_item* porf_gc_mark_queue = NULL;
 static i32 porf_gc_mark_queue_len = 0;
 static i32 porf_gc_mark_queue_cap = 0;
 
-struct porf_gc_boxed_mark { f64 value; i32 type; };
-static struct porf_gc_boxed_mark* porf_gc_boxed_marks = NULL;
-static i32 porf_gc_boxed_marks_len = 0;
-static i32 porf_gc_boxed_marks_cap = 0;
 
 static u64* porf_gc_static_marks = NULL;
 static i32 porf_gc_static_marks_len = 0;
@@ -3228,6 +3235,7 @@ static void porf_gc_compact_underlying_stores(void);
 static void porf_gc_mark_coro_roots(void);
 static void porf_gc_scan_kind_block(i32 body);
 static void porf_gc_mark_weak_array(i32 arr);
+static void porf_gc_scan_registry(i32 body);
 static void porf_gc_scan_body(i32 body, i32 type);
 static void porf_gc_scan_object_entries_range(i32 entries, u32 from, u32 to);
 static void porf_gc_scan_object_values_range(i32 values, u32 from, u32 to);
@@ -3379,14 +3387,7 @@ static inline int porf_gc_has_marked_type(i32 body, i32 type) {
 static void porf_gc_touch_list(u32 pg) {
   if ((porf_gc_pages[pg].flags & PORF_GC_PF_TOUCHED) != 0u) return;
   porf_gc_pages[pg].flags |= PORF_GC_PF_TOUCHED;
-  if (porf_gc_touched_len == porf_gc_touched_cap) {
-    const i32 nc = porf_gc_touched_cap == 0 ? 1024 : porf_gc_touched_cap * 2;
-    u32* grown = realloc(porf_gc_touched, (size_t)nc * sizeof(u32));
-    if (!grown) abort();
-    porf_gc_touched = grown;
-    porf_gc_touched_cap = nc;
-  }
-  porf_gc_touched[porf_gc_touched_len++] = pg;
+  porf_gc_push(&porf_gc_touched, pg);
 }
 
 static inline void porf_gc_free_page_release(u32 pg) {
@@ -3769,8 +3770,6 @@ ${sti}int porf_gc_type_can_reference(i32 type) {
     case ${TYPES.undefined}:
     case ${TYPES.number}:
     case ${TYPES.boolean}:
-    case ${TYPES.numberobject}:
-    case ${TYPES.booleanobject}:
       return 0;
   }
   return 1;
@@ -3784,64 +3783,46 @@ static inline i32 porf_gc_value_body(f64 value, i32 type) {
   return (i32)value;
 }
 
-static int porf_gc_object_shape_valid(i32 body) {
-  if (!porf_gc_is_block_start(body)) return 0;
-  const u32 block_size = porf_gc_block_size(body);
-  if (block_size < 16u) return 0;
-  const u32 size = *(u16*)(MEM + body);
-  const u32 capacity = *(u16*)(MEM + body + 2);
-  if (size > capacity) return 0;
+static int porf_gc_dictionary_valid(i32 body) {
   const i32 entries = *(u32*)(MEM + body + 12);
-  if (entries == 0) return size == 0;
-  // shaped objects keep values (see __Porffor_object_valuesBytes), dictionaries entries
-  const u64 entry_bytes = *(u16*)(MEM + body + 6) == 0 ? (u64)capacity * 20ull : capacity <= 8u ? 8ull + (u64)capacity * 8ull : (u64)capacity * 9ull;
-  if (entries == body + 16) return 16ull + entry_bytes <= (u64)block_size;
-  if (porf_gc_in_static(entries)) return porf_gc_static_range(entries, entry_bytes);
   if (!porf_gc_is_block_start(entries)) return 0;
-  return entry_bytes <= (u64)porf_gc_block_size(entries);
+  const u32 block_size = porf_gc_block_size(entries);
+  if (block_size < 80u) return 0;
+  const u32 tag = *(u8*)(MEM + entries + 19);
+  if ((tag & 0xe0u) != 0xa0u) return 0;
+  const u64 capacity = 1ull << (tag & 31u);
+  return *(u32*)(MEM + body) <= capacity && capacity * 20ull <= (u64)block_size;
 }
 
-static int porf_gc_static_object_shape_valid(i32 body) {
-  if (!porf_gc_static_range(body, 16ull)) return 0;
+// bytes from ptr to the end of its block or of static data, -1 if in neither
+static inline i64 porf_gc_room(i32 ptr) {
+  if (porf_gc_is_block_start(ptr)) return porf_gc_block_size(ptr);
+  return porf_gc_in_static(ptr) ? (i64)porf_heap_base - ptr : -1;
+}
+
+static int porf_gc_object_shape_valid(i32 body) {
+  const i64 room = porf_gc_room(body);
+  if (room < 16) return 0;
+  if (*(u16*)(MEM + body + 6) == 0) return porf_gc_dictionary_valid(body);
   const u32 size = *(u16*)(MEM + body);
   const u32 capacity = *(u16*)(MEM + body + 2);
   if (size > capacity) return 0;
   const i32 entries = *(u32*)(MEM + body + 12);
   if (entries == 0) return size == 0;
-  // shaped objects keep values (see __Porffor_object_valuesBytes), dictionaries entries
-  const u64 entry_bytes = *(u16*)(MEM + body + 6) == 0 ? (u64)capacity * 20ull : capacity <= 8u ? 8ull + (u64)capacity * 8ull : (u64)capacity * 9ull;
-  if (entries == body + 16) return porf_gc_static_range(body, 16ull + entry_bytes);
-  if (porf_gc_in_static(entries)) return porf_gc_static_range(entries, entry_bytes);
-  if (!porf_gc_is_block_start(entries)) return 0;
-  return entry_bytes <= (u64)porf_gc_block_size(entries);
+  // see __Porffor_object_valuesBytes
+  const i64 bytes = capacity <= 8u ? 8 + (i64)capacity * 8 : (i64)capacity * 9;
+  return entries == body + 16 ? 16 + bytes <= room : bytes <= porf_gc_room(entries);
 }
 
 static int porf_gc_array_like_shape_valid(i32 body) {
-  if (!porf_gc_is_block_start(body)) return 0;
-  const u32 block_size = porf_gc_block_size(body);
-  if (block_size < 16u) return 0;
+  const i64 room = porf_gc_room(body);
+  if (room < 16) return 0;
   u32 len = *(u32*)(MEM + body);
   const i32 entries = *(u32*)(MEM + body + 4);
   const u32 capacity = *(u32*)(MEM + body + 8);
   if (len > capacity) len = capacity;
-  const u64 bytes = (u64)len * 8ull;
-  if (entries == body + 16) return 16ull + bytes <= (u64)block_size;
-  if (porf_gc_in_static(entries)) return porf_gc_static_range(entries, bytes);
-  if (!porf_gc_is_block_start(entries)) return 0;
-  return bytes <= (u64)porf_gc_block_size(entries);
-}
-
-static int porf_gc_static_array_like_shape_valid(i32 body) {
-  if (!porf_gc_static_range(body, 16ull)) return 0;
-  u32 len = *(u32*)(MEM + body);
-  const i32 entries = *(u32*)(MEM + body + 4);
-  const u32 capacity = *(u32*)(MEM + body + 8);
-  if (len > capacity) len = capacity;
-  const u64 bytes = (u64)len * 8ull;
-  if (entries == body + 16) return porf_gc_static_range(body, 16ull + bytes);
-  if (porf_gc_in_static(entries)) return porf_gc_static_range(entries, bytes);
-  if (!porf_gc_is_block_start(entries)) return 0;
-  return bytes <= (u64)porf_gc_block_size(entries);
+  const i64 bytes = (i64)len * 8;
+  return entries == body + 16 ? 16 + bytes <= room : bytes <= porf_gc_room(entries);
 }
 
 static void porf_gc_enqueue_mark(i32 body, i32 type) {
@@ -3874,24 +3855,6 @@ static void porf_gc_mark_raw(i32 body) {
   if (porf_gc_bit(PORF_GC_B_ALLOC, g) == 0u) return;
   if (porf_gc_minor_mode && porf_gc_bit(PORF_GC_B_YOUNG, g) == 0u) return;
   porf_gc_bit_set(PORF_GC_B_MARK, g);
-}
-
-static void porf_gc_mark_boxed_primitive(f64 value, i32 type) {
-  for (i32 i = 0; i < porf_gc_boxed_marks_len; i++)
-    if (porf_gc_boxed_marks[i].type == type && porf_gc_boxed_marks[i].value == value) return;
-  if (porf_gc_boxed_marks_len == porf_gc_boxed_marks_cap) {
-    const i32 new_cap = porf_gc_boxed_marks_cap == 0 ? 64 : porf_gc_boxed_marks_cap * 2;
-    struct porf_gc_boxed_mark* grown = realloc(porf_gc_boxed_marks, (size_t)new_cap * sizeof(*grown));
-    if (!grown) abort();
-    porf_gc_boxed_marks = grown;
-    porf_gc_boxed_marks_cap = new_cap;
-  }
-  porf_gc_boxed_marks[porf_gc_boxed_marks_len++] = (struct porf_gc_boxed_mark){ value, type };
-}
-static int porf_gc_is_marked_boxed_primitive(f64 value, i32 type) {
-  for (i32 i = 0; i < porf_gc_boxed_marks_len; i++)
-    if (porf_gc_boxed_marks[i].type == type && porf_gc_boxed_marks[i].value == value) return 1;
-  return 0;
 }
 
 static inline u64 porf_gc_static_mark_key(i32 body, i32 type) {
@@ -3952,9 +3915,6 @@ static int porf_gc_is_marked_js(f64 value, i32 type) {
     case ${TYPES.number}:
     case ${TYPES.boolean}:
       return 1;
-    case ${TYPES.numberobject}:
-    case ${TYPES.booleanobject}:
-      return porf_gc_is_marked_boxed_primitive(value, type);
   }
   const i32 body = porf_gc_value_body(value, type);
   if (body == 0) return 1;
@@ -4050,7 +4010,6 @@ static void porf_gc_mark_array_entries(i32 entries, u32 len) {
     }
     if (ptr == 0u) continue;
     if (ptr < heap_base && (t == ${TYPES.bytestring} || t == ${TYPES.string})) continue;
-    if (t == ${TYPES.numberobject} || t == ${TYPES.booleanobject}) continue;
     porf_gc_mark_js((f64)ptr, t);
   }
 }
@@ -4128,21 +4087,14 @@ static void porf_gc_mark_promise_body(i32 body) {
   porf_gc_mark_jsbits(*(jsbits*)(MEM + body + PORF_PROMISE_PAYLOAD));
 }
 
-static int porf_gc_has_marked_array_like_type(i32 body) {
-  return porf_gc_has_marked_type(body, ${TYPES.array});
-}
-static int porf_gc_has_marked_type_simple(i32 body, i32 type) {
-  return porf_gc_has_marked_type(body, type);
-}
-
 static int porf_gc_should_rescan_marked_body(i32 body, i32 type) {
   switch (type) {
     case ${TYPES.object}:
       return !porf_gc_has_marked_type(body, type) && porf_gc_object_shape_valid(body);
     case ${TYPES.array}:
-      return !porf_gc_has_marked_array_like_type(body) && porf_gc_array_like_shape_valid(body);
+      return !porf_gc_has_marked_type(body, type) && porf_gc_array_like_shape_valid(body);
     case ${TYPES.promise}:
-      return !porf_gc_has_marked_type_simple(body, type);
+      return !porf_gc_has_marked_type(body, type);
     case ${TYPES.__porffor_closureenv}:
     case ${TYPES.function}:
     case ${TYPES.map}:
@@ -4214,9 +4166,9 @@ static void porf_gc_scan_body(i32 body, i32 type) {
       const i32 proto = *(u32*)(MEM + body + 8);
       const i32 proto_type = *(u8*)(MEM + body + 5);
       if (proto != 0 || proto_type != ${TYPES.undefined}) porf_gc_mark_js((f64)proto, proto_type);
-      u32 size = *(u16*)(MEM + body);
-      const i32 entries = *(u32*)(MEM + body + 12);
       const int shaped = *(u16*)(MEM + body + 6) != 0;
+      u32 size = shaped ? *(u16*)(MEM + body) : *(u32*)(MEM + body);
+      const i32 entries = *(u32*)(MEM + body + 12);
       if (porf_gc_census_on > 0) {
         const int apart = entries != 0 && entries != body + 16;
         porf_gc_census[(shaped ? 0 : 2) + apart]++;
@@ -4287,8 +4239,7 @@ static void porf_gc_scan_body(i32 body, i32 type) {
       break;
     }
     case ${TYPES.map}:
-    case ${TYPES.set}:
-    case ${TYPES.weakset}: {
+    case ${TYPES.set}: {
       const i32 keys = *(u32*)(MEM + body);
       const i32 vals = *(u32*)(MEM + body + 4);
       const i32 buckets = *(u32*)(MEM + body + 8);
@@ -4299,29 +4250,24 @@ static void porf_gc_scan_body(i32 body, i32 type) {
       if (order != 0 && order != 1) porf_gc_mark_body(order);
       break;
     }
-    case ${TYPES.weakmap}: {
-      for (i32 i = 0; i < porf_gc_weakmaps_len; i++) if (porf_gc_weakmaps[i] == (u32)body) goto weakmap_seen;
-      if (porf_gc_weakmaps_len == porf_gc_weakmaps_cap) {
-        const i32 new_cap = porf_gc_weakmaps_cap == 0 ? 64 : porf_gc_weakmaps_cap * 2;
-        u32* grown = realloc(porf_gc_weakmaps, (size_t)new_cap * sizeof(*grown));
-        if (!grown) abort();
-        porf_gc_weakmaps = grown;
-        porf_gc_weakmaps_cap = new_cap;
-      }
-      porf_gc_weakmaps[porf_gc_weakmaps_len++] = (u32)body;
-weakmap_seen:
-      {
-        const i32 keys = *(u32*)(MEM + body);
-        const i32 vals = *(u32*)(MEM + body + 4);
-        const i32 buckets = *(u32*)(MEM + body + 8);
-        porf_gc_mark_weak_array(keys);
-        porf_gc_mark_weak_array(vals);
-        if (buckets != 0) porf_gc_mark_body(buckets);
-      }
+    case ${TYPES.weakmap}:
+    case ${TYPES.weakset}: {
+      const i32 keys = *(u32*)(MEM + body);
+      const i32 vals = *(u32*)(MEM + body + 4);
+      const i32 buckets = *(u32*)(MEM + body + 8);
+      porf_gc_push(&porf_gc_weakmaps, (u32)body);
+      porf_gc_mark_weak_array(keys);
+      porf_gc_mark_weak_array(vals);
+      if (buckets != 0) porf_gc_mark_body(buckets);
       break;
     }
-    case ${TYPES.symbol}:
-    case ${TYPES.weakref}: {
+    case ${TYPES.weakref}:
+      porf_gc_push(&porf_gc_weakrefs, (u32)body);
+      break;
+    case ${TYPES.finalizationregistry}:
+      porf_gc_scan_registry(body);
+      break;
+    case ${TYPES.symbol}: {
       const jsval v = porf_unpack(*(jsbits*)(MEM + body));
       porf_gc_mark_js(v.val, v.type);
       break;
@@ -4336,8 +4282,7 @@ weakmap_seen:
     case ${TYPES.urierror}:
     case ${TYPES.suppressederror}:
     case ${TYPES.disposablestack}:
-    case ${TYPES.asyncdisposablestack}:
-    case ${TYPES.finalizationregistry}: {
+    case ${TYPES.asyncdisposablestack}: {
       const jsval v = porf_unpack(*(jsbits*)(MEM + body));
       porf_gc_mark_js(v.val, v.type);
       break;
@@ -4384,10 +4329,6 @@ static void porf_gc_mark_js_now(f64 value, i32 type) {
     case ${TYPES.number}:
     case ${TYPES.boolean}:
       return;
-    case ${TYPES.numberobject}:
-    case ${TYPES.booleanobject}:
-      porf_gc_mark_boxed_primitive(value, type);
-      return;
   }
   const i32 body = porf_gc_value_body(value, type);
   if (body == 0) return;
@@ -4418,7 +4359,8 @@ static void porf_gc_mark_js_now(f64 value, i32 type) {
       porf_gc_set_marked_type(body, type);
       // leaf types hold no references to scan
       if (type == ${TYPES.bytestring} || type == ${TYPES.string} || type == ${TYPES.bigint} ||
-          type == ${TYPES.date} || type == ${TYPES.arraybuffer} || type == ${TYPES.sharedarraybuffer}) return;
+          type == ${TYPES.date} || type == ${TYPES.arraybuffer} || type == ${TYPES.sharedarraybuffer} ||
+          type == ${TYPES.numberobject} || type == ${TYPES.booleanobject}) return;
       porf_gc_enqueue_mark(body, type);
       return;
     }
@@ -4426,10 +4368,10 @@ static void porf_gc_mark_js_now(f64 value, i32 type) {
   if (!porf_gc_in_static(body)) return;
   switch (type) {
     case ${TYPES.object}:
-      if (!porf_gc_static_object_shape_valid(body)) return;
+      if (!porf_gc_object_shape_valid(body)) return;
       break;
     case ${TYPES.array}:
-      if (!porf_gc_static_array_like_shape_valid(body)) return;
+      if (!porf_gc_array_like_shape_valid(body)) return;
       break;
     case ${TYPES.promise}:
       return;
@@ -4485,7 +4427,7 @@ static void porf_gc_mark_js(f64 value, i32 type) {
     return;
   }
   const i32 body = (i32)value;
-  if (body == 0 && type != ${TYPES.numberobject} && type != ${TYPES.booleanobject} && type != ${TYPES.bigint}) return;
+  if (body == 0 && type != ${TYPES.bigint}) return;
   if ((u32)body < porf_heap_base && (type == ${TYPES.bytestring} || type == ${TYPES.string})) return;
   if (body > 0 && (u32)body >= porf_heap_base && (u32)body < porf_heap_top) {
     const u32 g = porf_gc_gran(body);
@@ -4563,7 +4505,7 @@ static void porf_gc_scan_object_values_range(i32 values, u32 from, u32 to) {
         const u32 set = *(const u32*)(p + 4);
         if (get != 0) porf_gc_mark_js((f64)get, ${TYPES.function});
         if (set != 0) porf_gc_mark_js((f64)set, ${TYPES.function});
-      } else if (type != ${TYPES.numberobject} && type != ${TYPES.booleanobject}) {
+      } else {
         const f64 v = vals[r];
         if ((type == ${TYPES.bytestring} || type == ${TYPES.string}) && (u32)v < heap_base) continue;
         porf_gc_mark_js(v, type);
@@ -4771,7 +4713,7 @@ static inline u32 porf_gc_weakmap_from(i32 body, u32 len) {
   return from < len ? from : len;
 }
 
-// a weakmap's key and value arrays are only traced by the weakmap, so card scans skip them
+// only weakmaps and weaksets trace their arrays, card scans skip them
 static void porf_gc_mark_weak_array(i32 arr) {
   if (arr == 0) return;
   porf_gc_mark_body(arr);
@@ -4780,10 +4722,15 @@ static void porf_gc_mark_weak_array(i32 arr) {
   if (entries != arr + 16) porf_gc_set_kind(entries, PORF_GC_KIND_WEAK);
 }
 
+// static objects and functions are never collected
+static PORF_NOINLINE int porf_gc_weak_alive(jsval v) {
+  return porf_gc_in_static(porf_gc_value_body(v.val, v.type)) || porf_gc_is_marked_js(v.val, v.type);
+}
+
 static int porf_gc_mark_weakmap_values_once(void) {
   int changed = 0;
-  for (i32 w = 0; w < porf_gc_weakmaps_len; w++) {
-    const i32 body = (i32)porf_gc_weakmaps[w];
+  for (i32 w = 0; w < porf_gc_weakmaps.len; w++) {
+    const i32 body = (i32)porf_gc_weakmaps.items[w];
     if (!porf_gc_is_block_start(body)) continue;
     const i32 keys = *(u32*)(MEM + body);
     const i32 vals = *(u32*)(MEM + body + 4);
@@ -4794,8 +4741,7 @@ static int porf_gc_mark_weakmap_values_once(void) {
     for (u32 i = porf_gc_weakmap_from(body, len); i < len; i++) {
       const jsbits key_bits = *(jsbits*)(MEM + keys_entries + ((u64)i << 3));
       if (key_bits == 0xffffffffffffffffull) continue;
-      const jsval key = porf_unpack(key_bits);
-      if (!porf_gc_is_marked_js(key.val, key.type)) continue;
+      if (!porf_gc_weak_alive(porf_unpack(key_bits))) continue;
       const jsval val = porf_unpack(*(jsbits*)(MEM + vals_entries + ((u64)i << 3)));
       const int marked_before = porf_gc_is_marked_js(val.val, val.type);
       porf_gc_mark_js_now(val.val, val.type);
@@ -4811,8 +4757,8 @@ static int porf_gc_young_value(jsval v) {
   return (u32)body >= porf_heap_base && porf_gc_is_block_start(body) && porf_gc_bit(PORF_GC_B_YOUNG, porf_gc_gran(body)) != 0u;
 }
 static void porf_gc_sweep_weakmaps(void) {
-  for (i32 w = 0; w < porf_gc_weakmaps_len; w++) {
-    const i32 body = (i32)porf_gc_weakmaps[w];
+  for (i32 w = 0; w < porf_gc_weakmaps.len; w++) {
+    const i32 body = (i32)porf_gc_weakmaps.items[w];
     if (!porf_gc_is_block_start(body)) continue;
     const i32 keys = *(u32*)(MEM + body);
     const i32 vals = *(u32*)(MEM + body + 4);
@@ -4821,7 +4767,8 @@ static void porf_gc_sweep_weakmaps(void) {
     u32 keys_len = 0, vals_len = 0;
     const i32 keys_entries = porf_gc_array_entries_shallow(keys, &keys_len);
     const i32 vals_entries = porf_gc_array_entries_shallow(vals, &vals_len);
-    const u32 len = keys_len < vals_len ? keys_len : vals_len;
+    // weaksets have no values
+    const u32 len = vals == 0 || keys_len < vals_len ? keys_len : vals_len;
     // a minor gc only tombstones dead young keys: keys never move, and lookups skip a bucket whose key is a tombstone
     const int rebuild = !porf_gc_minor_mode && buckets != 0 && capacity != 0;
     if (rebuild) memset(MEM + buckets, 0, (size_t)capacity * 8u);
@@ -4830,14 +4777,14 @@ static void porf_gc_sweep_weakmaps(void) {
       const jsbits key_bits = *(jsbits*)(MEM + key_ptr);
       if (key_bits == 0xffffffffffffffffull) continue;
       const jsval key = porf_unpack(key_bits);
-      if (porf_gc_is_marked_js(key.val, key.type)) {
+      if (porf_gc_weak_alive(key)) {
         if (rebuild) porf_gc_weakmap_insert_bucket(buckets, capacity, key.val, i);
         continue;
       }
       // its bucket kept (minor) loses the tag: lookups match tags alone, and its address may be reused
       if (!rebuild && buckets != 0 && capacity != 0) porf_gc_weakmap_untag_bucket(buckets, capacity, key.val, i);
       *(jsbits*)(MEM + key_ptr) = 0xffffffffffffffffull;
-      *(jsbits*)(MEM + vals_entries + ((u64)i << 3)) = JV_UNDEFINED_BITS;
+      if (vals != 0) *(jsbits*)(MEM + vals_entries + ((u64)i << 3)) = JV_UNDEFINED_BITS;
       *(u32*)(MEM + body + 16) += 1u;
     }
     // young keys and values are only seen through the weakmap, so the next minor gc revisits it from the first
@@ -4845,7 +4792,7 @@ static void porf_gc_sweep_weakmaps(void) {
     if (porf_gc_minor_mode) for (u32 i = porf_gc_weakmap_from(body, len); i < len; i++) {
       const jsbits key_bits = *(jsbits*)(MEM + keys_entries + ((u64)i << 3));
       if (key_bits == 0xffffffffffffffffull) continue;
-      if (porf_gc_young_value(porf_unpack(key_bits)) || porf_gc_young_value(porf_unpack(*(jsbits*)(MEM + vals_entries + ((u64)i << 3))))) {
+      if (porf_gc_young_value(porf_unpack(key_bits)) || (vals != 0 && porf_gc_young_value(porf_unpack(*(jsbits*)(MEM + vals_entries + ((u64)i << 3)))))) {
         first_young = i;
         porf_gc_cards[(u32)body >> 9] = 1;
         break;
@@ -4855,10 +4802,80 @@ static void porf_gc_sweep_weakmaps(void) {
   }
 }
 
+// weakref targets used in the current job stay alive
+static jsbits* porf_weak_kept = NULL;
+static i32 porf_weak_kept_len = 0, porf_weak_kept_cap = 0;
+static u32 porf_weak_job = 1;
+${st}void porf_weak_keep(u32 ref) {
+  if (*(u32*)(MEM + ref + 8) == porf_weak_job) return;
+  *(u32*)(MEM + ref + 8) = porf_weak_job;
+  if (porf_weak_kept_len == porf_weak_kept_cap) {
+    porf_weak_kept_cap = porf_weak_kept_cap == 0 ? 64 : porf_weak_kept_cap * 2;
+    porf_weak_kept = realloc(porf_weak_kept, (size_t)porf_weak_kept_cap * sizeof(jsbits));
+    if (!porf_weak_kept) abort();
+  }
+  porf_weak_kept[porf_weak_kept_len++] = *(jsbits*)(MEM + ref);
+}
+${st}void porf_weak_job_end(void) {
+  porf_weak_kept_len = 0;
+  porf_weak_job++;
+}
+static void porf_gc_mark_weak_kept(void) {
+  for (i32 i = 0; i < porf_weak_kept_len; i++) porf_gc_mark_jsbits(porf_weak_kept[i]);
+}
+
+// a weakref is never older than its target
+static void porf_gc_clear_weakrefs(void) {
+  for (i32 i = 0; i < porf_gc_weakrefs.len; i++) {
+    jsbits* const target = (jsbits*)(MEM + porf_gc_weakrefs.items[i]);
+    if (!porf_gc_weak_alive(porf_unpack(*target))) *target = JV_UNDEFINED_BITS;
+  }
+}
+
+// minor gcs start at the first cell that may be young
+static inline u32 porf_gc_registry_from(i32 body) {
+  return porf_gc_minor_mode ? *(u32*)(MEM + body + 4) : 1u;
+}
+static void porf_gc_scan_registry(i32 body) {
+  const i32 cells = *(u32*)(MEM + body);
+  porf_gc_mark_weak_array(cells);
+  u32 len = 0;
+  const jsbits* const entries = (const jsbits*)(MEM + porf_gc_array_entries_shallow(cells, &len));
+  porf_gc_mark_jsbits(entries[0]);
+  for (u32 i = porf_gc_registry_from(body); i < len; i += 3u) porf_gc_mark_jsbits(entries[i + 1u]);
+  porf_gc_push(&porf_gc_registries, (u32)body);
+}
+static void porf_gc_sweep_registries(void) {
+  for (i32 r = 0; r < porf_gc_registries.len; r++) {
+    const i32 body = (i32)porf_gc_registries.items[r];
+    u32 len = 0;
+    jsbits* const entries = (jsbits*)(MEM + porf_gc_array_entries_shallow(*(u32*)(MEM + body), &len));
+    int dead = 0;
+    for (u32 i = porf_gc_registry_from(body); i < len; i += 3u) {
+      if (entries[i] == 0xffffffffffffffffull) continue;
+      if (!porf_gc_weak_alive(porf_unpack(entries[i + 2u]))) entries[i + 2u] = JV_UNDEFINED_BITS;
+      if (porf_gc_weak_alive(porf_unpack(entries[i]))) continue;
+      entries[i] = 0xffffffffffffffffull;
+      dead = 1;
+    }
+    if (dead) porf_gc_push(&porf_gc_dead_registries, (u32)body);
+    *(u32*)(MEM + body + 4) = len;
+  }
+}
+static void porf_gc_mark_dead_registries(void) {
+  for (i32 i = 0; i < porf_gc_dead_registries.len; i++) porf_gc_mark_js((f64)porf_gc_dead_registries.items[i], ${TYPES.finalizationregistry});
+}
+// a registry with cells to clean up, 0 when there are none
+${st}u32 porf_finalization_take(void) {
+  return porf_gc_dead_registries.len == 0 ? 0u : porf_gc_dead_registries.items[--porf_gc_dead_registries.len];
+}
+
 // weakmap values and underlying objects can each make the other reachable
 static void porf_gc_process_weakmaps(void) {
   while (porf_gc_mark_weakmap_values_once() | porf_gc_mark_underlying_stores()) porf_gc_drain_mark_queue();
   porf_gc_sweep_weakmaps();
+  porf_gc_clear_weakrefs();
+  porf_gc_sweep_registries();
   porf_gc_compact_underlying_stores();
 }
 
@@ -5216,6 +5233,23 @@ static void porf_gc_cycle(i64 allocated) {
   }
 }
 
+// bytes in blocks (dead ones too) and in the pages holding them
+${st}void porf_gc_usage(f64* used, f64* total) {
+  for (i32 ci = 0; ci < PORF_GC_NCLASSES; ci++) porf_gc_publish_window(ci);
+  *used = *total = 0;
+  const u32 top = porf_heap_top >> PORF_GC_SPAGE_SHIFT;
+  for (u32 pg = porf_heap_base >> PORF_GC_SPAGE_SHIFT; pg < top; pg++) {
+    if (porf_gc_page_kind[pg] == 0) continue;
+    *total += PORF_GC_SPAGE;
+    if (porf_gc_page_kind[pg] != PORF_GC_PK_SMALL) {
+      *used += PORF_GC_SPAGE;
+      continue;
+    }
+    const u64* blk = porf_gc_meta + ((size_t)pg << 5);
+    for (u32 w = 0; w < 8u; w++) *used += (f64)__builtin_popcountll(blk[(w << 2) + PORF_GC_B_ALLOC]) * porf_gc_pages[pg].cls;
+  }
+}
+
 // ms until a second without collections makes an idle one due, -1 when there is nothing to collect
 ${st}i64 porf_gc_idle_due(void) {
   // PORF_GC_NO_IDLE=1 (diagnostic): no collection by the clock, so with PORF_GC_NURSERY a run's collections depend on
@@ -5271,7 +5305,7 @@ static void porf_gc_verify_marks(void) {
     const u8 kind = porf_gc_kinds[g];
     if (kind == ${TYPES.object}) {
       if (!porf_gc_object_shape_valid((i32)body)) continue;
-      const u32 size = *(u16*)(MEM + body), entries = *(u32*)(MEM + body + 12);
+      const u32 size = *(u16*)(MEM + body + 6) != 0 ? *(u16*)(MEM + body) : *(u32*)(MEM + body), entries = *(u32*)(MEM + body + 12);
       if (entries == 0) continue;
       if (*(u16*)(MEM + body + 6) != 0) {
         for (u32 i = 0; i < size; i++) {
@@ -5351,11 +5385,14 @@ ${foundRuntime}${st}void porf_gc_collect(int minor) {
   porf_gc_static_marks_len = 0;
   if (porf_gc_static_marks != NULL) memset(porf_gc_static_marks, 0, (size_t)porf_gc_static_marks_cap * sizeof(*porf_gc_static_marks));
   porf_gc_mark_queue_len = 0;
-  porf_gc_weakmaps_len = 0;
-  porf_gc_boxed_marks_len = 0;
+  porf_gc_weakmaps.len = 0;
+  porf_gc_weakrefs.len = 0;
+  porf_gc_registries.len = 0;
   // diagnostic holders: 3 native roots, 1 the stack, 4 the exception, 2 globals, 5 cards, 6 raw globals, 7 weak maps
   porf_gc_holder = 3u; porf_gc_holder_type = 0;
   porf_gc_mark_native_roots();
+  porf_gc_mark_weak_kept();
+  porf_gc_mark_dead_registries();
   porf_gc_mark_cons_roots();
   porf_gc_holder = 4u; porf_gc_holder_type = 0;
   porf_gc_mark_js(porf_exception.val, porf_exception.type);
@@ -5436,21 +5473,21 @@ ${foundRuntime}${st}void porf_gc_collect(int minor) {
 
   u64 promoted = 0, live_bytes = 0;
   if (minor) {
-    for (i32 i = 0; i < porf_gc_touched_len; i++) {
-      const u32 pg = porf_gc_touched[i];
+    for (i32 i = 0; i < porf_gc_touched.len; i++) {
+      const u32 pg = porf_gc_touched.items[i];
       const u8 k = porf_gc_page_kind[pg];
       if (k == PORF_GC_PK_SMALL) porf_gc_sweep_page_small(pg, 1, &promoted, &live_bytes);
       else if (k == PORF_GC_PK_SPAN) porf_gc_sweep_span(pg, 1, &promoted, &live_bytes);
       porf_gc_pages[pg].flags &= (u8)~PORF_GC_PF_TOUCHED;
     }
-    porf_gc_touched_len = 0;
+    porf_gc_touched.len = 0;
     porf_gc_promoted_since_full += (i64)promoted;
     porf_gc_retreat_heap_top();
     porf_gc_maybe_trim_memory();
   } else {
-    for (i32 i = 0; i < porf_gc_touched_len; i++)
-      porf_gc_pages[porf_gc_touched[i]].flags &= (u8)~PORF_GC_PF_TOUCHED;
-    porf_gc_touched_len = 0;
+    for (i32 i = 0; i < porf_gc_touched.len; i++)
+      porf_gc_pages[porf_gc_touched.items[i]].flags &= (u8)~PORF_GC_PF_TOUCHED;
+    porf_gc_touched.len = 0;
     for (i32 ci = 0; ci < PORF_GC_NCLASSES; ci++) {
       u32 pg1 = porf_gc_partial[ci];
       while (pg1 != 0) {
@@ -5666,8 +5703,6 @@ static i32 porf_ic_count(u32 site, i32 kind, i32 hit, i32 proto, u32 key) {
   return 0;
 }
 #define PORF_NOINLINE __attribute__((noinline))
-// only referenced from the thunk table
-#define PORF_THK_ATTR __attribute__((noinline, used))
 #define PORF_STR2_(x) #x
 #define PORF_STR_(x) PORF_STR2_(x)
 #define PORF_ASYM(x) PORF_STR_(__USER_LABEL_PREFIX__) #x
@@ -5678,6 +5713,12 @@ static i32 porf_ic_count(u32 site, i32 kind, i32 hit, i32 proto, u32 key) {
 #else
 #define PORF_THK_REL 0
 #endif
+#endif
+// only asm references them, otherwise unused ones can be stripped
+#if PORF_THK_REL
+#define PORF_THK_ATTR __attribute__((noinline, used))
+#else
+#define PORF_THK_ATTR PORF_NOINLINE
 #endif
 // js functions take and return a jsval's number in a float register and its type in a general one
 #if defined(__clang__) && defined(__aarch64__)
@@ -5924,8 +5965,8 @@ static inline i32 porf_truthy_of(jsval v) {
   if (v.type == ${TYPES.bigint}) return v.val != 0.0;
   if (v.type == ${TYPES.number}) return v.val == v.val && v.val != 0.0;
   if (v.type == ${TYPES.string} || v.type == ${TYPES.bytestring}) return *(u32*)(MEM + (u32)v.val) != 0u;
-  // Boolean/Number objects hold their primitive inline but are always truthy
-  return (u32)v.val != 0u || v.type == ${TYPES.booleanobject} || v.type == ${TYPES.numberobject};
+  if (v.type == ${TYPES.bigint}) return v.val != 0.0;
+  return (u32)v.val != 0u;
 }
 ${st}PORF_NOINLINE i32 porf_truthy_call(jsval v) { return porf_truthy_of(v); }
 // numbers, booleans and undefined inline
@@ -7230,12 +7271,8 @@ static char* porf_num_write_exp(char* p, const char* digits, i32 k, i32 e) {
   return p + sprintf(p, "e%+d", e);
 }
 
-${st}jsval porf_num_to_str(f64 d) {
-  if (d != d) return porf_bstr_of("NaN", 3);
-  if (d == INFINITY) return porf_bstr_of("Infinity", 8);
-  if (d == -INFINITY) return porf_bstr_of("-Infinity", 9);
-
-  char buf[32];
+// a finite number in at most 25 chars
+${st}u32 porf_num_write(char* buf, f64 d) {
   char* p = buf;
   if (d < 0) {
     *p++ = '-';
@@ -7248,7 +7285,7 @@ ${st}jsval porf_num_to_str(f64 d) {
     u64 v = (u64)d;
     do tmp[n++] = (char)('0' + v % 10u); while (v /= 10u);
     while (n) *p++ = tmp[--n];
-    return porf_bstr_of(buf, (u32)(p - buf));
+    return (u32)(p - buf);
   }
 
   char digits[17];
@@ -7272,7 +7309,16 @@ ${st}jsval porf_num_to_str(f64 d) {
     memcpy(p, digits, (size_t)k);
     p += k;
   } else p = porf_num_write_exp(p, digits, k, n - 1);
-  return porf_bstr_of(buf, (u32)(p - buf));
+  return (u32)(p - buf);
+}
+
+${st}jsval porf_num_to_str(f64 d) {
+  if (d != d) return porf_bstr_of("NaN", 3);
+  if (d == INFINITY) return porf_bstr_of("Infinity", 8);
+  if (d == -INFINITY) return porf_bstr_of("-Infinity", 9);
+
+  char buf[32];
+  return porf_bstr_of(buf, porf_num_write(buf, d));
 }
 
 ${st}jsval porf_num_to_fixed(f64 d, i32 f) {
@@ -7588,14 +7634,7 @@ static inline u32 porf_bigint_ptr(jsval v) {
 }
 
 static inline int porf_bigint_is_negative(jsval v) {
-  return porf_bigint_is_heap(v) ? *(u8*)(MEM + porf_bigint_ptr(v)) != 0 : v.val < 0;
-}
-
-static u32 porf_bigint_trimmed_len(u32 p) {
-  const u32 len = *(u16*)(MEM + p + 2);
-  u32 i = 0;
-  while (i < len && *(u32*)(MEM + p + 4 + (i << 2)) == 0) i++;
-  return len - i;
+  return porf_bigint_is_heap(v) ? *(u32*)(MEM + porf_bigint_ptr(v)) != 0 : v.val < 0;
 }
 
 static i32 porf_bigint_cmp_abs(jsval a, jsval b) {
@@ -7607,13 +7646,10 @@ static i32 porf_bigint_cmp_abs(jsval a, jsval b) {
   }
   if (ah != bh) {
     // heap vs inline: heap bigints can hold small values too (see porf_pack)
-    const u32 hp = porf_bigint_ptr(ah ? a : b);
-    const u32 hlen = porf_bigint_trimmed_len(hp);
+    const u32* limbs = (u32*)(MEM + porf_bigint_ptr(ah ? a : b));
     i32 c = 1;
-    if (hlen <= 2) {
-      const u32 hstart = *(u16*)(MEM + hp + 2) - hlen;
-      u64 hv = 0;
-      for (u32 i = 0; i < hlen; i++) hv = (hv << 32) | *(u32*)(MEM + hp + 4 + ((hstart + i) << 2));
+    if (limbs[1] <= 2) {
+      const u64 hv = limbs[1] == 2 ? (u64)limbs[3] << 32 | limbs[2] : limbs[2];
       const f64 iv = ah ? b.val : a.val;
       const u64 im = (u64)(iv < 0 ? -iv : iv);
       c = hv < im ? -1 : hv > im ? 1 : 0;
@@ -7621,134 +7657,27 @@ static i32 porf_bigint_cmp_abs(jsval a, jsval b) {
     return ah ? c : -c;
   }
 
-  const u32 ap = porf_bigint_ptr(a), bp = porf_bigint_ptr(b);
-  const u32 alen = porf_bigint_trimmed_len(ap), blen = porf_bigint_trimmed_len(bp);
-  if (alen != blen) return alen < blen ? -1 : 1;
-
-  const u32 astart = *(u16*)(MEM + ap + 2) - alen;
-  const u32 bstart = *(u16*)(MEM + bp + 2) - blen;
-  for (u32 i = 0; i < alen; i++) {
-    const u32 av = *(u32*)(MEM + ap + 4 + ((astart + i) << 2));
-    const u32 bv = *(u32*)(MEM + bp + 4 + ((bstart + i) << 2));
-    if (av != bv) return av < bv ? -1 : 1;
-  }
+  const u32* al = (u32*)(MEM + porf_bigint_ptr(a));
+  const u32* bl = (u32*)(MEM + porf_bigint_ptr(b));
+  if (al[1] != bl[1]) return al[1] < bl[1] ? -1 : 1;
+  for (u32 i = al[1] + 1; i > 1; i--) if (al[i] != bl[i]) return al[i] < bl[i] ? -1 : 1;
   return 0;
 }
 
-static u32 porf_bigint_heapify(f64 d) {
-  const int neg = d < 0;
-  f64 a = neg ? -d : d;
-  u32 digits[40];
-  u32 n = 0;
-  while (a >= 1.0 && n < 40) {
-    const f64 q = floor(a / 4294967296.0);
-    digits[n++] = (u32)(a - q * 4294967296.0);
-    a = q;
-  }
-  if (n == 0) digits[n++] = 0;
-  const u32 ptr = porf_alloc((4 + n * 4 + 7) & ~7u, ${TYPES.bigint});
-  *(u8*)(MEM + ptr) = (u8)neg;
-  *(u16*)(MEM + ptr + 2) = (u16)n;
-  for (u32 i = 0; i < n; i++) *(u32*)(MEM + ptr + 4 + (i << 2)) = digits[n - 1 - i];
+${st}u32 porf_bigint_alloc64(int negative, u64 magnitude) {
+  const u32 ptr = porf_alloc(16, ${TYPES.bigint});
+  u32* limbs = (u32*)(MEM + ptr);
+  limbs[0] = negative;
+  limbs[1] = magnitude >> 32 ? 2 : 1;
+  limbs[2] = (u32)magnitude;
+  limbs[3] = (u32)(magnitude >> 32);
   return ptr;
 }
 
 // bigints not fitting the 32-bit payload are packed as a heap pointer, flagged by bit 42
 static jsbits porf_pack_bigint(f64 d) {
-  const u32 ptr = d >= 2251799813685248.0 && d < 2251804108652544.0 ? (u32)(d - 2251799813685248.0) : porf_bigint_heapify(d);
+  const u32 ptr = d >= 2251799813685248.0 && d < 2251804108652544.0 ? (u32)(d - 2251799813685248.0) : porf_bigint_alloc64(d < 0, (u64)fabs(d));
   return JV_PATTERN | ((u64)${TYPES.bigint} << 43) | (1ull << 42) | (u64)ptr;
-}
-
-// a BigInt of at most 64 bits as its sign and magnitude, 0 for a longer one
-static inline int porf_bigint_u64(f64 v, int *neg, u64 *mag) {
-  if (v < 2251799813685248.0) {
-    *neg = v < 0;
-    *mag = (u64)(v < 0 ? -v : v);
-    return 1;
-  }
-  const u32 p = (u32)(v - 2251799813685248.0), len = *(u16*)(MEM + p + 2);
-  u64 m = 0;
-  for (u32 i = 0; i < len; i++) {
-    if (m >> 32) return 0;
-    m = (m << 32) | *(u32*)(MEM + p + 4 + (i << 2));
-  }
-  *neg = *(u8*)(MEM + p) != 0;
-  *mag = m;
-  return 1;
-}
-
-static f64 porf_bigint_of_u64(int neg, u64 m) {
-  if (m < 2251799813685248ull) return neg && m != 0 ? -(f64)m : (f64)m;
-  const u32 n = m >> 32 ? 2 : 1;
-  const u32 p = porf_alloc((4 + n * 4 + 7) & ~7u, ${TYPES.bigint});
-  *(u8*)(MEM + p) = (u8)neg;
-  *(u16*)(MEM + p + 2) = (u16)n;
-  if (n == 2) *(u32*)(MEM + p + 4) = (u32)(m >> 32);
-  *(u32*)(MEM + p + 4 * n) = (u32)m;
-  return (f64)p + 2251799813685248.0;
-}
-
-// what __Porffor_bigint_arith does (its op numbers), where both sides and the result fit 64 bits of magnitude; NaN
-// leaves it, and every error, to the digits
-${st}f64 porf_bigint_small(i32 op, f64 a, f64 b) {
-  const f64 no = porf_bits_to_f64(0x7FF8000000000000ull);
-  int an, bn;
-  u64 am, bm;
-  if (!porf_bigint_u64(a, &an, &am) || !porf_bigint_u64(b, &bn, &bm)) return no;
-  int neg = 0;
-  u64 m;
-  switch (op) {
-    case 1: bn = !bn; // fallthrough
-    case 0:
-      if (an == bn) {
-        m = am + bm;
-        if (m < am) return no;
-        neg = an;
-      } else {
-        neg = am >= bm ? an : bn;
-        m = am >= bm ? am - bm : bm - am;
-      }
-      break;
-    case 2:
-      if (am != 0 && bm > ~(u64)0 / am) return no;
-      m = am * bm;
-      neg = an != bn;
-      break;
-    case 3:
-    case 4:
-      if (bm == 0) return no;
-      m = op == 3 ? am / bm : am % bm;
-      neg = op == 3 ? an != bn : an;
-      break;
-    case 6:
-    case 7:
-    case 8: {
-      // two's complement, whose sign the 64 bits have no room for: neg keeps it
-      const u64 x = an ? ~am + 1 : am, y = bn ? ~bm + 1 : bm;
-      m = op == 6 ? x & y : op == 7 ? x | y : x ^ y;
-      neg = op == 6 ? an && bn : op == 7 ? an || bn : an != bn;
-      if (neg) {
-        // -2^64
-        if (m == 0) return no;
-        m = ~m + 1;
-      }
-      break;
-    }
-    case 9:
-    case 10:
-      if ((op == 9) != bn) {
-        if (am != 0 && (bm > 63 || (am << bm) >> bm != am)) return no;
-        m = am == 0 ? 0 : am << bm;
-        neg = an;
-      } else if (an) {
-        // floor for negatives
-        m = (bm > 63 ? 0 : (am - 1) >> bm) + 1;
-        neg = 1;
-      } else m = bm > 63 ? 0 : am >> bm;
-      break;
-    default: return no;
-  }
-  return porf_bigint_of_u64(neg, m);
 }
 
 static PORF_NOINLINE i32 porf_bigint_cmp(jsval a, jsval b) {
@@ -7876,6 +7805,12 @@ ${sti}i32 porf_loose_eq_raw(jsval a, jsval b) {
   return 0;
 }
 
+// number entries of an array, for qsort
+${sti}int porf_num_cmp(const void* a, const void* b) {
+  const f64 x = porf_unpack(*(const jsbits*)a).val, y = porf_unpack(*(const jsbits*)b).val;
+  return (x > y) - (x < y);
+}
+
 // === : numbers as f64, strings by content, else identity
 ${sti}__attribute__((always_inline)) i32 porf_strict_eq(jsval a, jsval b) {
   if (porf_jv_is_num(a)) return porf_jv_is_num(b) && a.val == b.val;
@@ -7959,6 +7894,7 @@ typedef struct porf_coro_call {
   i32 raw;                // channel is an iterator result to pass through as-is
   i32 awaiting;           // suspended at an await (channel is its promise), not a yield
   i32 caller_iter_base;
+  u32 requests;           // async generators: 0 idle, 1 running, or an array of requests to run next
 } porf_coro_call;
 #define PORF_CORO_HDR ((u32)((sizeof(porf_coro_call) + 7u) & ~7u))
 #define PORF_CORO_BYTES(frame, argc) (PORF_CORO_HDR + (frame) + (u32)(argc) * 8u)
@@ -8038,6 +7974,7 @@ static void porf_coro_init(porf_coro_call* c, u32 heap, u32 frame, u32 idx, jsva
   c->throw_pending = 0;
   c->raw = 0;
   c->awaiting = 0;
+  c->requests = 0;
   c->iter_open = JV_UNDEFINED;
   c->caller_iter_open = JV_UNDEFINED;
   jsbits* a = porf_coro_argv(c);
@@ -8081,6 +8018,7 @@ static void porf_coro_gc_scan(porf_coro_call* call) {
   porf_gc_mark_js(call->channel.val, call->channel.type);
   porf_gc_mark_js(call->iter_open.val, call->iter_open.type);
   if (call->state == 1) porf_gc_mark_js(call->caller_iter_open.val, call->caller_iter_open.type);
+  if (call->requests > 1) porf_gc_mark_js((f64)call->requests, ${TYPES.array});
   const jsbits* argv = porf_coro_argv(call);
   for (i32 i = 0; i < call->argc; i++) porf_gc_mark_jsbits(argv[i]);
   if (call->state == 2) {

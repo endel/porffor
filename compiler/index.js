@@ -1,7 +1,7 @@
 import parse from './parse.js';
 import codegen from './codegen.js';
 import render, { STREAM_FUNCS } from './render.js';
-import { hashId } from './modules.js';
+import { buildDirOf, hashId } from './modules.js';
 import './prefs.js';
 
 const fs = (typeof process?.version !== 'undefined' ? (await import('node:fs')) : undefined);
@@ -78,6 +78,54 @@ const progressClear = () => {
   process.stdout.write(`\u001b[${progressLines}F\u001b[0J`);
   progressLines = 0;
 };
+
+// builds of one entry share its dir, the lock goes with its last holder
+const lockDir = (dir, wait) => {
+  const { O_RDWR, O_CREAT, O_NONBLOCK } = fs.constants;
+  const linux = process.platform === 'linux';
+  // O_EXLOCK is missing from node's constants
+  const fd = fs.openSync(`${dir}/.lock`, O_RDWR | O_CREAT | (wait ? 0 : O_NONBLOCK) | (linux ? 0 : 0x20));
+  if (linux && spawnSync('flock', [ ...(wait ? [] : [ '-n' ]), '0' ], { stdio: [ fd, 'ignore', 'inherit' ] }).status !== 0) {
+    fs.closeSync(fd);
+    throw new Error('locking the build directory needs flock (util-linux)');
+  }
+  return fd;
+};
+const lockBuild = dir => {
+  for (;;) {
+    if (fs.mkdirSync(dir, { recursive: true })) removeOldBuilds(path.dirname(dir));
+    const fd = lockDir(dir, true);
+    // else removed as an old build while waiting
+    if (fs.statSync(`${dir}/.lock`, { throwIfNoEntry: false })?.ino === fs.fstatSync(fd).ino) {
+      fs.futimesSync(fd, new Date(), new Date());
+      return fd;
+    }
+    fs.closeSync(fd);
+  }
+};
+
+// drop builds unused for two weeks unless their program still runs
+const removeOldBuilds = root => {
+  const old = Date.now() - 14 * 24 * 60 * 60 * 1000;
+  const isOld = dir => (fs.statSync(`${dir}/.lock`, { throwIfNoEntry: false }) ?? fs.statSync(dir)).mtimeMs < old;
+  let running;
+  for (const name of fs.readdirSync(root)) {
+    const dir = `${root}/${name}`;
+    try {
+      if (!isOld(dir)) continue;
+      running ??= execSync('ps -axo comm=,args=', { encoding: 'utf8', maxBuffer: 1 << 28 });
+      if (running.includes(`${dir}/`)) continue;
+      const locked = fs.existsSync(`${dir}/.lock`), lock = lockDir(dir, false);
+      if (!locked || isOld(dir)) {
+        // move it away at once for new builds
+        fs.renameSync(dir, `${dir}.old`);
+        fs.rmSync(`${dir}.old`, { recursive: true, force: true });
+      }
+      fs.closeSync(lock);
+    } catch {} // in use, or another build is removing it
+  }
+};
+
 export default (code, module = Prefs.module, opts = {}) => {
   Prefs.module = module;
 
@@ -213,6 +261,8 @@ export default (code, module = Prefs.module, opts = {}) => {
 
   if (target === 'native') {
     outFile ??= file.split('/').at(-1).split('.')[0];
+    const buildDir = buildDirOf(globalThis.file[0] === '/' ? globalThis.file : process.cwd() + '/' + globalThis.file);
+    const lock = split || Prefs.run ? lockBuild(buildDir) : null;
     const native = () => {
       // clang where installed unless given: gcc builds are much slower
       const given = Prefs.compiler ?? process.env.CC ?? Prefs.cxx ?? process.env.CXX;
@@ -226,7 +276,10 @@ export default (code, module = Prefs.module, opts = {}) => {
       if (Prefs.musl) compiler = [ 'zig', 'cc', '-target', 'x86_64-linux-musl' ];
       if (Prefs.musl) cxx = [ 'zig', 'c++', '-target', 'x86_64-linux-musl' ];
       const isTinyCC = compiler[0].endsWith('tcc');
-      const isClang = !isTinyCC && /clang|porfcc/.test(spawnSync(compiler[0], [ ...compiler.slice(1), '--version' ], { encoding: 'utf8' }).stdout ?? '');
+      // cached objects and libs are kept per compiler version
+      const versionOf = ([ command, ...args ]) => spawnSync(command, [ ...args, command.endsWith('tcc') ? '-v' : '--version' ], { encoding: 'utf8' }).stdout ?? '';
+      const ccVersion = versionOf(compiler), cxxVersion = linkLibs.includes('uws') || usesAda ? versionOf(cxx) : '';
+      const isClang = !isTinyCC && /clang|porfcc/.test(ccVersion);
       // split builds skip lto by default: it costs seconds at every link for ~1% throughput
       if (!Prefs.d && Prefs.flto == null) Prefs.flto = !Prefs.musl && !isTinyCC && !split;
 
@@ -245,23 +298,26 @@ export default (code, module = Prefs.module, opts = {}) => {
         compilerArgs.push(`-fprofile-instr-generate=${fs.realpathSync(dir)}/%c%p.profraw`);
         if (Prefs.pgo) compilerArgs.push(`-DPORF_PGO_PORT_FILE=\\"${fs.realpathSync(dir)}/port\\"`);
       }
+      let profileHash = '';
       if (Prefs.pgoUse) {
         let profile = fs.realpathSync(Prefs.pgoUse);
         if (fs.statSync(profile).isDirectory()) {
-          const major = execSync(`${compiler[0]} --version`, { encoding: 'utf8' }).match(/version (\d+)/)[1];
+          const major = ccVersion.match(/version (\d+)/)[1];
           const profdata = process.platform === 'darwin' ? 'xcrun llvm-profdata' : [ 'llvm-profdata', `llvm-profdata-${major}` ].find(x => spawnSync(x, [ '--version' ], { stdio: 'ignore' }).status === 0);
           execSync(`${profdata} merge -o ${profile}/merged.profdata ${profile}/*.profraw`);
           profile += '/merged.profdata';
         }
+        profileHash = hashId(fs.readFileSync(profile, 'latin1'));
         compilerArgs.push(`-fprofile-instr-use=${profile}`, '-Wno-profile-instr-unprofiled', '-Wno-profile-instr-out-of-date');
       }
-      const linkStripArgs = process.platform === 'darwin' ?
+      const toDarwin = process.platform === 'darwin' && !Prefs.musl;
+      const linkStripArgs = toDarwin ?
         [ '-Wl,-stack_size,0x4000000', ...(Prefs.d ? [] : [ '-Wl,-dead_strip', '-Wl,-dead_strip_dylibs', '-Wl,-x', '-Wl,-exported_symbol,_main', '-Wl,-no_compact_unwind' ]) ] :
         [ '-Wl,--gc-sections' ];
-      const darwinReleaseCompileArgs = process.platform === 'darwin' && !Prefs.d ? [ '-fvisibility=hidden' ] : [];
+      const darwinReleaseCompileArgs = toDarwin && !Prefs.d ? [ '-fvisibility=hidden' ] : [];
       const libs = linkFlags(linkLibs);
       // headers-only uses too: unused helpers kept at -O0 still reference it, and the archive links only what is used
-      const adaLib = usesAda ? ada.adaBuild(cxx.join(' ')) : null;
+      const adaLib = usesAda ? ada.adaBuild(cxx.join(' '), cxxVersion) : null;
       if (adaLib) libs.cflags.push(...adaLib.cflags);
       // tcc cannot read static archives, link their dylibs
       if (isTinyCC) libs.ldflags = libs.ldflags.map(x => x.endsWith('.a') ? `-l${x.split('/').at(-1).slice(3, -2)}` : x);
@@ -281,14 +337,11 @@ export default (code, module = Prefs.module, opts = {}) => {
         `-O${Prefs.O ?? 3}`
       ];
 
-      // content-cached units: only changed ones recompile, all of them when porf.h or flags change
-      const buildDirOf = () => `${process.env.HOME}/.cache/porffor/build/${hashId(globalThis.file[0] === '/' ? globalThis.file : process.cwd() + '/' + globalThis.file)}`;
+      // only changed units recompile, all when porf.h, flags, compiler or profile change
       const compileUnits = (files, cc, cxx, first = []) => {
-        const buildDir = buildDirOf();
-        fs.mkdirSync(buildDir, { recursive: true });
         // polyfill units (Temporal, its tz data, Intl) are rarely hot: size over speed
         const job = 'case "$0" in *.cpp) exec ' + cxx + ' "$0" -o "${0%.cpp}.o";; */porf_temporal.c|*/porf_temporal.*.c|*/porf_tz.c|*/porf_tz.*.c|*/porf_intl.c|*/porf_intl.*.c) exec ' + cc + ' -Oz "$0" -o "${0%.c}.o";; *) exec ' + cc + ' "$0" -o "${0%.c}.o";; esac';
-        const xargs = 'xargs -0 -P ' + (Prefs.j ?? '$(getconf _NPROCESSORS_ONLN)') + ' -n 1 sh -c ';
+        const xargs = 'xargs -0 -r -P ' + (Prefs.j ?? '$(getconf _NPROCESSORS_ONLN)') + ' -n 1 sh -c ';
         const changed = [], added = new Set(), queued = new Set();
         let queue = null;
         // flags or a header changed: drop old objects first, an interrupted build must not leave any
@@ -296,8 +349,8 @@ export default (code, module = Prefs.module, opts = {}) => {
           for (const x of fs.readdirSync(buildDir)) if (x.endsWith('.o') && !queued.has(x)) fs.rmSync(`${buildDir}/${x}`);
           fs.writeFileSync(path, text);
         };
-        const stampFile = `${buildDir}/flags`;
-        if (!fs.existsSync(stampFile) || fs.readFileSync(stampFile, 'utf8') !== job) update(stampFile, job);
+        const stampFile = `${buildDir}/flags`, stamp = [ job, ccVersion, cxxVersion, profileHash ].join('\n');
+        if (!fs.existsSync(stampFile) || fs.readFileSync(stampFile, 'utf8') !== stamp) update(stampFile, stamp);
         const add = ({ name, c }) => {
           const path = `${buildDir}/${name}`;
           const same = fs.existsSync(path) && fs.readFileSync(path, 'utf8') === c;
@@ -327,7 +380,7 @@ export default (code, module = Prefs.module, opts = {}) => {
             const early = fs.openSync(statusPath, O_RDONLY | O_NONBLOCK);
             // queued jobs do nothing once the queue is removed
             spawn('sh', [ '-c', `exec 3> "$1"; ${xargs}'[ -e "$PORF_QUEUE" ] || exit 0; ${job}' < "$0" 3>&-; echo $? >&3`, queuePath, statusPath ],
-              { stdio: [ 'ignore', 'inherit', 'inherit' ], env: { ...process.env, PORF_QUEUE: queuePath } });
+              { stdio: [ 'ignore', 'inherit', 'inherit', 'ignore', lock ], env: { ...process.env, PORF_QUEUE: queuePath } });
             // blocks until sh opens both
             const blocking = fs.openSync(queuePath, 'w'), fd = fs.openSync(queuePath, O_WRONLY | O_NONBLOCK), status = fs.openSync(statusPath, 'r');
             fs.closeSync(early);
@@ -378,14 +431,18 @@ export default (code, module = Prefs.module, opts = {}) => {
         }
 
         // link in file order, not compile order
-        const objects = [ ...first, ...all ].filter(x => !x.name.endsWith('.h')).map(x => `${buildDir}/${x.name}`.replace(/\.c(pp)?$/, '.o'));
+        const units = [ ...first, ...all ].filter(x => !x.name.endsWith('.h')).map(x => x.name.replace(/\.c(pp)?$/, ''));
+        const objects = units.map(x => `${buildDir}/${x}.o`);
+        // units of modules no longer linked
+        const linked = new Set(units);
+        for (const x of fs.readdirSync(buildDir)) if (/\.(c|cpp|o)$/.test(x) && !linked.has(x.replace(/\.\w+$/, ''))) fs.rmSync(`${buildDir}/${x}`);
         if (logProgress) progressStart(`compiling ${changed.length}/${objects.length} units (using ${cc.split(' ')[0]})...`);
         const t5 = performance.now();
         if (queue) queue.finish();
           else if (changed.length > 0) {
             // biggest first, so no long unit starts last
             changed.sort((a, b) => b.size - a.size);
-            execSync(`${xargs}'${job}'`, { input: changed.map(x => x.path).join('\0'), stdio: [ 'pipe', 'inherit', 'inherit' ] });
+            execSync(`${xargs}'${job}'`, { input: changed.map(x => x.path).join('\0'), stdio: [ 'pipe', 'inherit', 'inherit', lock ] });
           }
         if (logProgress) progressDone(`compiled ${changed.length}/${objects.length} units (using ${cc.split(' ')[0]})`, t5);
         // thousands of object paths overflow the linker's arguments
@@ -395,20 +452,20 @@ export default (code, module = Prefs.module, opts = {}) => {
       const ccUnits = [ ...compiler, '-c', ...compileOnlyArgs ].join(' ');
 
       // uws shim is c++: compiled with the units, linked with c++
-      const uws = linkLibs.includes('uws') ? uwebsockets.uwsBuild(compiler.join(' '), cxx.join(' '), libs.cflags, linkLibs.includes('uws-ssl')) : null;
+      const uws = linkLibs.includes('uws') ? uwebsockets.uwsBuild(compiler.join(' '), cxx.join(' '), libs.cflags, linkLibs.includes('uws-ssl'), ccVersion + cxxVersion) : null;
       const linker = uws || adaLib ? cxx : compiler;
-      const cxxUnits = uws ? [ ...cxx, '-c', ...uws.cxxflags, ...compileOnlyArgs ].join(' ') : ccUnits;
+      // apple clang's outliner overwrites an argument with the return address in it
+      const cxxUnits = uws ? [ ...cxx, '-c', ...uws.cxxflags, ...compileOnlyArgs, ...(isClang && process.arch === 'arm64' ? [ '-mno-outline' ] : []) ].join(' ') : ccUnits;
       // the shim is the same for every program, cached per compiler and flags
-      const shimObj = uws ? path.join(path.dirname(uws.archive), `porf_uws-${hashId(cxxUnits + '\n' + uws.unit.c)}.o`) : null;
+      const shimObj = uws ? path.join(path.dirname(uws.archive), `porf_uws-${hashId([ cxxUnits, cxxVersion, uws.unit.c ].join('\n'))}.o`) : null;
       const shimCached = !!shimObj && fs.existsSync(shimObj);
       const objects = split ? compileUnits(cOut ? cOut.files : add => renderC(add && big && { onFile: x => {
         add(x);
         // only pgo's second build reads it back
-        const file = `${buildDirOf()}/${x.name}`;
+        const file = `${buildDir}/${x.name}`;
         Object.defineProperty(x, 'c', { get: () => fs.readFileSync(file, 'utf8') });
       } }).files, ccUnits, cxxUnits, uws && !shimCached ? [ uws.unit ] : []) : null;
       if (objects && uws) {
-        const buildDir = objects[0].slice(1, objects[0].lastIndexOf('/'));
         if (!shimCached) {
           const tmp = `${shimObj}.${process.pid}`;
           fs.copyFileSync(`${buildDir}/porf_uws.o`, tmp);
@@ -419,11 +476,18 @@ export default (code, module = Prefs.module, opts = {}) => {
           fs.writeFileSync(`${buildDir}/objects`, list.join('\n'));
         }
       }
+      // keep the last binary if nothing changed, macos vets new ones on first run
+      const mtime = x => fs.statSync(x).mtimeMs;
+      if (Prefs.run && objects && fs.existsSync(outFile) && !fs.readdirSync(buildDir).some(x => (x === 'flags' || x.endsWith('.o')) && mtime(`${buildDir}/${x}`) >= mtime(outFile))) {
+        if (logProgress) progressClear();
+        return;
+      }
+      const linkFile = Prefs.run ? `${outFile}.${process.pid}` : outFile;
       const args = [
         ...linker,
         ...(Prefs.musl ? [ '-static' ] : []),
         ...(objects ?? [ `${tmpDir}/porf.c`, ...compileOnlyArgs ]),
-        '-o', outFile, // set path for output
+        '-o', linkFile, // set path for output
         ...(uws ? [ uws.archive ] : []),
         ...(adaLib ? [ adaLib.archive ] : []),
         '-lm', // link math.h
@@ -433,8 +497,8 @@ export default (code, module = Prefs.module, opts = {}) => {
       ];
 
       if (Prefs.s) args.push('-s');
-      // bfd takes seconds on big apps
-      if (Prefs.lld !== false && process.platform === 'linux' && !Prefs.musl && !isTinyCC && !args.some(x => x.startsWith('-fuse-ld')) &&
+      // bfd takes seconds on big apps, lld cannot read gcc's lto objects
+      if (Prefs.lld !== false && (isClang || !Prefs.flto) && process.platform === 'linux' && !Prefs.musl && !isTinyCC && !args.some(x => x.startsWith('-fuse-ld')) &&
         spawnSync(linker[0], [ '-fuse-ld=lld', '-Wl,--version', '-o', '/dev/null' ], { stdio: 'ignore' }).status === 0) args.push('-fuse-ld=lld');
 
       if (logProgress) progressStart(`${objects ? 'linking' : 'compiling C to'} native (using ${linker[0]})...`);
@@ -445,6 +509,7 @@ export default (code, module = Prefs.module, opts = {}) => {
       });
       if (link.error) throw link.error;
       if (link.status !== 0) throw new Error(`${linker[0]} failed (${link.signal ?? `exit ${link.status}`})`);
+      if (Prefs.run) fs.renameSync(linkFile, outFile);
 
       if (logProgress) progressDone(`${objects ? 'linked' : 'compiled C to'} native (using ${linker[0]})`, t5);
 
@@ -472,6 +537,7 @@ export default (code, module = Prefs.module, opts = {}) => {
       } else native();
     } finally {
       if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (lock != null) fs.closeSync(lock);
     }
 
     return;

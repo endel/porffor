@@ -1,12 +1,19 @@
 // uWebSockets on the program's libuv loop, connections and requests are small int ids (conns, slots) for the js side
 #include "App.h"
+#ifdef PORF_UWS_SSL
+#include <openssl/ssl.h>
+#endif
 #include <uv.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -15,11 +22,22 @@ void porf_uws_on_request(int app, int conn, int slot, const char *method, size_t
   const char **headers, const size_t *header_lens, int header_count, int flags, const char *body, size_t body_len);
 void porf_uws_on_event(int kind, int id, const char *data, size_t len, int extra);
 void porf_uws_conn_close(int conn, int end);
+
+// uSockets' bsd.c
+extern int us_listen_backlog, us_listen_ipv6_only, us_listen_fd;
+
+#ifdef PORF_UWS_SSL
+// uSockets' crypto/openssl.c
+extern void (*us_ssl_on_cert_wait)(us_socket_t *s);
+extern int us_ssl_handshake_failed;
+struct us_internal_ssl_socket_t *ssl_on_data(struct us_internal_ssl_socket_t *s, void *data, int length);
+#endif
 }
 
 namespace {
 
-enum { DATA = 1, ABORTED = 2, WRITABLE = 3, OPEN = 4, CLOSE = 5, CLIENT_ERROR = 6 };
+enum { DATA = 1, ABORTED = 2, WRITABLE = 3, OPEN = 4, CLOSE = 5, CLIENT_ERROR = 6, SNI = 7, TRAILERS = 8 };
+enum { SNI_SELECTED = 1, SNI_WAITING = 2 };
 enum { HAS_BODY = 1, UPGRADE = 2, CLOSE_REQUESTED = 4, HTTP_1_0 = 8, NO_HOST = 16 };
 
 // a connection's own writes, past the http layer
@@ -30,9 +48,6 @@ struct Socket : uWS::AsyncSocket<SSL> {
   using uWS::AsyncSocket<SSL>::getBufferedAmount;
 };
 
-// bun's default maxRequestBodySize
-const size_t MAX_BUFFERED_BODY = 128 << 20;
-
 struct Slot {
   void *res = nullptr;
   bool ssl = false;
@@ -42,27 +57,35 @@ struct Slot {
   bool watching = false;
   bool released = false;
   bool paused = false;
-  // close the connection once the response is out (its header is the js side's)
+  // the request asked to close the connection after its response
   bool close = false;
   // a known-length body tryEnd could not write yet
   std::string pending;
+  size_t pending_sent = 0;
   uintmax_t total = 0;
-  std::string body;
 };
 
 struct Conn {
   us_socket_t *s = nullptr;
+  int app = -1;
   bool ssl = false;
   int slot = -1;
   // when its next request started arriving (uv_now), 0 once it is in
   uint64_t started = 0;
+  uint64_t bytes_read = 0;
+  // fin once what is buffered is out
+  bool ending = false;
+  // whether its handshake has a context from SNICallback
+  int sni = 0;
 };
 
 struct App {
   void *app = nullptr;
   bool ssl = false;
   us_listen_socket_t *listen = nullptr;
-  bool buffer_bodies = false;
+  size_t max_header_size = 16384;
+  bool whole_bodies = false;
+  bool sni = false;
 };
 
 // uSockets' libuv poll (internal/eventing/libuv.h)
@@ -105,16 +128,10 @@ int take_slot(uWS::HttpResponse<SSL> *res, int conn) {
     slot = (int)slots.size();
     slots.emplace_back();
   }
-  Slot &s = slots[slot];
-  s.res = res;
-  s.ssl = SSL;
-  s.conn = conn;
-  s.aborted = false;
-  s.done = false;
-  s.watching = false;
-  s.released = false;
-  s.paused = false;
-  s.close = false;
+  slots[slot] = {};
+  slots[slot].res = res;
+  slots[slot].ssl = SSL;
+  slots[slot].conn = conn;
   conns[conn].slot = slot;
   return slot;
 }
@@ -125,7 +142,6 @@ void maybe_free(int slot) {
   if (!s.released || (!s.aborted && !s.pending.empty())) return;
   s.res = nullptr;
   s.pending.clear();
-  s.body.clear();
   free_slots.push_back(slot);
 }
 
@@ -148,10 +164,63 @@ void watch_abort(int slot) {
   });
 }
 
-void close_after(int slot);
+template <bool SSL>
+void conn_close(int conn, bool end);
+
+// unsent bytes of a connection
+template <bool SSL>
+size_t buffered(int conn) {
+  const Conn &c = conns[conn];
+  const size_t pending = c.slot >= 0 && slots[c.slot].conn == conn ? slots[c.slot].pending.size() - slots[c.slot].pending_sent : 0;
+  return ((Socket<SSL> *)c.s)->getBufferedAmount() + pending;
+}
+
+// WRITABLE follows once the buffer is out
+template <bool SSL>
+void watch_writable(int conn) {
+  ((uWS::HttpResponse<SSL> *)conns[conn].s)->onWritable([conn](uintmax_t) {
+    us_socket_t *socket = conns[conn].s;
+    ((Socket<SSL> *)socket)->write(nullptr, 0, true, 0);
+    if (((Socket<SSL> *)socket)->getBufferedAmount() > 0) return true;
+
+    const int slot = conns[conn].slot;
+    const bool current = slot >= 0 && slots[slot].conn == conn;
+    if (current && !slots[slot].pending.empty()) {
+      Slot &s = slots[slot];
+      auto *res = (uWS::HttpResponse<SSL> *)s.res;
+      const uintmax_t before = res->getWriteOffset();
+      const auto [ok, responded] = res->tryEnd(std::string_view(s.pending).substr(s.pending_sent), s.total);
+      if (responded) s.done = true;
+      if (!ok) {
+        s.pending_sent += (size_t)(res->getWriteOffset() - before);
+        if (s.pending_sent > s.pending.size() / 2) {
+          s.pending.erase(0, s.pending_sent);
+          s.pending_sent = 0;
+        }
+        return true;
+      }
+      s.pending.clear();
+      s.pending_sent = 0;
+      if (s.released) maybe_free(slot);
+    }
+
+    if (conns[conn].ending) conn_close<SSL>(conn, true);
+    porf_uws_on_event(WRITABLE, conn, nullptr, 0, current ? slot : -1);
+    return true;
+  });
+}
+
+// whether all is out, else WRITABLE follows
+template <bool SSL>
+bool flushed(int conn) {
+  if (buffered<SSL>(conn) == 0) return true;
+  watch_writable<SSL>(conn);
+  return false;
+}
 
 // known-length body: what tryEnd leaves is kept and retried as the socket drains
-bool try_end(int slot, auto *res, std::string_view data) {
+template <bool SSL>
+bool try_end(int slot, uWS::HttpResponse<SSL> *res, std::string_view data) {
   Slot &s = slots[slot];
   if (!s.pending.empty()) {
     s.pending.append(data.data(), data.size());
@@ -164,21 +233,7 @@ bool try_end(int slot, auto *res, std::string_view data) {
   if (ok) return true;
   s.pending.assign(data.substr((size_t)(res->getWriteOffset() - before)));
   watch_abort(slot);
-  res->onWritable([slot, res](uintmax_t) {
-    Slot &s = slots[slot];
-    const uintmax_t before = res->getWriteOffset();
-    const auto [ok, responded] = res->tryEnd(s.pending, s.total);
-    if (responded) s.done = true;
-    if (!ok) {
-      s.pending.erase(0, (size_t)(res->getWriteOffset() - before));
-      return false;
-    }
-    s.pending.clear();
-    if (s.close) close_after(slot);
-    if (s.released) maybe_free(slot);
-      else porf_uws_on_event(WRITABLE, slot, nullptr, 0, 0);
-    return true;
-  });
+  watch_writable<SSL>(s.conn);
   return false;
 }
 
@@ -215,8 +270,8 @@ void on_request(int app, uWS::HttpResponse<SSL> *res, uWS::HttpRequest *req) {
   const bool has_body = !req->getHeader("transfer-encoding").empty() || (!content_length.empty() && content_length != "0");
   const std::string_view connection = req->getHeader("connection");
   const bool upgrade = req->getCaseSensitiveMethod() == "CONNECT" || (!req->getHeader("upgrade").empty() && has_token(connection, "upgrade"));
-  // uWebSockets closes after these itself
   const bool close = req->isAncient() || connection.length() == 5;
+  slots[slot].close = close;
   const int flags = (has_body ? HAS_BODY : 0) | (upgrade ? UPGRADE : 0) | (close ? CLOSE_REQUESTED : 0) | (req->isAncient() ? HTTP_1_0 : 0) |
     (req->getHeader("host").data() ? 0 : NO_HOST);
 
@@ -225,48 +280,50 @@ void on_request(int app, uWS::HttpResponse<SSL> *res, uWS::HttpRequest *req) {
     return;
   }
 
-  if (apps[app].buffer_bodies) {
-    // the request (and its headers) die with this callback: keep what the js side gets once the body is in
-    std::vector<std::string> parts;
-    parts.emplace_back(req->getCaseSensitiveMethod());
-    parts.emplace_back(req->getFullUrl());
-    for (auto [key, value] : *req) {
-      parts.emplace_back(key);
-      parts.emplace_back(value);
+  // a body that came whole with the head
+  if (apps[app].whole_bodies && !content_length.empty()) {
+    const char *end = content_length.data() + content_length.size();
+    size_t length;
+    const auto [parsed, error] = std::from_chars(content_length.data(), end, length);
+    if (error == std::errc() && parsed == end && length <= uWS::httpRemaining.size()) {
+      dispatch(app, conn, slot, req, flags, uWS::httpRemaining.substr(0, length));
+      return;
     }
-    watch_abort(slot);
-    res->onData([app, conn, slot, flags, parts = std::move(parts), res](std::string_view chunk, bool last) {
-      Slot &s = slots[slot];
-      if (s.aborted || s.done) return;
-      if (s.body.size() + chunk.size() > MAX_BUFFERED_BODY) {
-        // the slot is freed once the connection closes
-        s.body = std::string();
-        s.done = s.released = true;
-        res->writeStatus("413 Payload Too Large")->end({}, true);
-        return;
-      }
-      s.body.append(chunk.data(), chunk.size());
-      if (!last) return;
-      const char *names[UWS_HTTP_MAX_HEADERS_COUNT * 2];
-      size_t lens[UWS_HTTP_MAX_HEADERS_COUNT * 2];
-      int count = 0;
-      for (size_t i = 2; i < parts.size(); i++) {
-        names[count] = parts[i].data();
-        lens[count++] = parts[i].size();
-      }
-      const std::string body = std::move(s.body);
-      s.body.clear();
-      porf_uws_on_request(app, conn, slot, parts[0].data(), parts[0].size(), parts[1].data(), parts[1].size(), names, lens, count, flags, body.data(), body.size());
-    });
-    return;
   }
 
-  res->onData([slot](std::string_view chunk, bool last) {
+  res->onData([captured = slot](std::string_view chunk, bool last) {
+    // js closing the connection frees this closure
+    const int slot = captured;
+    if (slots[slot].aborted) return;
+    const std::string_view trailers = last ? std::exchange(uWS::httpTrailers, {}) : std::string_view();
+    // without the empty line
+    if (trailers.size() > 2) porf_uws_on_event(TRAILERS, slot, trailers.data(), trailers.size() - 4, 0);
     if (slots[slot].aborted) return;
     porf_uws_on_event(DATA, slot, chunk.data(), chunk.size(), last);
   });
   dispatch(app, conn, slot, req, flags, {});
 }
+
+#ifdef PORF_UWS_SSL
+int cert_wait(SSL *ssl, void *arg) {
+  Conn &c = conns[(intptr_t)arg];
+  if (c.sni == SNI_SELECTED || !SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name)) return 1;
+  return -1;
+}
+
+void ssl_resume(us_socket_t *s) {
+  ssl_on_data((us_internal_ssl_socket_t *)s, nullptr, 0);
+}
+
+// the handshake stopped at cert_wait
+void on_cert_wait(us_socket_t *s) {
+  const int conn = conn_ids[s];
+  if (conns[conn].sni == SNI_WAITING) return;
+  conns[conn].sni = SNI_WAITING;
+  porf_uws_on_event(SNI, conn, nullptr, 0, 0);
+  if (conns[conn].s == s && conns[conn].sni == SNI_SELECTED) ssl_resume(s);
+}
+#endif
 
 template <bool SSL>
 void on_connection(int app, uWS::HttpResponse<SSL> *res, int opened) {
@@ -280,11 +337,15 @@ void on_connection(int app, uWS::HttpResponse<SSL> *res, int opened) {
       conn = (int)conns.size();
       conns.emplace_back();
     }
+    conns[conn] = {};
     conns[conn].s = s;
+    conns[conn].app = app;
     conns[conn].ssl = SSL;
-    conns[conn].slot = -1;
     conns[conn].started = uv_now(loop);
     conn_ids[s] = conn;
+#ifdef PORF_UWS_SSL
+    if (apps[app].sni) SSL_set_cert_cb((::SSL *)us_socket_get_native_handle(1, s), cert_wait, (void *)(intptr_t)conn);
+#endif
     porf_uws_on_event(OPEN, conn, nullptr, (size_t)app, 0);
     return;
   }
@@ -299,14 +360,20 @@ void on_connection(int app, uWS::HttpResponse<SSL> *res, int opened) {
   if (slot >= 0 && slots[slot].conn == conn && slots[slot].res && !slots[slot].aborted) abort_slot(slot);
   conns[conn].s = nullptr;
   free_conns.push_back(conn);
-  porf_uws_on_event(CLOSE, conn, nullptr, 0, 0);
+  int handshake_failed = 0;
+#ifdef PORF_UWS_SSL
+  if (SSL) handshake_failed = us_ssl_handshake_failed;
+#endif
+  porf_uws_on_event(CLOSE, conn, nullptr, 0, handshake_failed);
 }
 
-// reads between requests start the next one (headersTimeout)
-void on_data(int, void *s) {
+// before a read is parsed: reads between requests start the next one (headersTimeout)
+void on_data(int, void *s, int length) {
   const auto it = conn_ids.find((us_socket_t *)s);
   if (it == conn_ids.end()) return;
   Conn &c = conns[it->second];
+  c.bytes_read += length;
+  uWS::MAX_FALLBACK_SIZE = apps[c.app].max_header_size;
   if (c.started == 0 && (c.slot < 0 || slots[c.slot].conn != it->second || slots[c.slot].released)) c.started = uv_now(loop);
 }
 
@@ -331,56 +398,78 @@ bool live(int slot) {
   return !s.aborted && !s.done && s.res;
 }
 
-template <bool SSL>
-void conn_write(us_socket_t *s, const char *data, size_t len) {
-  Socket<SSL> *socket = (Socket<SSL> *)s;
-  socket->uncork();
-  socket->write(data, (int)len);
+// node style address into buf, returns its length (0 for unix sockets)
+size_t address_text(int fd, bool remote, char *buf, size_t cap, int *port) {
+  sockaddr_storage addr;
+  socklen_t len = sizeof(addr);
+  if (remote ? getpeername(fd, (sockaddr *)&addr, &len) : getsockname(fd, (sockaddr *)&addr, &len)) return 0;
+  const sockaddr_in *in = (sockaddr_in *)&addr;
+  const sockaddr_in6 *in6 = (sockaddr_in6 *)&addr;
+  const bool v6 = addr.ss_family == AF_INET6;
+  if (!v6 && addr.ss_family != AF_INET) return 0;
+  inet_ntop(addr.ss_family, v6 ? (const void *)&in6->sin6_addr : &in->sin_addr, buf, (socklen_t)cap);
+  *port = ntohs(v6 ? in6->sin6_port : in->sin_port);
+  return strlen(buf);
 }
 
 template <bool SSL>
-void conn_close(us_socket_t *s, bool end) {
-  Socket<SSL> *socket = (Socket<SSL> *)s;
+bool conn_write(int conn, const char *data, size_t len) {
+  Socket<SSL> *socket = (Socket<SSL> *)conns[conn].s;
   socket->uncork();
+  socket->write(data, (int)len);
+  return flushed<SSL>(conn);
+}
+
+template <bool SSL>
+void conn_close(int conn, bool end) {
+  us_socket_t *s = conns[conn].s;
+  ((Socket<SSL> *)s)->uncork();
   if (!end) {
     us_socket_close(SSL, s, 0, nullptr);
     return;
   }
-  // fin once what is buffered drains
-  if (socket->getBufferedAmount() > 0) {
-    ((uWS::HttpResponse<SSL> *)s)->onWritable([s](uintmax_t) {
-      Socket<SSL> *socket = (Socket<SSL> *)s;
-      socket->write(nullptr, 0, true, 0);
-      if (socket->getBufferedAmount() == 0) conn_close<SSL>(s, true);
-      return true;
-    });
-    return;
-  }
+  conns[conn].ending = true;
+  if (!flushed<SSL>(conn)) return;
   // closed by the client's fin (or the timeout): closing now would reset it over an unread request body
   us_socket_shutdown(SSL, s);
   us_socket_timeout(SSL, s, 10);
 }
 
-// not uWS's close (it writes its header mid-body), which still closes requests asking it to
-void close_after(int slot) {
-  Slot &s = slots[slot];
-  if (!s.pending.empty()) return;
-  s.close = false;
-  porf_uws_conn_close(s.conn, 1);
+// status and headers, returns whether there is a transfer-encoding
+template <bool SSL>
+bool write_fields(uWS::HttpResponse<SSL> *res, std::string_view status, const char **headers, const size_t *header_lens, int header_count, bool date) {
+  bool transfer_encoding = false;
+  res->writeStatus(status);
+  for (int i = 0; i < header_count; i += 2) {
+    const std::string_view name(headers[i], header_lens[i]);
+    if (name.size() == 4 && strncasecmp(name.data(), "date", 4) == 0) date = false;
+      else if (name.size() == 17 && strncasecmp(name.data(), "transfer-encoding", 17) == 0) transfer_encoding = true;
+    res->writeHeader(name, std::string_view(headers[i + 1], header_lens[i + 1]));
+  }
+  if (!date) res->skipDate();
+  return transfer_encoding;
+}
+
+// a finished response, uWS's close writes its header mid-body
+template <bool SSL>
+bool responded(int slot, bool close) {
+  const int conn = slots[slot].conn;
+  if (close || slots[slot].close) conn_close<SSL>(conn, true);
+  return flushed<SSL>(conn);
 }
 
 }
 
 extern "C" {
 
-int porf_uws_app_new(void *uv_loop, int buffer_bodies, int ssl) {
+int porf_uws_app_new(void *uv_loop, int whole_bodies, int ssl) {
   uWS::Loop::get(uv_loop);
   loop = (uv_loop_t *)uv_loop;
   uWS::httpDataHandler = on_data;
   uWS::httpErrorHandler = on_client_error;
   const int id = (int)apps.size();
   apps.emplace_back();
-  apps[id].buffer_bodies = buffer_bodies != 0;
+  apps[id].whole_bodies = whole_bodies != 0;
 #ifdef PORF_UWS_SSL
   // its SSL_CTX is set up by the js side (porf_uws_ssl_ctx)
   apps[id].ssl = ssl != 0;
@@ -404,28 +493,56 @@ int porf_uws_app_new(void *uv_loop, int buffer_bodies, int ssl) {
 void *porf_uws_ssl_ctx(int app) {
   return ((uWS::SSLApp *)apps[app].app)->getNativeHandle();
 }
-#endif
 
-// the header size limit, shared by all servers
-void porf_uws_max_header_size(double size) {
-  uWS::MAX_FALLBACK_SIZE = (size_t)size;
+// connections with a servername wait for porf_uws_ssl_selected
+void porf_uws_ssl_sni(int app) {
+  us_ssl_on_cert_wait = on_cert_wait;
+  apps[app].sni = true;
 }
 
-// the bound port (0 for a unix socket path), or -errno if listening failed
-int porf_uws_listen(int app, const char *host, int port, const char *path) {
+void porf_uws_ssl_selected(int conn) {
+  conns[conn].sni = SNI_SELECTED;
+}
+
+void porf_uws_ssl_resume(int conn) {
+  ssl_resume(conns[conn].s);
+}
+
+void *porf_uws_ssl(int conn) {
+  return us_socket_get_native_handle(1, conns[conn].s);
+}
+#endif
+
+void porf_uws_max_header_size(int app, double size) {
+  apps[app].max_header_size = (size_t)size;
+}
+
+// 0 or -errno. flags: 1 ipv6 only, 2 reuse port. fd: a bound socket or -1
+int porf_uws_listen(int app, const char *host, int port, const char *path, int flags, int backlog, int fd) {
+#if defined(__APPLE__)
+  // libuv has the option but doesn't balance
+  if (flags & 2) return -ENOTSUP;
+#endif
   App &a = apps[app];
   a.listen = nullptr;
+  us_listen_ipv6_only = flags & 1;
+  us_listen_backlog = backlog;
+  us_listen_fd = fd;
   errno = 0;
   auto done = [&a](us_listen_socket_t *socket) {
     a.listen = socket;
   };
+  const int options = flags & 2 ? LIBUS_LISTEN_DEFAULT : LIBUS_LISTEN_EXCLUSIVE_PORT;
   with_app(app, [&](auto *x) {
     if (path) x->listen(done, path);
-      else if (*host) x->listen(host, port, LIBUS_LISTEN_EXCLUSIVE_PORT, done);
-      else x->listen(port, LIBUS_LISTEN_EXCLUSIVE_PORT, done);
+      else if (*host) x->listen(host, port, options, done);
+      else x->listen(port, options, done);
   });
-  if (!a.listen) return errno ? -errno : -EADDRINUSE;
-  return path ? 0 : us_socket_local_port(a.ssl, (us_socket_t *)a.listen);
+  us_listen_fd = -1;
+  if (a.listen) return 0;
+  // not a socket
+  if (fd != -1 && (errno == ENOTSOCK || errno == EBADF)) return -EINVAL;
+  return errno ? -errno : -EADDRINUSE;
 }
 
 void porf_uws_close(int app) {
@@ -455,70 +572,69 @@ void porf_uws_release(int slot) {
 }
 
 // whole response: status, header pairs, body; no_body (head, 204, 304) sends none, with reported (>= 0) as its length
-void porf_uws_end(int slot, const char *status, size_t status_len, const char **headers, const size_t *header_lens, int header_count,
-  const char *body, size_t body_len, int no_body, double reported, int close) {
-  if (!live(slot)) return;
+// 0 if some is still buffered, WRITABLE follows
+int porf_uws_end(int slot, const char *status, size_t status_len, const char **headers, const size_t *header_lens, int header_count,
+  const char *body, size_t body_len, int no_body, double reported, int close, int date) {
+  if (!live(slot)) return 1;
   slots[slot].done = true;
-  with_res(slot, [=](auto *res) {
+  bool out = true;
+  with_res(slot, [&]<bool SSL>(uWS::HttpResponse<SSL> *res) {
     res->cork([=]() {
-      res->writeStatus(std::string_view(status, status_len));
-      for (int i = 0; i < header_count; i += 2) res->writeHeader(std::string_view(headers[i], header_lens[i]), std::string_view(headers[i + 1], header_lens[i + 1]));
+      write_fields(res, std::string_view(status, status_len), headers, header_lens, header_count, date != 0);
       if (!no_body) res->end(std::string_view(body, body_len));
         else if (reported >= 0) res->endWithoutBody((size_t)reported);
         else res->endWithoutBody(std::nullopt);
     });
+    out = responded<SSL>(slot, close != 0);
   });
-  if (close) close_after(slot);
+  return out;
 }
 
-void porf_uws_write_head(int slot, const char *status, size_t status_len, const char **headers, const size_t *header_lens, int header_count, double total, int has_body) {
+void porf_uws_write_head(int slot, const char *status, size_t status_len, const char **headers, const size_t *header_lens, int header_count, double total, int has_body, int date) {
   if (!live(slot)) return;
   with_res(slot, [=](auto *res) {
     res->cork([=]() {
-      res->writeStatus(std::string_view(status, status_len));
-      for (int i = 0; i < header_count; i += 2) res->writeHeader(std::string_view(headers[i], header_lens[i]), std::string_view(headers[i + 1], header_lens[i + 1]));
-      res->endHead(total >= 0 ? std::optional<uintmax_t>((uintmax_t)total) : std::nullopt, has_body != 0);
+      const bool transfer_encoding = write_fields(res, std::string_view(status, status_len), headers, header_lens, header_count, date != 0);
+      res->endHead(total >= 0 ? std::optional<uintmax_t>((uintmax_t)total) : std::nullopt, has_body != 0, transfer_encoding);
     });
   });
 }
 
-// a body chunk: chunked, or part of total bytes when the length is known; 0 = backpressure, 'writable' follows
+// a chunk, or part of total bytes. 0 as for end
 int porf_uws_write(int slot, const char *data, size_t len, double total) {
   if (!live(slot)) return 1;
-  bool ok = true;
-  with_res(slot, [&](auto *res) {
+  bool out = true;
+  with_res(slot, [&]<bool SSL>(uWS::HttpResponse<SSL> *res) {
     res->cork([&]() {
       if (total >= 0) {
         slots[slot].total = (uintmax_t)total;
-        ok = try_end(slot, res, std::string_view(data, len));
-      } else ok = res->write(std::string_view(data, len));
+        try_end(slot, res, std::string_view(data, len));
+      } else res->write(std::string_view(data, len));
     });
-    if (!ok && total < 0) {
-      watch_abort(slot);
-      res->onWritable([slot](uintmax_t) {
-        porf_uws_on_event(WRITABLE, slot, nullptr, 0, 0);
-        return true;
-      });
-    }
+    out = flushed<SSL>(slots[slot].conn);
+    if (!out) watch_abort(slot);
   });
-  return ok;
+  return out;
 }
 
-// the last chunk: chunked end, or the rest of a known length
-void porf_uws_finish(int slot, const char *data, size_t len, double total, int close) {
-  if (!live(slot)) return;
+// the last chunk, or the rest of a known length. 0 as for end
+int porf_uws_finish(int slot, const char *data, size_t len, double total, int close) {
   Slot &s = slots[slot];
+  if (s.aborted || !s.res) return 1;
+  // writing the whole length completed it already
+  const bool done = s.done;
   s.done = true;
-  s.close = close != 0;
-  with_res(slot, [&](auto *res) {
-    res->cork([&]() {
+  bool out = true;
+  with_res(slot, [&]<bool SSL>(uWS::HttpResponse<SSL> *res) {
+    if (!done) res->cork([&]() {
       if (total >= 0) {
-        s.total = (uintmax_t)total;
+        slots[slot].total = (uintmax_t)total;
         try_end(slot, res, std::string_view(data, len));
       } else res->end(std::string_view(data, len));
     });
+    out = responded<SSL>(slot, close != 0);
   });
-  if (s.close) close_after(slot);
+  return out;
 }
 
 void porf_uws_write_continue(int slot) {
@@ -532,14 +648,21 @@ void porf_uws_pause(int slot, int pause) {
   pause_reading(s, s.paused);
 }
 
-// bytes straight onto a connection, past what is corked
-void porf_uws_conn_write(int conn, const char *data, size_t len) {
+// raw bytes past what is corked, 0 as for end
+int porf_uws_conn_write(int conn, const char *data, size_t len) {
   const Conn &c = conns[conn];
-  if (!c.s) return;
+  if (!c.s) return 1;
 #ifdef PORF_UWS_SSL
-  if (c.ssl) return conn_write<true>(c.s, data, len);
+  if (c.ssl) return conn_write<true>(conn, data, len);
 #endif
-  conn_write<false>(c.s, data, len);
+  return conn_write<false>(conn, data, len);
+}
+
+double porf_uws_buffered(int conn) {
+#ifdef PORF_UWS_SSL
+  if (conns[conn].ssl) return (double)buffered<true>(conn);
+#endif
+  return (double)buffered<false>(conn);
 }
 
 // flushes what was written first; end: FIN once what is buffered is out, else close at once
@@ -547,9 +670,13 @@ void porf_uws_conn_close(int conn, int end) {
   const Conn &c = conns[conn];
   if (!c.s) return;
 #ifdef PORF_UWS_SSL
-  if (c.ssl) return conn_close<true>(c.s, end);
+  if (c.ssl) return conn_close<true>(conn, end);
 #endif
-  conn_close<false>(c.s, end);
+  conn_close<false>(conn, end);
+}
+
+int porf_uws_conn_of(int slot) {
+  return slots[slot].conn;
 }
 
 // ms since the connection's next request started arriving, or -1
@@ -558,12 +685,21 @@ double porf_uws_receiving(int conn) {
   return c.started ? (double)(uv_now(loop) - c.started) : -1;
 }
 
-// hands the connection to a node socket (upgrade, connect): dup'd fd and bytes read past the request, -1 for tls
-int porf_uws_detach(int slot, const char **head, size_t *head_len) {
+// hands the connection to a node socket: dup'd fd, bytes past the request, SSL or NULL
+int porf_uws_detach(int slot, const char **head, size_t *head_len, void **ssl) {
   Slot &s = slots[slot];
   const int conn = s.conn;
   us_socket_t *socket = conns[conn].s;
-  if (conns[conn].ssl) return -1;
+  const bool secure = conns[conn].ssl;
+#ifdef PORF_UWS_SSL
+  if (secure) {
+    ((Socket<true> *)socket)->uncork();
+    *ssl = us_socket_get_native_handle(1, socket);
+    SSL_up_ref((::SSL *)*ssl);
+  }
+#endif
+  // flush what earlier responses corked first
+  if (!secure) ((Socket<false> *)socket)->uncork();
   *head = uWS::httpRemaining.data();
   *head_len = uWS::httpRemaining.size();
   const int fd = dup(us_poll_fd((us_poll_t *)socket));
@@ -573,20 +709,18 @@ int porf_uws_detach(int slot, const char **head, size_t *head_len) {
   conn_ids.erase(socket);
   conns[conn].s = nullptr;
   free_conns.push_back(conn);
-  us_socket_close(0, socket, 0, nullptr);
+  us_socket_close(secure, socket, 0, nullptr);
   return fd;
 }
 
-// remote address text (as node writes it) into buf, returns its length; port out
-size_t porf_uws_remote(int conn, char *buf, size_t cap, int *port) {
-  const Conn &c = conns[conn];
-  if (!c.s) return 0;
-  char ip[16];
-  int len = sizeof(ip);
-  us_socket_remote_address(c.ssl, c.s, ip, &len);
-  if (!inet_ntop(len == 4 ? AF_INET : AF_INET6, ip, buf, (socklen_t)cap)) return 0;
-  *port = us_socket_remote_port(c.ssl, c.s);
-  return strlen(buf);
+// address of a connection's local (0) or remote (1) end, or an app's (2)
+size_t porf_uws_address(int id, int which, char *buf, size_t cap, int *port) {
+  us_poll_t *poll = which == 2 ? (us_poll_t *)apps[id].listen : (us_poll_t *)conns[id].s;
+  return address_text(us_poll_fd(poll), which == 1, buf, cap, port);
+}
+
+double porf_uws_bytes_read(int conn) {
+  return (double)conns[conn].bytes_read;
 }
 
 }

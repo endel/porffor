@@ -37,6 +37,7 @@ class MessagePort extends EventEmitter {
     // once moved to another process, where messages go instead
     this._forward = null;
     this._queue = [];
+    this._queueHead = 0;
     this._started = false;
     this._closed = false;
     this._ref = true;
@@ -73,8 +74,21 @@ class MessagePort extends EventEmitter {
     if (!this._started || this._scheduled || this._queue.length === 0) return;
     this._scheduled = true;
     setImmediate(() => {
-      while (this._started && this._queue.length > 0) this.emit('message', this._queue.shift());
-      this._scheduled = false;
+      try {
+        while (this._started && this._queueHead < this._queue.length) {
+          const value = this._queue[this._queueHead];
+          this._queue[this._queueHead++] = undefined;
+          this.emit('message', value);
+        }
+      } finally {
+        if (this._queueHead === this._queue.length) {
+          this._queue = [];
+          this._queueHead = 0;
+        }
+        this._scheduled = false;
+        // what a throwing listener left
+        this._schedule();
+      }
     });
   }
 
@@ -269,22 +283,21 @@ export let isMainThread = true, parentPort = null, workerData = null, threadId =
 const readLine = fd => {
   let line;
   Porffor.c`{
-  size_t cap = 4096;
-  char *buf = malloc(cap);
-  ssize_t n = 0, end = -1;
-  const struct timespec nap = { 0, 1000000 };
-  fcntl((i32)porf_jv_val(${fd}), F_SETFL, fcntl((i32)porf_jv_val(${fd}), F_GETFL) & ~O_NONBLOCK);
-  while (end < 0) {
-    n = recv((i32)porf_jv_val(${fd}), buf, cap, MSG_PEEK);
+  const i32 f = (i32)porf_jv_val(${fd});
+  size_t cap = 65536, len = 0;
+  char *buf = malloc(cap), *end = NULL;
+  fcntl(f, F_SETFL, fcntl(f, F_GETFL) & ~O_NONBLOCK);
+  while (!end) {
+    if (len == cap) buf = realloc(buf, cap *= 2);
+    char *at = buf + len;
+    ssize_t n = recv(f, at, cap - len, MSG_PEEK);
     if (n <= 0) break;
-    for (ssize_t i = 0; i < n; i++) if (buf[i] == '\n') { end = i; break; }
-    if (end < 0 && (size_t)n == cap) buf = realloc(buf, cap *= 2);
-      else if (end < 0) nanosleep(&nap, NULL);
+    end = memchr(at, '\n', n);
+    if (end) n = end + 1 - at;
+    recv(f, at, n, 0);
+    len += n;
   }
-  if (end >= 0) {
-    recv((i32)porf_jv_val(${fd}), buf, end + 1, 0);
-    ${line} = porf_node_str(buf, end);
-  } else ${line} = porf_node_str("{}", 2);
+  ${line} = end ? porf_node_str(buf, end - buf) : porf_node_str("{}", 2);
   free(buf);
 }`;
   return line;
@@ -310,7 +323,7 @@ if (process.env.PORFFOR_WORKER) {
   const channel = setupChannel(parent, handle, 'json');
 
   parentPort = new MessagePort();
-  parentPort._peer = { post: (value, ports) => link.send('NODE_WORKER_MSG', value, ports), close: () => {} };
+  parentPort._peer = { post: (value, ports) => link.send('NODE_WORKER_MSG', value, ports), close: () => channel.unref() };
   parentPort.on('newListener', name => {
     if (name === 'message') channel.refCounted();
   });

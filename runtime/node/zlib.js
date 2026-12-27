@@ -1,10 +1,10 @@
 import './c-helpers.js';
 import { Buffer } from './buffer.js';
 import { Transform, finished } from './stream.js';
-import { nextTick, queueWork } from './internal/loop.js';
-import { setImmediate } from './timers.js';
-import { errZlibInitializationFailed } from './internal/errors.js';
-import { validateFunction } from './internal/validators.js';
+import { nextTick } from './internal/loop.js';
+import { queueWork } from './internal/uv.js';
+import { errBufferTooLarge, errInvalidArgType, errOutOfRange, errTrailingJunkAfterStreamEnd, errZlibInitializationFailed } from './internal/errors.js';
+import { validateBoolean, validateFunction, validateNumber } from './internal/validators.js';
 
 Porffor.link`zlib`;
 Porffor.link`static libbrotlienc`;
@@ -18,26 +18,48 @@ Porffor.c`
 #include <zstd.h>
 #include <zstd_errors.h>
 
-enum {
-  PORF_Z_DEFLATE = 1, PORF_Z_INFLATE, PORF_Z_GZIP, PORF_Z_GUNZIP, PORF_Z_DEFLATERAW, PORF_Z_INFLATERAW, PORF_Z_UNZIP,
-  PORF_Z_BROTLI_DECODE, PORF_Z_BROTLI_ENCODE, PORF_Z_ZSTD_COMPRESS = 10, PORF_Z_ZSTD_DECOMPRESS
-};
+enum { PORF_Z_DEFLATE = 1, PORF_Z_INFLATE, PORF_Z_GZIP, PORF_Z_GUNZIP, PORF_Z_DEFLATERAW, PORF_Z_INFLATERAW, PORF_Z_UNZIP };
 
+typedef struct porf_z porf_z;
+// a library's one direction, only linked by programs using its class
 typedef struct {
+  void (*start)(porf_z*);
+  void (*reset)(porf_z*);
+  void (*run)(porf_z*);
+  // the last run's errno with msg and code set, 0 without an error
+  i32 (*error)(porf_z*);
+  i32 (*param)(porf_z*, f64 key, f64 value);
+  void (*end)(porf_z*);
+} porf_z_engine;
+
+struct porf_z {
+  const porf_z_engine *engine;
   i32 mode, flush, err;
+  // one: anything after the first gzip member or zstd frame is garbage
+  i32 one, ended;
+  i32 level, bits, mem_level, strategy;
+  f64 pledged;
   const u8 *in;
   u8 *out;
   size_t in_len, out_len;
   u8 *dict;
   size_t dict_len;
   z_stream z;
-  BrotliEncoderState *benc;
-  BrotliDecoderState *bdec;
-  ZSTD_CCtx *cctx;
-  ZSTD_DCtx *dctx;
+  void *state;
+  BrotliEncoderPreparedDictionary *bdict;
   size_t result;
   const char *msg, *code;
-} porf_z;
+};
+
+static i32 porf_z_fail(porf_z *s, const char *msg, const char *code, i32 err) {
+  s->msg = msg;
+  s->code = code;
+  return err;
+}
+
+static i32 porf_z_eof(porf_z *s) {
+  return porf_z_fail(s, "unexpected end of file", "Z_BUF_ERROR", Z_BUF_ERROR);
+}
 
 static i32 porf_z_deflating(porf_z *s) {
   return s->mode == PORF_Z_DEFLATE || s->mode == PORF_Z_GZIP || s->mode == PORF_Z_DEFLATERAW;
@@ -51,90 +73,41 @@ static i32 porf_z_dict(porf_z *s) {
   return Z_OK;
 }
 
-static void porf_z_brotli_init(porf_z *s) {
-  if (s->mode == PORF_Z_BROTLI_ENCODE) {
-    if (s->benc) BrotliEncoderDestroyInstance(s->benc);
-    s->benc = BrotliEncoderCreateInstance(NULL, NULL, NULL);
-  } else {
-    if (s->bdec) BrotliDecoderDestroyInstance(s->bdec);
-    s->bdec = BrotliDecoderCreateInstance(NULL, NULL, NULL);
-  }
+static void porf_z_zlib_start(porf_z *s) {
+  s->err = porf_z_deflating(s) ? deflateInit2(&s->z, s->level, Z_DEFLATED, s->bits, s->mem_level, s->strategy) : inflateInit2(&s->z, s->bits);
+  if (s->err == Z_OK) s->err = porf_z_dict(s);
 }
 
-static void porf_z_reset(porf_z *s) {
-  if (s->mode == PORF_Z_ZSTD_COMPRESS) {
-    ZSTD_CCtx_reset(s->cctx, ZSTD_reset_session_only);
-  } else if (s->mode == PORF_Z_ZSTD_DECOMPRESS) {
-    ZSTD_DCtx_reset(s->dctx, ZSTD_reset_session_only);
-  } else if (s->mode >= PORF_Z_BROTLI_DECODE) {
-    porf_z_brotli_init(s);
-  } else {
-    if (porf_z_deflating(s)) deflateReset(&s->z);
-      else inflateReset(&s->z);
-    porf_z_dict(s);
-  }
+static void porf_z_zlib_reset(porf_z *s) {
+  if (porf_z_deflating(s)) deflateReset(&s->z);
+    else inflateReset(&s->z);
+  porf_z_dict(s);
 }
 
-static void porf_z_run(void *arg) {
-  porf_z *s = arg;
-  if (s->mode <= PORF_Z_UNZIP) {
-    z_stream *z = &s->z;
-    z->next_in = (Bytef*)s->in;
-    z->avail_in = (uInt)s->in_len;
-    z->next_out = s->out;
-    z->avail_out = (uInt)s->out_len;
-    if (porf_z_deflating(s)) {
-      s->err = deflate(z, s->flush);
-    } else {
-      s->err = inflate(z, s->flush);
-      if (s->err == Z_NEED_DICT && s->dict_len && s->mode != PORF_Z_INFLATERAW) {
-        s->err = inflateSetDictionary(z, s->dict, (uInt)s->dict_len);
-        if (s->err == Z_OK) s->err = inflate(z, s->flush);
-          else if (s->err == Z_DATA_ERROR) s->err = Z_NEED_DICT;
-      }
-      // more gzip members, unless what follows is zero padding
-      while (s->err == Z_STREAM_END && z->avail_in > 0 && (s->mode == PORF_Z_GUNZIP ? z->next_in[0] != 0x00 : s->mode == PORF_Z_UNZIP && z->next_in[0] == 0x1f)) {
-        inflateReset(z);
-        s->err = inflate(z, s->flush);
-      }
+static void porf_z_zlib_run(porf_z *s) {
+  z_stream *z = &s->z;
+  z->next_in = (Bytef*)s->in;
+  z->avail_in = (uInt)s->in_len;
+  z->next_out = s->out;
+  z->avail_out = (uInt)s->out_len;
+  if (porf_z_deflating(s)) {
+    s->err = deflate(z, s->flush);
+  } else {
+    if (s->mode == PORF_Z_UNZIP && s->in_len) s->mode = s->in[0] == 0x1f ? PORF_Z_GUNZIP : PORF_Z_INFLATE;
+    s->err = inflate(z, s->flush);
+    if (s->err == Z_NEED_DICT && s->dict_len && s->mode != PORF_Z_INFLATERAW) {
+      s->err = inflateSetDictionary(z, s->dict, (uInt)s->dict_len);
+      if (s->err == Z_OK) s->err = inflate(z, s->flush);
+        else if (s->err == Z_DATA_ERROR) s->err = Z_NEED_DICT;
     }
-    s->in_len = z->avail_in;
-    s->out_len = z->avail_out;
-  } else if (s->mode == PORF_Z_ZSTD_COMPRESS) {
-    ZSTD_inBuffer in = { s->in, s->in_len, 0 };
-    ZSTD_outBuffer out = { s->out, s->out_len, 0 };
-    s->result = ZSTD_compressStream2(s->cctx, &out, &in, (ZSTD_EndDirective)s->flush);
-    s->in_len = in.size - in.pos;
-    s->out_len = out.size - out.pos;
-  } else if (s->mode == PORF_Z_ZSTD_DECOMPRESS) {
-    // between frames with no input left
-    if (s->result == 0 && s->in_len == 0) return;
-    ZSTD_inBuffer in = { s->in, s->in_len, 0 };
-    ZSTD_outBuffer out = { s->out, s->out_len, 0 };
-    // a finished frame stops decoding, carry on into the next
-    do s->result = ZSTD_decompressStream(s->dctx, &out, &in);
-    while (s->result == 0 && in.pos < in.size && out.pos < out.size);
-    s->in_len = in.size - in.pos;
-    s->out_len = out.size - out.pos;
-  } else {
-    size_t avail_in = s->in_len, avail_out = s->out_len;
-    const u8 *next_in = s->in;
-    u8 *next_out = s->out;
-    if (s->mode == PORF_Z_BROTLI_ENCODE) s->result = BrotliEncoderCompressStream(s->benc, (BrotliEncoderOperation)s->flush, &avail_in, &next_in, &avail_out, &next_out, NULL);
-      else s->result = BrotliDecoderDecompressStream(s->bdec, &avail_in, &next_in, &avail_out, &next_out, NULL);
-    s->in_len = avail_in;
-    s->out_len = avail_out;
+    // more gzip members, unless what follows is zero padding
+    while (!s->one && s->err == Z_STREAM_END && z->avail_in > 0 && s->mode == PORF_Z_GUNZIP && z->next_in[0] != 0x00) {
+      inflateReset(z);
+      s->err = inflate(z, s->flush);
+    }
   }
-}
-
-static i32 porf_z_fail(porf_z *s, const char *msg, const char *code, i32 err) {
-  s->msg = msg;
-  s->code = code;
-  return err;
-}
-
-static i32 porf_z_eof(porf_z *s) {
-  return porf_z_fail(s, "unexpected end of file", "Z_BUF_ERROR", Z_BUF_ERROR);
+  s->in_len = z->avail_in;
+  s->out_len = z->avail_out;
 }
 
 static const char *porf_z_code(i32 err) {
@@ -149,40 +122,165 @@ static const char *porf_z_code(i32 err) {
   return "Z_UNKNOWN_ERROR";
 }
 
-// the last run's errno with msg and code set, 0 without an error
-static i32 porf_z_error(porf_z *s) {
-  if (s->mode <= PORF_Z_UNZIP) {
-    switch (s->err) {
-      case Z_OK: case Z_BUF_ERROR:
-        return s->out_len != 0 && s->flush == Z_FINISH ? porf_z_eof(s) : 0;
-      case Z_STREAM_END:
-        return 0;
-      case Z_NEED_DICT:
-        return porf_z_fail(s, s->dict_len ? "Bad dictionary" : "Missing dictionary", "Z_NEED_DICT", Z_NEED_DICT);
-    }
-    return porf_z_fail(s, s->z.msg ? s->z.msg : "Zlib error", porf_z_code(s->err), s->err);
+static i32 porf_z_zlib_error(porf_z *s) {
+  switch (s->err) {
+    case Z_OK: case Z_BUF_ERROR:
+      return s->out_len != 0 && s->flush == Z_FINISH ? porf_z_eof(s) : 0;
+    case Z_STREAM_END:
+      return 0;
+    case Z_NEED_DICT:
+      return porf_z_fail(s, s->dict_len ? "Bad dictionary" : "Missing dictionary", "Z_NEED_DICT", Z_NEED_DICT);
   }
+  return porf_z_fail(s, s->z.msg ? s->z.msg : "Zlib error", porf_z_code(s->err), s->err);
+}
 
-  if (s->mode == PORF_Z_BROTLI_ENCODE) return s->result ? 0 : porf_z_fail(s, "Compression failed", "ERR_BROTLI_COMPRESSION_FAILED", -1);
-  if (s->mode == PORF_Z_BROTLI_DECODE) {
-    if (s->result == BROTLI_DECODER_RESULT_ERROR) return porf_z_fail(s, "Decompression failed", "ERR_BROTLI_DECOMPRESSION_FAILED", BrotliDecoderGetErrorCode(s->bdec));
-    return s->flush == BROTLI_OPERATION_FINISH && s->result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT ? porf_z_eof(s) : 0;
-  }
+// ignored
+static i32 porf_z_zlib_param(porf_z *s, f64 key, f64 value) {
+  return 1;
+}
 
-  if (s->mode == PORF_Z_ZSTD_COMPRESS) return ZSTD_isError(s->result) ? porf_z_fail(s, ZSTD_getErrorName(s->result), "ERR_ZSTD_COMPRESSION_FAILED", ZSTD_getErrorCode(s->result)) : 0;
+static void porf_z_zlib_end(porf_z *s) {
+  if (porf_z_deflating(s)) deflateEnd(&s->z);
+    else inflateEnd(&s->z);
+}
+
+static const porf_z_engine porf_z_zlib = { porf_z_zlib_start, porf_z_zlib_reset, porf_z_zlib_run, porf_z_zlib_error, porf_z_zlib_param, porf_z_zlib_end };
+
+static void porf_z_brotli_enc_start(porf_z *s) {
+  if (s->state) BrotliEncoderDestroyInstance(s->state);
+  s->state = BrotliEncoderCreateInstance(NULL, NULL, NULL);
+  if (s->dict_len && !s->bdict) s->bdict = BrotliEncoderPrepareDictionary(BROTLI_SHARED_DICTIONARY_RAW, s->dict_len, s->dict, BROTLI_MAX_QUALITY, NULL, NULL, NULL);
+  if (s->bdict) BrotliEncoderAttachPreparedDictionary(s->state, s->bdict);
+}
+
+static void porf_z_brotli_enc_run(porf_z *s) {
+  const u8 *in = s->in;
+  u8 *out = s->out;
+  s->result = BrotliEncoderCompressStream(s->state, (BrotliEncoderOperation)s->flush, &s->in_len, &in, &s->out_len, &out, NULL);
+}
+
+static i32 porf_z_brotli_enc_error(porf_z *s) {
+  return s->result ? 0 : porf_z_fail(s, "Compression failed", "ERR_BROTLI_COMPRESSION_FAILED", -1);
+}
+
+static i32 porf_z_brotli_enc_param(porf_z *s, f64 key, f64 value) {
+  return BrotliEncoderSetParameter(s->state, (BrotliEncoderParameter)key, (u32)value);
+}
+
+static void porf_z_brotli_enc_end(porf_z *s) {
+  BrotliEncoderDestroyInstance(s->state);
+  if (s->bdict) BrotliEncoderDestroyPreparedDictionary(s->bdict);
+}
+
+static const porf_z_engine porf_z_brotli_enc = { porf_z_brotli_enc_start, porf_z_brotli_enc_start, porf_z_brotli_enc_run, porf_z_brotli_enc_error, porf_z_brotli_enc_param, porf_z_brotli_enc_end };
+
+static void porf_z_brotli_dec_start(porf_z *s) {
+  if (s->state) BrotliDecoderDestroyInstance(s->state);
+  s->state = BrotliDecoderCreateInstance(NULL, NULL, NULL);
+  if (s->dict_len) BrotliDecoderAttachDictionary(s->state, BROTLI_SHARED_DICTIONARY_RAW, s->dict_len, s->dict);
+}
+
+static void porf_z_brotli_dec_run(porf_z *s) {
+  const u8 *in = s->in;
+  u8 *out = s->out;
+  s->result = BrotliDecoderDecompressStream(s->state, &s->in_len, &in, &s->out_len, &out, NULL);
+}
+
+static i32 porf_z_brotli_dec_error(porf_z *s) {
+  if (s->result == BROTLI_DECODER_RESULT_ERROR) return porf_z_fail(s, "Decompression failed", "ERR_BROTLI_DECOMPRESSION_FAILED", BrotliDecoderGetErrorCode(s->state));
+  return s->flush == BROTLI_OPERATION_FINISH && s->result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT ? porf_z_eof(s) : 0;
+}
+
+static i32 porf_z_brotli_dec_param(porf_z *s, f64 key, f64 value) {
+  return BrotliDecoderSetParameter(s->state, (BrotliDecoderParameter)key, (u32)value);
+}
+
+static void porf_z_brotli_dec_end(porf_z *s) {
+  BrotliDecoderDestroyInstance(s->state);
+}
+
+static const porf_z_engine porf_z_brotli_dec = { porf_z_brotli_dec_start, porf_z_brotli_dec_start, porf_z_brotli_dec_run, porf_z_brotli_dec_error, porf_z_brotli_dec_param, porf_z_brotli_dec_end };
+
+static void porf_z_zstd_enc_start(porf_z *s) {
+  s->state = ZSTD_createCCtx();
+  ZSTD_CCtx_loadDictionary(s->state, s->dict, s->dict_len);
+  if (s->pledged >= 0) ZSTD_CCtx_setPledgedSrcSize(s->state, (unsigned long long)s->pledged);
+}
+
+static void porf_z_zstd_enc_reset(porf_z *s) {
+  ZSTD_CCtx_reset(s->state, ZSTD_reset_session_only);
+}
+
+static void porf_z_zstd_enc_run(porf_z *s) {
+  ZSTD_inBuffer in = { s->in, s->in_len, 0 };
+  ZSTD_outBuffer out = { s->out, s->out_len, 0 };
+  s->result = ZSTD_compressStream2(s->state, &out, &in, (ZSTD_EndDirective)s->flush);
+  s->in_len = in.size - in.pos;
+  s->out_len = out.size - out.pos;
+}
+
+static i32 porf_z_zstd_enc_error(porf_z *s) {
+  return ZSTD_isError(s->result) ? porf_z_fail(s, ZSTD_getErrorName(s->result), "ERR_ZSTD_COMPRESSION_FAILED", ZSTD_getErrorCode(s->result)) : 0;
+}
+
+static i32 porf_z_zstd_enc_param(porf_z *s, f64 key, f64 value) {
+  return !ZSTD_isError(ZSTD_CCtx_setParameter(s->state, (ZSTD_cParameter)key, (i32)value));
+}
+
+static void porf_z_zstd_enc_end(porf_z *s) {
+  ZSTD_freeCCtx(s->state);
+}
+
+static const porf_z_engine porf_z_zstd_enc = { porf_z_zstd_enc_start, porf_z_zstd_enc_reset, porf_z_zstd_enc_run, porf_z_zstd_enc_error, porf_z_zstd_enc_param, porf_z_zstd_enc_end };
+
+static void porf_z_zstd_dec_start(porf_z *s) {
+  s->state = ZSTD_createDCtx();
+  ZSTD_DCtx_loadDictionary(s->state, s->dict, s->dict_len);
+  // no input isn't a finished frame
+  s->result = 1;
+}
+
+static void porf_z_zstd_dec_reset(porf_z *s) {
+  ZSTD_DCtx_reset(s->state, ZSTD_reset_session_only);
+  s->ended = 0;
+  s->result = 1;
+}
+
+static void porf_z_zstd_dec_run(porf_z *s) {
+  // between frames with no input left
+  if ((s->result == 0 && s->in_len == 0) || (s->one && s->ended)) return;
+  ZSTD_inBuffer in = { s->in, s->in_len, 0 };
+  ZSTD_outBuffer out = { s->out, s->out_len, 0 };
+  // a finished frame stops decoding, carry on into the next
+  do s->result = ZSTD_decompressStream(s->state, &out, &in);
+  while (!s->one && s->result == 0 && in.pos < in.size && out.pos < out.size);
+  s->ended = s->result == 0;
+  s->in_len = in.size - in.pos;
+  s->out_len = out.size - out.pos;
+}
+
+static i32 porf_z_zstd_dec_error(porf_z *s) {
   if (ZSTD_isError(s->result)) return porf_z_fail(s, ZSTD_getErrorName(s->result), "ERR_ZSTD_DECOMPRESSION_FAILED", ZSTD_getErrorCode(s->result));
   return s->flush == ZSTD_e_end && s->result != 0 && s->in_len == 0 && s->out_len != 0 ? porf_z_eof(s) : 0;
 }
 
+static i32 porf_z_zstd_dec_param(porf_z *s, f64 key, f64 value) {
+  return !ZSTD_isError(ZSTD_DCtx_setParameter(s->state, (ZSTD_dParameter)key, (i32)value));
+}
+
+static void porf_z_zstd_dec_end(porf_z *s) {
+  ZSTD_freeDCtx(s->state);
+}
+
+static const porf_z_engine porf_z_zstd_dec = { porf_z_zstd_dec_start, porf_z_zstd_dec_reset, porf_z_zstd_dec_run, porf_z_zstd_dec_error, porf_z_zstd_dec_param, porf_z_zstd_dec_end };
+
+static void porf_z_run(void *arg) {
+  porf_z *s = arg;
+  s->engine->run(s);
+}
+
 static void porf_z_close(porf_z *s) {
-  if (s->mode <= PORF_Z_UNZIP) {
-    if (porf_z_deflating(s)) deflateEnd(&s->z);
-      else inflateEnd(&s->z);
-  }
-  if (s->benc) BrotliEncoderDestroyInstance(s->benc);
-  if (s->bdec) BrotliDecoderDestroyInstance(s->bdec);
-  if (s->cctx) ZSTD_freeCCtx(s->cctx);
-  if (s->dctx) ZSTD_freeDCtx(s->dctx);
+  s->engine->end(s);
   free(s->dict);
   free(s);
 }
@@ -219,10 +317,7 @@ const setParam = (ctx, key, value) => {
   let ok = 0;
   Porffor.c`{
   porf_z *s = (porf_z*)(u64)porf_jv_val(${ctx});
-  if (s->mode == PORF_Z_ZSTD_COMPRESS) ${ok} = !ZSTD_isError(ZSTD_CCtx_setParameter(s->cctx, (ZSTD_cParameter)porf_jv_val(${key}), (i32)porf_jv_val(${value})));
-    else if (s->mode == PORF_Z_ZSTD_DECOMPRESS) ${ok} = !ZSTD_isError(ZSTD_DCtx_setParameter(s->dctx, (ZSTD_dParameter)porf_jv_val(${key}), (i32)porf_jv_val(${value})));
-    else if (s->mode == PORF_Z_BROTLI_ENCODE) ${ok} = BrotliEncoderSetParameter(s->benc, (BrotliEncoderParameter)porf_jv_val(${key}), porf_jv_ptr(${value}));
-    else ${ok} = BrotliDecoderSetParameter(s->bdec, (BrotliDecoderParameter)porf_jv_val(${key}), porf_jv_ptr(${value}));
+  ${ok} = s->engine->param(s, porf_jv_val(${key}), porf_jv_val(${value}));
 }`;
   return ok === 1;
 };
@@ -234,39 +329,49 @@ const applyParams = (ctx, params) => {
   }
 };
 
-const newContext = (mode, opts) => {
-  let windowBits = opts?.windowBits || (mode === INFLATE || mode === GUNZIP || mode === UNZIP ? 0 : 15);
+// NaN is no value too
+const numberOption = (opts, name, min, max, fallback) => {
+  const value = opts?.[name];
+  if (value === undefined || Number.isNaN(value)) return fallback;
+  validateNumber(value, `options.${name}`);
+  if (!Number.isFinite(value)) throw errOutOfRange(`options.${name}`, 'a finite number', value);
+  if (value < min || value > max) throw errOutOfRange(`options.${name}`, max === undefined ? `>= ${min}` : `>= ${min} and <= ${max}`, value);
+  return value;
+};
+
+const newContext = (engine, mode, opts) => {
+  const zlibOpts = mode <= UNZIP ? opts : undefined;
+  // 0 takes the header's
+  let windowBits = !opts?.windowBits && (mode === INFLATE || mode === GUNZIP || mode === UNZIP) ? 0 : numberOption(zlibOpts, 'windowBits', mode === GZIP ? 9 : 8, 15, 15);
   // zlib rejects 8 for raw deflate
   if (mode === DEFLATERAW && windowBits === 8) windowBits = 9;
-  const level = opts?.level ?? -1, memLevel = opts?.memLevel ?? 8, strategy = opts?.strategy ?? 0;
-  const dictionary = opts?.dictionary === undefined ? Buffer.alloc(0) : toBuffer(opts.dictionary), length = dictionary.byteLength;
+  if (mode === GZIP || mode === GUNZIP) windowBits += 16;
+  if (mode === UNZIP) windowBits += 32;
+  if (mode === DEFLATERAW || mode === INFLATERAW) windowBits = -windowBits;
+  const level = numberOption(zlibOpts, 'level', -1, 9, -1), memLevel = numberOption(zlibOpts, 'memLevel', 1, 9, 8), strategy = numberOption(zlibOpts, 'strategy', 0, 4, 0);
+  const source = opts?.dictionary ?? Buffer.alloc(0);
+  if (!ArrayBuffer.isView(source) && !(source instanceof ArrayBuffer)) throw errInvalidArgType('options.dictionary', [ 'Buffer', 'TypedArray', 'DataView', 'ArrayBuffer' ], source);
+  const dictionary = toBuffer(source), length = dictionary.byteLength;
   // -1 for unknown
-  const pledgedSrcSize = opts?.pledgedSrcSize ?? -1;
+  const pledgedSrcSize = opts?.pledgedSrcSize ?? -1, one = opts?.rejectGarbageAfterEnd ? 1 : 0;
   let ctx = 0;
   Porffor.c`{
   porf_z *s = calloc(1, sizeof(porf_z));
+  s->engine = (const porf_z_engine*)(u64)porf_jv_val(${engine});
   s->mode = (i32)porf_jv_val(${mode});
+  s->one = porf_jv_val(${one}) != 0;
+  s->level = (i32)porf_jv_val(${level});
+  s->bits = (i32)porf_jv_val(${windowBits});
+  s->mem_level = (i32)porf_jv_val(${memLevel});
+  s->strategy = (i32)porf_jv_val(${strategy});
+  s->pledged = porf_jv_val(${pledgedSrcSize});
   s->dict_len = (size_t)porf_jv_val(${length});
   s->dict = malloc(s->dict_len + 1);
   memcpy(s->dict, porf_node_u8(${dictionary}), s->dict_len);
-  if (s->mode == PORF_Z_ZSTD_COMPRESS) {
-    s->cctx = ZSTD_createCCtx();
-    if (porf_jv_val(${pledgedSrcSize}) >= 0) ZSTD_CCtx_setPledgedSrcSize(s->cctx, (unsigned long long)porf_jv_val(${pledgedSrcSize}));
-  } else if (s->mode == PORF_Z_ZSTD_DECOMPRESS) {
-    s->dctx = ZSTD_createDCtx();
-  } else if (s->mode >= PORF_Z_BROTLI_DECODE) {
-    porf_z_brotli_init(s);
-  } else {
-    i32 bits = (i32)porf_jv_val(${windowBits});
-    if (s->mode == PORF_Z_GZIP || s->mode == PORF_Z_GUNZIP) bits += 16;
-    if (s->mode == PORF_Z_UNZIP) bits += 32;
-    if (s->mode == PORF_Z_DEFLATERAW || s->mode == PORF_Z_INFLATERAW) bits = -bits;
-    s->err = porf_z_deflating(s) ? deflateInit2(&s->z, (i32)porf_jv_val(${level}), Z_DEFLATED, bits, (i32)porf_jv_val(${memLevel}), (i32)porf_jv_val(${strategy})) : inflateInit2(&s->z, bits);
-    if (s->err == Z_OK) s->err = porf_z_dict(s);
-    if (s->err != Z_OK) {
-      porf_z_close(s);
-      s = NULL;
-    }
+  s->engine->start(s);
+  if (s->err != Z_OK) {
+    porf_z_close(s);
+    s = NULL;
   }
   ${ctx} = (f64)(u64)s;
 }`;
@@ -291,7 +396,10 @@ const runContext = ctx => {
 };
 
 const resetContext = ctx => {
-  Porffor.c`porf_z_reset((porf_z*)(u64)porf_jv_val(${ctx}));`;
+  Porffor.c`{
+  porf_z *s = (porf_z*)(u64)porf_jv_val(${ctx});
+  s->engine->reset(s);
+}`;
 };
 
 const closeContext = ctx => {
@@ -311,7 +419,7 @@ const readResult = self => {
   let errnum = 0, message, code, availIn = 0, availOut = 0;
   Porffor.c`{
   porf_z *s = (porf_z*)(u64)porf_jv_val(${ctx});
-  ${errnum} = porf_z_error(s);
+  ${errnum} = s->engine->error(s);
   if (${errnum}) {
     ${message} = porf_bstr_of(s->msg, strlen(s->msg));
     ${code} = porf_bstr_of(s->code, strlen(s->code));
@@ -340,81 +448,90 @@ for (let flag = 0; flag <= 5; flag++) {
 // rank of each flush flag, from no flush up to finish
 const flushiness = [ 0, 2, 3, 4, 5, 1 ];
 
-class ZlibBase extends Transform {
-  constructor(opts, mode) {
-    const ctx = newContext(mode, opts);
-    super({ autoDestroy: true, ...opts, encoding: null, objectMode: false, writableObjectMode: false, decodeStrings: true });
-    const zlib = mode <= UNZIP;
-    this.bytesWritten = 0;
-    // like node's native handle: minizlib swaps its close out around sync writes
-    this._handle = {
-      ctx,
-      close() {
-        if (this.ctx) closeContext(this.ctx);
-        this.ctx = 0;
-      }
-    };
-    this._params = opts?.params ?? {};
-    this._chunkSize = opts?.chunkSize ?? 16384;
-    this._outBuffer = Buffer.allocUnsafe(this._chunkSize);
-    this._outOffset = 0;
-    this._defaultFlushFlag = opts?.flush ?? 0;
-    this._finishFlushFlag = opts?.finishFlush ?? (zlib ? Z_FINISH : 2);
-    this._defaultFullFlushFlag = zlib ? Z_FULL_FLUSH : 1;
-    this._writing = false;
-    this._pendingClose = false;
-  }
-
-  reset() {
-    resetContext(this._handle.ctx);
-    applyParams(this._handle.ctx, this._params);
-  }
-
-  flush(kind, callback) {
-    if (typeof kind === 'function') {
-      callback = kind;
-      kind = undefined;
+function ZlibBase(engine, mode, opts) {
+  if (opts?.maxOutputLength !== undefined) validateNumber(opts.maxOutputLength, 'options.maxOutputLength', 1);
+  if (opts?.rejectGarbageAfterEnd !== undefined) validateBoolean(opts.rejectGarbageAfterEnd, 'options.rejectGarbageAfterEnd');
+  const zlib = mode <= UNZIP, lastFlush = zlib ? 5 : mode === BROTLI_ENCODE || mode === BROTLI_DECODE ? 3 : 2;
+  const chunkSize = numberOption(opts, 'chunkSize', 64, undefined, 16384);
+  const flush = numberOption(opts, 'flush', 0, lastFlush, 0), finishFlush = numberOption(opts, 'finishFlush', 0, lastFlush, zlib ? Z_FINISH : 2);
+  const ctx = newContext(engine, mode, opts);
+  Transform.call(this, { autoDestroy: true, ...opts, encoding: null, objectMode: false, writableObjectMode: false, decodeStrings: true });
+  this.bytesWritten = 0;
+  // like node's native handle: minizlib swaps its close out around sync writes
+  this._handle = {
+    ctx,
+    close() {
+      if (this.ctx) closeContext(this.ctx);
+      this.ctx = 0;
     }
-    kind ??= this._defaultFullFlushFlag;
-    if (this.writableFinished) {
-      if (callback) nextTick(callback);
-    } else if (this.writableEnded) {
-      if (callback) this.once('end', callback);
-    } else {
-      this.write(flushBuffers[kind], '', callback);
-    }
-  }
-
-  close(callback) {
-    if (callback) finished(this, callback);
-    this.destroy();
-  }
-
-  _destroy(err, callback) {
-    closeEngine(this);
-    callback(err);
-  }
-
-  _final(callback) {
-    callback();
-  }
-
-  _flush(callback) {
-    this._transform(Buffer.alloc(0), '', callback);
-  }
-
-  _transform(chunk, encoding, callback) {
-    let flushFlag = chunk[kFlushFlag] ?? this._defaultFlushFlag;
-    // the last chunk of an ended stream gets at least the finish flush
-    if (this.writableEnded && this.writableLength === chunk.byteLength && flushiness[this._finishFlushFlag] > flushiness[flushFlag]) flushFlag = this._finishFlushFlag;
-    processChunk(this, chunk, flushFlag, callback);
-  }
-
-  _processChunk(chunk, flushFlag, callback) {
-    if (typeof callback === 'function') processChunk(this, chunk, flushFlag, callback);
-      else return processChunkSync(this, chunk, flushFlag);
-  }
+  };
+  this._params = opts?.params ?? {};
+  this._chunkSize = chunkSize;
+  this._outBuffer = Buffer.allocUnsafe(this._chunkSize);
+  this._outOffset = 0;
+  this._defaultFlushFlag = flush;
+  this._finishFlushFlag = finishFlush;
+  this._defaultFullFlushFlag = zlib ? Z_FULL_FLUSH : 1;
+  this._info = opts?.info;
+  this._maxOutputLength = opts?.maxOutputLength ?? Infinity;
+  this._rejectGarbageAfterEnd = opts?.rejectGarbageAfterEnd === true;
+  this._writing = false;
+  this._pendingClose = false;
 }
+Object.setPrototypeOf(ZlibBase.prototype, Transform.prototype);
+Object.setPrototypeOf(ZlibBase, Transform);
+
+const Z = ZlibBase.prototype;
+
+Z.reset = function () {
+  resetContext(this._handle.ctx);
+  applyParams(this._handle.ctx, this._params);
+};
+
+Z.flush = function (kind, callback) {
+  if (typeof kind === 'function') {
+    callback = kind;
+    kind = undefined;
+  }
+  kind ??= this._defaultFullFlushFlag;
+  if (this.writableFinished) {
+    if (callback) nextTick(callback);
+  } else if (this.writableEnded) {
+    if (callback) this.once('end', callback);
+  } else {
+    this.write(flushBuffers[kind], '', callback);
+  }
+};
+
+Z.close = function (callback) {
+  if (callback) finished(this, callback);
+  this.destroy();
+};
+
+Z._destroy = function (err, callback) {
+  closeEngine(this);
+  callback(err);
+};
+
+Z._final = function (callback) {
+  callback();
+};
+
+Z._flush = function (callback) {
+  this._transform(Buffer.alloc(0), '', callback);
+};
+
+Z._transform = function (chunk, encoding, callback) {
+  let flushFlag = chunk[kFlushFlag] ?? this._defaultFlushFlag;
+  // the last chunk of an ended stream gets at least the finish flush
+  if (this.writableEnded && this.writableLength === chunk.byteLength && flushiness[this._finishFlushFlag] > flushiness[flushFlag]) flushFlag = this._finishFlushFlag;
+  processChunk(this, chunk, flushFlag, callback);
+};
+
+Z._processChunk = function (chunk, flushFlag, callback) {
+  if (typeof callback === 'function') processChunk(this, chunk, flushFlag, callback);
+    else return processChunkSync(this, chunk, flushFlag);
+};
 
 const closeEngine = self => {
   if (self._writing) {
@@ -441,12 +558,7 @@ const write = (self, availIn) => {
   self._availOutBefore = self._chunkSize - self._outOffset;
   setBuffers(ctx, self._flushFlag, self._chunk, self._inOff, availIn, self._outBuffer, self._outOffset, self._availOutBefore);
   self._writing = true;
-  if (!queueWork(runPointer, ctx, () => afterWrite(self))) {
-    setImmediate(() => {
-      runContext(ctx);
-      afterWrite(self);
-    });
-  }
+  queueWork(runPointer, ctx, () => afterWrite(self));
 };
 
 const afterWrite = self => {
@@ -496,13 +608,21 @@ const processResult = self => {
   }
 
   // input left over after the end of the stream
-  if (self._availIn > 0) self.push(null);
+  if (self._availIn > 0) {
+    if (self._rejectGarbageAfterEnd) {
+      const err = errTrailingJunkAfterStreamEnd();
+      self.destroy(err);
+      return callback(err);
+    }
+    self.push(null);
+  }
   self._chunk = null;
   callback();
 };
 
 const processChunkSync = (self, chunk, flushFlag) => {
   const ctx = self._handle.ctx, chunkSize = self._chunkSize, buffers = [];
+  let length = 0;
   let buffer = self._outBuffer, offset = self._outOffset, inOff = 0, availIn = chunk.byteLength;
   for (;;) {
     const availOutBefore = chunkSize - offset;
@@ -518,6 +638,11 @@ const processChunkSync = (self, chunk, flushFlag) => {
     if (have > 0) {
       buffers.push(buffer.slice(offset, offset + have));
       offset += have;
+      length += have;
+      if (length > self._maxOutputLength) {
+        closeEngine(self);
+        throw errBufferTooLarge(self._maxOutputLength);
+      }
     }
     inOff += availIn - self._availIn;
     availIn = self._availIn;
@@ -527,30 +652,99 @@ const processChunkSync = (self, chunk, flushFlag) => {
   }
   self.bytesWritten = inOff;
   closeEngine(self);
+  if (availIn > 0 && self._rejectGarbageAfterEnd) throw errTrailingJunkAfterStreamEnd();
   return buffers.length === 1 ? buffers[0] : Buffer.concat(buffers);
 };
 
-const zlibClass = (name, mode) => {
-  const cls = class extends ZlibBase {
-    constructor(opts) {
-      super(opts, mode);
-    }
-  };
-  Object.defineProperty(cls, 'name', { value: name });
-  return cls;
+const zlibEngine = () => {
+  let p = 0;
+  Porffor.c`${p} = (f64)(u64)&porf_z_zlib;`;
+  return p;
 };
 
-export const Deflate = zlibClass('Deflate', DEFLATE);
-export const Inflate = zlibClass('Inflate', INFLATE);
-export const Gzip = zlibClass('Gzip', GZIP);
-export const Gunzip = zlibClass('Gunzip', GUNZIP);
-export const DeflateRaw = zlibClass('DeflateRaw', DEFLATERAW);
-export const InflateRaw = zlibClass('InflateRaw', INFLATERAW);
-export const Unzip = zlibClass('Unzip', UNZIP);
-export const BrotliCompress = zlibClass('BrotliCompress', BROTLI_ENCODE);
-export const BrotliDecompress = zlibClass('BrotliDecompress', BROTLI_DECODE);
-export const ZstdCompress = zlibClass('ZstdCompress', ZSTD_COMPRESS);
-export const ZstdDecompress = zlibClass('ZstdDecompress', ZSTD_DECOMPRESS);
+// like node, only the zstd ones need new
+export function Deflate(opts) {
+  if (!(this instanceof Deflate)) return new Deflate(opts);
+  ZlibBase.call(this, zlibEngine(), DEFLATE, opts);
+}
+Object.setPrototypeOf(Deflate.prototype, ZlibBase.prototype);
+Object.setPrototypeOf(Deflate, ZlibBase);
+
+export function Inflate(opts) {
+  if (!(this instanceof Inflate)) return new Inflate(opts);
+  ZlibBase.call(this, zlibEngine(), INFLATE, opts);
+}
+Object.setPrototypeOf(Inflate.prototype, ZlibBase.prototype);
+Object.setPrototypeOf(Inflate, ZlibBase);
+
+export function Gzip(opts) {
+  if (!(this instanceof Gzip)) return new Gzip(opts);
+  ZlibBase.call(this, zlibEngine(), GZIP, opts);
+}
+Object.setPrototypeOf(Gzip.prototype, ZlibBase.prototype);
+Object.setPrototypeOf(Gzip, ZlibBase);
+
+export function Gunzip(opts) {
+  if (!(this instanceof Gunzip)) return new Gunzip(opts);
+  ZlibBase.call(this, zlibEngine(), GUNZIP, opts);
+}
+Object.setPrototypeOf(Gunzip.prototype, ZlibBase.prototype);
+Object.setPrototypeOf(Gunzip, ZlibBase);
+
+export function DeflateRaw(opts) {
+  if (!(this instanceof DeflateRaw)) return new DeflateRaw(opts);
+  ZlibBase.call(this, zlibEngine(), DEFLATERAW, opts);
+}
+Object.setPrototypeOf(DeflateRaw.prototype, ZlibBase.prototype);
+Object.setPrototypeOf(DeflateRaw, ZlibBase);
+
+export function InflateRaw(opts) {
+  if (!(this instanceof InflateRaw)) return new InflateRaw(opts);
+  ZlibBase.call(this, zlibEngine(), INFLATERAW, opts);
+}
+Object.setPrototypeOf(InflateRaw.prototype, ZlibBase.prototype);
+Object.setPrototypeOf(InflateRaw, ZlibBase);
+
+export function Unzip(opts) {
+  if (!(this instanceof Unzip)) return new Unzip(opts);
+  ZlibBase.call(this, zlibEngine(), UNZIP, opts);
+}
+Object.setPrototypeOf(Unzip.prototype, ZlibBase.prototype);
+Object.setPrototypeOf(Unzip, ZlibBase);
+
+export function BrotliCompress(opts) {
+  if (!(this instanceof BrotliCompress)) return new BrotliCompress(opts);
+  let engine = 0;
+  Porffor.c`${engine} = (f64)(u64)&porf_z_brotli_enc;`;
+  ZlibBase.call(this, engine, BROTLI_ENCODE, opts);
+}
+Object.setPrototypeOf(BrotliCompress.prototype, ZlibBase.prototype);
+Object.setPrototypeOf(BrotliCompress, ZlibBase);
+
+export function BrotliDecompress(opts) {
+  if (!(this instanceof BrotliDecompress)) return new BrotliDecompress(opts);
+  let engine = 0;
+  Porffor.c`${engine} = (f64)(u64)&porf_z_brotli_dec;`;
+  ZlibBase.call(this, engine, BROTLI_DECODE, opts);
+}
+Object.setPrototypeOf(BrotliDecompress.prototype, ZlibBase.prototype);
+Object.setPrototypeOf(BrotliDecompress, ZlibBase);
+
+export class ZstdCompress extends ZlibBase {
+  constructor(opts) {
+    let engine = 0;
+    Porffor.c`${engine} = (f64)(u64)&porf_z_zstd_enc;`;
+    super(engine, ZSTD_COMPRESS, opts);
+  }
+}
+
+export class ZstdDecompress extends ZlibBase {
+  constructor(opts) {
+    let engine = 0;
+    Porffor.c`${engine} = (f64)(u64)&porf_z_zstd_dec;`;
+    super(engine, ZSTD_DECOMPRESS, opts);
+  }
+}
 
 const zlibAsync = (ctor, buffer, opts, callback) => {
   if (typeof opts === 'function') {
@@ -559,18 +753,24 @@ const zlibAsync = (ctor, buffer, opts, callback) => {
   }
   validateFunction(callback, 'callback');
   const engine = new ctor(opts), buffers = [];
-  engine.on('data', chunk => buffers.push(chunk));
+  let length = 0;
+  engine.on('data', chunk => {
+    buffers.push(chunk);
+    length += chunk.length;
+    if (length > engine._maxOutputLength) engine.destroy(errBufferTooLarge(engine._maxOutputLength));
+  });
   engine.on('error', callback);
   engine.on('end', () => {
     engine.close();
-    callback(null, Buffer.concat(buffers));
+    const buffer = Buffer.concat(buffers);
+    callback(null, engine._info ? { buffer, engine } : buffer);
   });
   engine.end(toBuffer(buffer));
 };
 
 const zlibSync = (ctor, buffer, opts) => {
-  const engine = new ctor(opts);
-  return processChunkSync(engine, toBuffer(buffer), engine._finishFlushFlag);
+  const engine = new ctor(opts), out = processChunkSync(engine, toBuffer(buffer), engine._finishFlushFlag);
+  return engine._info ? { buffer: out, engine } : out;
 };
 
 export const crc32 = (data, value = 0) => {

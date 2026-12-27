@@ -1,16 +1,16 @@
-import { EventEmitter } from './events.js';
+import { EventEmitter, addAbortListener } from './events.js';
 import { Buffer } from './buffer.js';
 import { Duplex } from './stream.js';
 import { lookup as dnsLookup, ADDRCONFIG } from './dns.js';
 import { nextTick } from './internal/loop.js';
 import { setTimeout as startTimeout, clearTimeout } from './timers.js';
 import {
-  errSocketClosed, errServerNotRunning, errServerAlreadyListen, errMissingArgs, errInvalidIpAddress, errInvalidArgType, errOutOfRange, validatePort,
-  errSocketClosedBeforeConnection
+  errSocketClosed, errServerNotRunning, errServerAlreadyListen, errMissingArgs, errInvalidIpAddress, errInvalidArgType, errInvalidArgValue, errOutOfRange, validatePort,
+  errSocketClosedBeforeConnection, errIpBlocked
 } from './internal/errors.js';
-import { validateNumber, validateInteger, validateInt32, validateString, validateFunction } from './internal/validators.js';
+import { validateNumber, validateInteger, validateInt32, validateString, validateFunction, validateAbortSignal } from './internal/validators.js';
 import { isIP, isIPv4, isIPv6 } from './internal/ip.js';
-import { SocketAddress, BlockList } from './internal/blocklist.js';
+import { SocketAddress, BlockList, validateBlockList } from './internal/blocklist.js';
 import * as uv from './internal/uv.js';
 
 export { isIP, isIPv4, isIPv6, SocketAddress, BlockList };
@@ -32,12 +32,12 @@ export const setDefaultAutoSelectFamilyAttemptTimeout = value => {
 };
 
 // a uv handle whose events go to owner._onuv while it is owner's current (or closing) handle
-const openHandle = (owner, pipe) => {
+const openHandle = (owner, pipe, ttyFd = -1) => {
   let handle = 0;
   const id = uv.register((kind, status, data) => {
     if (handle === owner._handle || (kind === uv.CLOSE && handle === owner._closingHandle)) owner._onuv(kind, status, data);
   });
-  handle = pipe ? uv.pipeNew(id, 0) : uv.tcpNew(id);
+  handle = ttyFd !== -1 ? uv.ttyNew(id, ttyFd) : pipe ? uv.pipeNew(id, 0) : uv.tcpNew(id);
   return handle;
 };
 
@@ -71,6 +71,8 @@ export function Socket(options) {
   this._timer = null;
   this._connectAttempt = null;
   this._pendingData = null;
+  // onread's { callback, makeBuffer, buffer, paused, chunks not copied to it yet, null for the end }
+  this._onread = null;
   // set while idle (an http agent's free socket): anything read then calls it instead
   this._idleGuard = null;
   this._peername = null;
@@ -81,6 +83,7 @@ export function Socket(options) {
   this.timeout = undefined;
   this.server = null;
   this._server = null;
+  this.blockList = validateBlockList(options.blockList, 'options.blockList');
 
   Duplex.call(this, { ...options, allowHalfOpen: !!options.allowHalfOpen, emitClose: false, autoDestroy: true, decodeStrings: false });
 
@@ -88,11 +91,17 @@ export function Socket(options) {
   this._keepAlive = !!options.keepAlive;
   this._keepAliveDelay = options.keepAliveInitialDelay > 0 ? ~~(options.keepAliveInitialDelay / 1000) : 0;
 
+  const { callback, buffer } = options.onread ?? {};
+  if (typeof callback === 'function' && (buffer instanceof Uint8Array || typeof buffer === 'function')) {
+    const makeBuffer = typeof buffer === 'function' ? buffer : null;
+    this._onread = { callback, makeBuffer, buffer: makeBuffer ? makeBuffer() : buffer, paused: false, chunks: [] };
+  }
+
   if (options.fd !== undefined) {
-    const pipe = uv.guessHandle(options.fd) !== 'TCP';
+    const type = uv.guessHandle(options.fd), pipe = type !== 'TCP';
     this._pipe = pipe;
-    this._handle = openHandle(this, pipe);
-    const err = pipe ? uv.pipeOpen(this._handle, options.fd) : uv.tcpOpen(this._handle, options.fd);
+    this._handle = openHandle(this, pipe, type === 'TTY' ? options.fd : -1);
+    const err = type === 'TTY' ? 0 : pipe ? uv.pipeOpen(this._handle, options.fd) : uv.tcpOpen(this._handle, options.fd);
     if (err) throw uv.uvException(err, 'open');
     if (options.readable !== false) this.read(0);
   }
@@ -115,13 +124,13 @@ S._onuv = function (kind, status, data) {
     this._unrefTimer();
     if (status > 0) {
       this._bytesRead += status;
-      if (!this.push(Object.setPrototypeOf(data, Buffer.prototype))) {
-        this._reading = false;
-        uv.readStop(this._handle);
-      }
+      if (this._onread) {
+        this._onread.chunks.push(data);
+        this._fillUserBuffer();
+      } else if (!this.push(Object.setPrototypeOf(data, Buffer.prototype))) this._stopReading();
     } else if (status === uv.EOF) {
-      this._reading = false;
-      uv.readStop(this._handle);
+      this._stopReading();
+      if (this._onread?.chunks.length > 0) return this._onread.chunks.push(null);
       this.push(null);
       this.read(0);
     } else this.destroy(uv.uvException(status, 'read'));
@@ -134,6 +143,45 @@ S._onuv = function (kind, status, data) {
     callback();
   } else if (kind === uv.CONNECT) this._afterConnect(status);
   else if (kind === uv.CLOSE) this._closeCallback?.();
+};
+
+// what doesn't fit waits for the next call
+S._fillUserBuffer = function () {
+  const onread = this._onread, chunks = onread.chunks;
+  while (!onread.paused && !this.destroyed && chunks.length > 0) {
+    const chunk = chunks.shift(), buffer = onread.buffer;
+    if (chunk === null) {
+      this.push(null);
+      this.read(0);
+      return;
+    }
+    const size = Math.min(chunk.length, buffer.length);
+    buffer.set(chunk.subarray(0, size));
+    if (size < chunk.length) chunks.unshift(chunk.subarray(size));
+    const more = onread.callback.call(this, size, buffer);
+    if (onread.makeBuffer) onread.buffer = onread.makeBuffer();
+    if (more === false) this._pauseOnread();
+  }
+};
+
+S._pauseOnread = function () {
+  this._onread.paused = true;
+  if (this._handle && this._reading) this._stopReading();
+};
+
+S.pause = function () {
+  if (this._onread) this._pauseOnread();
+  return Duplex.prototype.pause.call(this);
+};
+
+S.resume = function () {
+  const onread = this._onread;
+  if (onread?.paused) {
+    onread.paused = false;
+    if (!this._readableState.ended && onread.chunks.at(-1) !== null) this._startReading();
+    nextTick(() => this._fillUserBuffer());
+  }
+  return Duplex.prototype.resume.call(this);
 };
 
 S._unrefTimer = function () {
@@ -186,6 +234,11 @@ const lookupAndConnect = (socket, options) => {
   if (localAddress && !isIP(localAddress)) throw errInvalidIpAddress(localAddress);
   if (typeof options.port !== 'number' && typeof options.port !== 'string') throw errInvalidArgType('options.port', [ 'number', 'string' ], options.port);
   const port = validatePort(options.port);
+  let attemptTimeout = autoSelectFamilyAttemptTimeout;
+  if (options.autoSelectFamilyAttemptTimeout != null) {
+    validateInt32(options.autoSelectFamilyAttemptTimeout, 'options.autoSelectFamilyAttemptTimeout', 1);
+    attemptTimeout = Math.max(options.autoSelectFamilyAttemptTimeout, 10);
+  }
 
   const literal = isIP(host);
   if (literal) {
@@ -218,12 +271,12 @@ const lookupAndConnect = (socket, options) => {
       if (i < other.length) ordered.push(other[i]);
     }
     socket._unrefTimer();
-    connectAll(socket, ordered, port, localAddress, localPort);
+    connectAll(socket, ordered, port, localAddress, localPort, attemptTimeout);
   });
 };
 
 // one address at a time, moving on when one fails or takes too long
-const connectAll = (socket, addresses, port, localAddress, localPort) => {
+const connectAll = (socket, addresses, port, localAddress, localPort, attemptTimeout) => {
   const errors = [];
   const next = () => {
     const attempt = socket._connectAttempt;
@@ -237,9 +290,13 @@ const connectAll = (socket, addresses, port, localAddress, localPort) => {
     }
     if (attempt) {
       uv.close(socket._handle);
-      socket._handle = null;
+      socket._handle = socket._connectAttempt = null;
     }
     const { address, family } = addresses[errors.length];
+    if (socket.blockList?.check(address, `ipv${family}`)) {
+      errors.push(errIpBlocked(address));
+      return next();
+    }
     socket._handle = openHandle(socket, false);
     socket._connectAttempt = { address, port, next, errors, timer: null };
     let err = 0;
@@ -257,7 +314,7 @@ const connectAll = (socket, addresses, port, localAddress, localPort) => {
       socket._connectAttempt.timer = startTimeout(() => {
         errors.push(connectException(uv.ETIMEDOUT, address, port));
         if (socket.connecting) next();
-      }, autoSelectFamilyAttemptTimeout);
+      }, attemptTimeout);
     }
   };
   next();
@@ -288,6 +345,11 @@ S._afterConnect = function (status) {
   this.emit('connect');
   this.emit('ready');
   if (!this.isPaused()) this.read(0);
+};
+
+S._stopReading = function () {
+  this._reading = false;
+  uv.readStop(this._handle);
 };
 
 S._startReading = function () {
@@ -354,17 +416,18 @@ S._destroy = function (err, callback) {
   for (const pending of this._writeCallbacks) pending(err ?? errSocketClosed());
   this._writeCallbacks = [];
 
-  const closed = () => this.emit('close', !!err);
-  if (this._handle) {
+  const closed = () => this.emit('close', !!err), handle = this._handle;
+  if (handle) {
     if (this._reading) uv.readStop(this._handle);
     this._reading = false;
     this._closeCallback = closed;
-    this._closingHandle = this._handle;
-    uv.close(this._handle);
+    this._closingHandle = handle;
+    uv.close(handle);
     this._handle = null;
     this._sockname = null;
-  } else nextTick(closed);
+  }
   callback(err);
+  if (!handle) nextTick(closed);
 
   const server = this._server;
   if (server) {
@@ -504,11 +567,14 @@ export function Server(options, listener) {
   this._connections = 0;
   this._listeningId = 1;
   this._unref = false;
+  this.maxConnections = undefined;
   this.allowHalfOpen = options.allowHalfOpen || false;
+  this.pauseOnConnect = !!options.pauseOnConnect;
   this.noDelay = !!options.noDelay;
   this.keepAlive = !!options.keepAlive;
   this.keepAliveInitialDelay = options.keepAliveInitialDelay > 0 ? ~~(options.keepAliveInitialDelay / 1000) : 0;
   this.highWaterMark = options.highWaterMark;
+  this.blockList = validateBlockList(options.blockList, 'options.blockList');
 }
 Object.setPrototypeOf(Server.prototype, EventEmitter.prototype);
 Object.setPrototypeOf(Server, EventEmitter);
@@ -523,21 +589,49 @@ V._onuv = function (kind, status) {
   socket._handle = handle;
   socket._pipe = this._pipe;
   if (uv.accept(this._handle, handle)) return socket.destroy();
+  if (this.maxConnections != null && this._connections >= this.maxConnections) {
+    const local = this._pipe ? undefined : uv.address(handle, 0), remote = this._pipe ? undefined : uv.address(handle, 1);
+    this.emit('drop', this._pipe ? undefined : {
+      localAddress: local?.address, localPort: local?.port, localFamily: local?.family,
+      remoteAddress: remote?.address, remotePort: remote?.port, remoteFamily: remote?.family
+    });
+    return uv.close(handle);
+  }
+  if (this.blockList && !this._pipe) {
+    // a peer that is already gone has no address to check
+    const remote = uv.address(handle, 1);
+    if (!remote || this.blockList.check(remote.address, remote.family)) return uv.close(handle);
+  }
   if (this.noDelay) socket.setNoDelay(true);
   if (this.keepAlive) socket.setKeepAlive(true, this.keepAliveInitialDelay * 1000);
   this._connections++;
   socket.server = this;
   socket._server = this;
-  socket._attach(handle, this._pipe);
+  if (this.pauseOnConnect) socket.readableFlowing = false;
+    else socket._attach(handle, this._pipe);
   this.emit('connection', socket);
 };
 
 V.listen = function (...args) {
   const [ options, callback ] = _normalizeArgs(args);
   if (this._handle) throw errServerAlreadyListen();
+  const signal = options.signal;
+  if (signal !== undefined) validateAbortSignal(signal, 'options.signal');
   if (callback !== null) this.once('listening', callback);
   const backlog = options.backlog || (typeof args[1] === 'number' ? args[1] : typeof args[2] === 'number' ? args[2] : 511);
   this._listeningId++;
+  if (signal?.aborted) nextTick(() => this.close());
+    else if (signal) this.once('close', addAbortListener(signal, () => this.close())[Symbol.dispose]);
+
+  if (options.fd >= 0) {
+    const type = uv.guessHandle(options.fd);
+    this._pipe = type === 'PIPE';
+    this._handle = openHandle(this, this._pipe);
+    const err = type === 'TCP' ? uv.tcpOpen(this._handle, options.fd) : type === 'PIPE' ? uv.pipeOpen(this._handle, options.fd) : uv.EINVAL;
+    this._afterListen(err || uv.listen(this._handle, backlog));
+    return this;
+  }
+  if (typeof args[0] === 'object' && args[0] !== null && !('port' in options) && !('path' in options)) throw errInvalidArgValue('options', options, 'must have the property "port" or "path"');
 
   if (options.path !== undefined && options.port === undefined) {
     validateString(options.path, 'options.path');
@@ -550,27 +644,28 @@ V.listen = function (...args) {
   }
 
   const port = validatePort(options.port ?? 0, 'options.port');
+  const flags = (options.ipv6Only === true ? 1 : 0) | (options.reusePort === true ? 2 : 0);
   if (!options.host) {
-    this._setupListenHandle(null, port, backlog);
+    this._setupListenHandle(null, port, backlog, flags);
     return this;
   }
   const listeningId = this._listeningId;
   dnsLookup(options.host, (err, ip) => {
     if (listeningId !== this._listeningId) return;
     if (err) this.emit('error', err);
-      else this._setupListenHandle(ip, port, backlog);
+      else this._setupListenHandle(ip, port, backlog, flags);
   });
   return this;
 };
 
 // without an address: the unspecified ipv6 address, falling back to ipv4
-V._setupListenHandle = function (address, port, backlog) {
+V._setupListenHandle = function (address, port, backlog, flags) {
   this._handle = openHandle(this, false);
-  let err = uv.tcpBind(this._handle, address ?? '::', port, 0);
+  let err = uv.tcpBind(this._handle, address ?? '::', port, flags);
   if (err && address === null) {
     uv.close(this._handle);
     this._handle = openHandle(this, false);
-    err = uv.tcpBind(this._handle, address = '0.0.0.0', port, 0);
+    err = uv.tcpBind(this._handle, address = '0.0.0.0', port, flags);
   }
   this._afterListen(err || uv.listen(this._handle, backlog), address ?? '::', port);
 };

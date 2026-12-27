@@ -39,10 +39,11 @@ export const __Porffor_object_ownKeys = (_obj: any, kind: i32): any[] => {
   const wantStrings: boolean = (kind & 1) != 0;
   const wantSymbols: boolean = (kind & 2) != 0;
   const enumerableOnly: boolean = (kind & 4) != 0;
+  const wantIndices: boolean = Porffor.fastAnd(wantStrings, (kind & 8) == 0);
 
   const indices: any[] = Porffor.array.new(4);
   let indicesLen: i32 = 0;
-  if (Porffor.fastAnd(wantStrings, Porffor.type(_obj) == Porffor.TYPES.array)) {
+  if (Porffor.fastAnd(wantIndices, Porffor.type(_obj) == Porffor.TYPES.array)) {
     // elements only where there is room for them
     const room: i32 = Porffor.IR.loadI32(_obj, 8) & 0x1fffffff;
     const arrayLen: number = (_obj as any[]).length;
@@ -53,17 +54,23 @@ export const __Porffor_object_ownKeys = (_obj: any, kind: i32): any[] => {
   }
 
   const taType: i32 = Porffor.type(_obj);
-  if (Porffor.fastAnd(wantStrings, taType >= Porffor.TYPES.uint8clampedarray, taType <= Porffor.TYPES.float64array)) {
+  if (Porffor.fastAnd(wantIndices, taType >= Porffor.TYPES.uint8clampedarray, taType <= Porffor.TYPES.float64array)) {
     const taLen: i32 = __Porffor_typedArray_length(_obj);
     for (let j: i32 = 0; j < taLen; j++) indices[indicesLen++] = j;
+  }
+  if (Porffor.fastAnd(wantStrings, __Porffor_object_isStringType(taType))) {
+    const stringLen: i32 = Porffor.IR.loadI32(_obj, 0);
+    for (let j: i32 = 0; j < stringLen; j++) indices[indicesLen++] = j;
   }
   const denseLen: i32 = indicesLen;
 
   const obj: any = __Porffor_object_underlying(_obj);
   if (Porffor.type(obj) == Porffor.TYPES.object) {
-    const size: i32 = Porffor.IR.loadU16(obj, 0);
+    const size: i32 = __Porffor_object_size(obj);
 
-    if (wantStrings) {
+    if (wantIndices) {
+      let last: i32 = denseLen == 0 ? 0 : indices[denseLen - 1];
+      let sorted: boolean = true;
       for (let n: i32 = 0; n < size; n++) {
         const key: any = __Porffor_object_slotKey(obj, n);
         if (Porffor.type(key) == Porffor.TYPES.symbol) continue;
@@ -71,15 +78,15 @@ export const __Porffor_object_ownKeys = (_obj: any, kind: i32): any[] => {
 
         const index: i32 = __Porffor_array_propertyKeyIndex(key);
         if (index != -1) {
-          // insertion sort into the (mostly sorted) index list
-          let k: i32 = indicesLen++;
-          while (k > 0) {
-            if (indices[k - 1] < index) break;
-            indices[k] = indices[k - 1];
-            k--;
-          }
-          indices[k] = index;
+          if (Porffor.fastAnd(taType == Porffor.TYPES.stringobject, index < denseLen)) continue;
+          if (index < last) sorted = false;
+          last = index;
+          indices[indicesLen++] = index;
         }
+      }
+      if (!sorted) {
+        const entries: i32 = Porffor.IR.loadI32(indices, 4);
+        Porffor.c`qsort(MEM + (u32)${entries}, (size_t)${indicesLen}, sizeof(jsbits), porf_num_cmp);`;
       }
     }
 
@@ -197,13 +204,14 @@ export const __Object_prototype_hasOwnProperty = function (this: any, prop: any)
     }
   }
 
+  if (__Porffor_object_isStringType(Porffor.type(this))) if (__Porffor_string_ownGet(this, p) !== undefined) return true;
+
   const obj: any = __Porffor_object_underlying(this);
   if (Porffor.type(obj) == Porffor.TYPES.object) {
     if (__Porffor_object_find(obj, p, __Porffor_object_hash(p)) != 0) return true;
   }
 
-  const keys: any[] = __Object_keys(this);
-  return Porffor.callThis(__Array_prototype_includes, keys, p);
+  return false;
 };
 
 export const __Object_hasOwn = (obj: any, prop: any): boolean => {
@@ -328,6 +336,46 @@ export const __Porffor_object_ordinaryHasInstance = (constr: any, obj: any): boo
   return false;
 };
 
+// instanceof a builtin constructor, proto is 0 if nothing read its prototype
+export const __Porffor_object_instanceofType = (obj: any, type: i32, proto: i32): boolean => {
+  const t: i32 = Porffor.type(obj);
+  if (t == type) {
+    // nothing set on it, or on any other of its type
+    let changed: i32 = 0;
+    if (t == Porffor.TYPES.array) changed = Porffor.IR.loadI32(obj, 12);
+      else Porffor.c`${changed} = (porf_underlying_types[((u32)${t} >> 5) & 7u] & (1u << ((u32)${t} & 31u))) != 0u;`;
+    if (changed == 0) return true;
+  }
+  if (t == Porffor.TYPES.object) if (Porffor.IR.ptr(obj) != 0) if (Porffor.IR.loadU8(obj, 5) == Porffor.TYPES.undefined) return false;
+  return __Porffor_object_instanceofTypeWalk(obj, type, proto);
+};
+
+export const __Porffor_object_instanceofTypeWalk = (obj: any, type: i32, proto: i32): boolean => {
+  if (!Porffor.object.isObject(obj)) return false;
+
+  while (true) {
+    const t: i32 = Porffor.type(obj);
+    let ptr: i32 = Porffor.IR.ptr(obj);
+    if (t != Porffor.TYPES.object) ptr = Porffor.IR.ptr(__Porffor_object_underlyingIfAny(obj));
+
+    let next: i32 = 0;
+    let nextType: i32 = Porffor.TYPES.undefined;
+    if (ptr != 0) {
+      next = Porffor.IR.loadI32(ptr, 8);
+      nextType = Porffor.IR.loadU8(ptr, 5);
+    }
+    if (nextType == Porffor.TYPES.undefined) {
+      if (t == type) return true;
+      if (t == Porffor.TYPES.object) return false;
+      obj = __Porffor_object_getHiddenPrototype(t);
+      next = Porffor.IR.ptr(obj);
+      nextType = Porffor.type(obj);
+    } else obj = Porffor.as(next, nextType);
+
+    if (next == 0) return false;
+    if (Porffor.fastAnd(next == proto, nextType == Porffor.TYPES.object)) return true;
+  }
+};
 
 export const __Object_assign = (target: any, ...sources: any[]): any => {
   target = ecma262.ToObject(target);
@@ -353,9 +401,14 @@ export const __Object_assign = (target: any, ...sources: any[]): any => {
       }
     }
 
+    if (__Porffor_object_isStringType(Porffor.type(src)) || Porffor.fastAnd(Porffor.type(src) >= Porffor.TYPES.uint8clampedarray, Porffor.type(src) <= Porffor.TYPES.float64array)) {
+      for (const key of __Porffor_object_ownKeys(src, 0b111)) target[key] = src[key];
+      continue;
+    }
+
     src = __Porffor_object_underlying(src);
     if (Porffor.type(src) == Porffor.TYPES.object) {
-      const size: i32 = Porffor.IR.loadU16(src, 0);
+      const size: i32 = __Porffor_object_size(src);
       for (let n: i32 = 0; n < size; n++) {
         if ((__Porffor_object_slotFlags(src, n) & 0b0100) == 0) continue; // not enumerable
 
@@ -368,9 +421,18 @@ export const __Object_assign = (target: any, ...sources: any[]): any => {
 };
 
 export const __Object_prototype_propertyIsEnumerable = function (this: any, prop: any) {
-  if (this == null) throw new TypeError('Argument is nullish, expected object');
-
   const p: any = ecma262.ToPropertyKey(prop);
+  if (this == null) throw new TypeError('Argument is nullish, expected object');
+  if (Porffor.comptime.flag`hasFunc.Proxy`) {
+    if (Porffor.type(this) == Porffor.TYPES.proxy) {
+      const desc: any = __Porffor_proxy_getOwnPropertyDescriptor(this, p);
+      return desc !== undefined && desc.enumerable;
+    }
+  }
+  if (Porffor.fastAnd(Porffor.type(this) >= Porffor.TYPES.uint8clampedarray, Porffor.type(this) <= Porffor.TYPES.float64array)) {
+    const n: any = __Porffor_typedArray_numericKey(p);
+    if (Porffor.type(n) == Porffor.TYPES.number) return __Porffor_typedArray_validIndex(this, n);
+  }
 
   if (Porffor.type(this) == Porffor.TYPES.object) {
     const slot: i32 = __Porffor_object_find(this, p, __Porffor_object_hash(p));
@@ -391,14 +453,15 @@ export const __Object_prototype_propertyIsEnumerable = function (this: any, prop
     }
   }
 
+  if (__Porffor_object_isStringType(Porffor.type(this))) if (__Porffor_string_ownGet(this, p) !== undefined) return p != 'length';
+
   const obj: any = __Porffor_object_underlying(this);
   if (Porffor.type(obj) == Porffor.TYPES.object) {
     const slot: i32 = __Porffor_object_find(obj, p, __Porffor_object_hash(p));
     if (slot != 0) return (__Porffor_object_slotFlags(obj, slot - 1) & 0b0100) != 0;
   }
 
-  const keys: any[] = __Object_keys(this);
-  return Porffor.callThis(__Array_prototype_includes, keys, p);
+  return false;
 };
 
 
@@ -527,6 +590,17 @@ export const __Object_getOwnPropertyDescriptor = (obj: any, prop: any): object|u
   }
 
   if (Porffor.type(obj) == Porffor.TYPES.array) if (__Porffor_array_isLengthKey(p)) __Porffor_array_lengthEntry(arr);
+  if (__Porffor_object_isStringType(Porffor.type(obj))) {
+    const own: any = __Porffor_string_ownGet(obj, p);
+    if (own !== undefined) {
+      const out: object = {};
+      out.value = own;
+      out.writable = false;
+      out.enumerable = Porffor.type(own) != Porffor.TYPES.number;
+      out.configurable = false;
+      return out;
+    }
+  }
   obj = __Porffor_object_underlying(obj);
   const slot: i32 = Porffor.type(obj) == Porffor.TYPES.object ? __Porffor_object_find(obj, p, __Porffor_object_hash(p)) : 0;
   if (slot == 0) {
@@ -539,19 +613,6 @@ export const __Object_getOwnPropertyDescriptor = (obj: any, prop: any): object|u
       out.enumerable = true;
       out.configurable = (how & 0x40000000) == 0;
       return out;
-    }
-
-    if (Porffor.type(obj) == Porffor.TYPES.function) {
-      // hack: function .name and .length
-      const v: any = obj[p];
-      if (v != null) {
-        const out: object = {};
-        out.value = v;
-        out.writable = false;
-        out.enumerable = false;
-        out.configurable = true;
-        return out;
-      }
     }
 
     return undefined;
@@ -576,12 +637,7 @@ export const __Object_getOwnPropertyDescriptors = (obj: any): object => {
   if (obj == null) throw new TypeError('Argument is nullish, expected object');
   const out: object = {};
 
-  if (Porffor.fastAnd(Porffor.type(obj) != Porffor.TYPES.object, Porffor.type(obj) != Porffor.TYPES.proxy)) {
-    obj = __Porffor_object_underlying(obj);
-    if (Porffor.type(obj) != Porffor.TYPES.object) return out;
-  }
-
-  const keys: any[] = Reflect.ownKeys(obj);
+  const keys: any[] = Porffor.object.isObject(obj) ? Reflect.ownKeys(obj) : __Porffor_object_ownKeys(obj, 0b011);
   for (const x of keys) {
     out[x] = __Object_getOwnPropertyDescriptor(obj, x);
   }
@@ -824,39 +880,70 @@ export const __Object_groupBy = (items: any, callbackFn: any): object => {
 };
 
 
+// ic epoch Object.prototype last had no enumerable keys at
+let plainEpoch: i32 = -1;
+
 // whether for-in has inherited enumerable keys to visit
 export const __Porffor_object_hasInheritedEnumerable = (obj: any): i32 => {
+  let plain: boolean = false;
+  if (Porffor.type(obj) == Porffor.TYPES.object) plain = Porffor.IR.loadU8(obj, 5) == Porffor.TYPES.undefined;
+  if (plain) {
+    if (plainEpoch == __Porffor_object_icEpoch()) return 0;
+    __Porffor_object_icFlagProto(__Object_prototype);
+  }
+
   let proto: any = Porffor.object.getPrototypeWithHidden(obj, Porffor.type(obj));
   while (proto != null) {
     if (Porffor.type(proto) != Porffor.TYPES.object) return 1;
-    const size: i32 = Porffor.IR.loadU16(proto, 0);
+    const size: i32 = __Porffor_object_size(proto);
     for (let n: i32 = 0; n < size; n++) {
       if (__Porffor_object_slotFlags(proto, n) & 0b0100) if (Porffor.type(__Porffor_object_slotKey(proto, n)) != Porffor.TYPES.symbol) return 1;
     }
     proto = Porffor.object.getPrototypeWithHidden(proto, Porffor.type(proto));
   }
+  if (plain) plainEpoch = __Porffor_object_icEpoch();
   return 0;
 };
 
 // 14.7.5.9 EnumerateObjectProperties (O)
 export const __Porffor_object_forInKeys = (obj: any): any[] => {
-  const out: any[] = __Porffor_object_ownKeys(obj, 0b101);
+  if (obj == null) return Porffor.array.new(4);
+  const out: any[] = __Object_keys(obj);
   if (!__Porffor_object_hasInheritedEnumerable(obj)) return out;
 
-  const seen: any[] = __Porffor_object_ownKeys(obj, 0b001);
+  const seen: object = {};
+  for (const key of __Porffor_object_ownKeys(obj, 0b001)) __Porffor_object_add(seen, key, __Porffor_object_hash(key), 0b1110);
   let proto: any = Porffor.object.getPrototypeWithHidden(obj, Porffor.type(obj));
   while (proto != null) {
     const keys: any[] = __Porffor_object_ownKeys(proto, 0b001);
     const enumerable: any[] = __Porffor_object_ownKeys(proto, 0b101);
+    // enumerable ones are in the same order
+    let next: i32 = 0;
     for (let i: i32 = 0; i < keys.length; i++) {
       const key: any = keys[i];
-      if (seen.includes(key)) continue;
-      Porffor.array.fastPush(seen, key);
-      if (enumerable.includes(key)) Porffor.array.fastPush(out, key);
+      const visit: boolean = next < enumerable.length && enumerable[next] === key;
+      if (visit) next++;
+      const hash: i32 = __Porffor_object_hash(key);
+      if (__Porffor_object_find(seen, key, hash) != 0) continue;
+      __Porffor_object_add(seen, key, hash, 0b1110);
+      if (visit) Porffor.array.fastPush(out, key);
     }
     proto = Porffor.object.getPrototypeWithHidden(proto, Porffor.type(proto));
   }
   return out;
+};
+
+// false for keys deleted since for-in listed them
+export const __Porffor_object_forInHas = (obj: any, key: any): boolean => {
+  if (Porffor.comptime.flag`hasFunc.Proxy`) {
+    if (Porffor.type(obj) == Porffor.TYPES.proxy) if (__Porffor_proxy_getOwnPropertyDescriptor(obj, key) !== undefined) return true;
+  }
+  if (Porffor.type(obj) == Porffor.TYPES.object) if (__Porffor_object_find(obj, key, __Porffor_object_hash(key)) != 0) return true;
+  if (Porffor.type(obj) == Porffor.TYPES.array) {
+    const index: i32 = __Porffor_array_propertyKeyIndex(key);
+    if (index != -1) if (__Porffor_array_has(obj as any[], index)) return true;
+  }
+  return __Porffor_object_in(obj, key);
 };
 
 export const __Object_getPrototypeOf = (obj: any): any => {
@@ -1062,9 +1149,14 @@ export const __Porffor_object_spread = (dst: object, src: any): object => {
     }
   }
 
+  if (__Porffor_object_isStringType(Porffor.type(src)) || Porffor.fastAnd(Porffor.type(src) >= Porffor.TYPES.uint8clampedarray, Porffor.type(src) <= Porffor.TYPES.float64array)) {
+    for (const key of __Porffor_object_ownKeys(src, 0b111)) Porffor.object.expr.init(dst, key, src[key]);
+    return dst;
+  }
+
   src = __Porffor_object_underlying(src);
   if (Porffor.type(src) == Porffor.TYPES.object) {
-    const size: i32 = Porffor.IR.loadU16(src, 0);
+    const size: i32 = __Porffor_object_size(src);
     for (let n: i32 = 0; n < size; n++) {
       if ((__Porffor_object_slotFlags(src, n) & 0b0100) == 0) continue; // not enumerable
 
@@ -1099,10 +1191,17 @@ export const __Porffor_object_rest = (dst: object, src: any, ...blocklist: any[]
     }
   }
 
+  if (__Porffor_object_isStringType(Porffor.type(src)) || Porffor.fastAnd(Porffor.type(src) >= Porffor.TYPES.uint8clampedarray, Porffor.type(src) <= Porffor.TYPES.float64array)) {
+    for (const key of __Porffor_object_ownKeys(src, 0b111)) {
+      if (!Porffor.callThis(__Array_prototype_includes, blocklist, key)) Porffor.object.expr.init(dst, key, src[key]);
+    }
+    return dst;
+  }
+
   // todo: use ToPropertyKey on blocklist?
   src = __Porffor_object_underlying(src);
   if (Porffor.type(src) == Porffor.TYPES.object) {
-    const size: i32 = Porffor.IR.loadU16(src, 0);
+    const size: i32 = __Porffor_object_size(src);
     const blocklistLen: i32 = blocklist.length;
 
     for (let n: i32 = 0; n < size; n++) {

@@ -1,5 +1,5 @@
 // shared ordered hash table core (Map/Set/WeakMap/WeakSet)
-// container: { keys array @0, vals array or 0 @4, buckets @8, bucket capacity @12, tombstones @16, order @20 }
+// container: { keys array @0, vals array or 0 @4, buckets @8, bucket capacity @12, tombstones @16, order @20, first live entry @24 }
 // order: entries count as numbered in the order they were added, and a walk under way when they move goes on from the
 // number it was at. 0 until the map or set is walked, then 1 while each one's number is its index, then { how many moved
 // i32 @0, the number of the first after them f64 @8, their numbers f64 @16 }, another each time (weakmaps: an index)
@@ -221,6 +221,7 @@ export const __Porffor_hashtableStep = (container: any, rec: any[]): i32 => {
   } else if (i != 0) {
     i = __Porffor_hashtableWalk(container, Porffor.IR.loadI32(Porffor.IR.loadI32(rec, 4) + 56, 0), i);
   }
+  if (i == 0) i = Porffor.IR.loadI32(container, 24);
   rec[7] = Porffor.as(order, Porffor.TYPES.bytestring);
   return i;
 };
@@ -269,6 +270,7 @@ export const __Porffor_hashtableCompact = (container: any): void => {
     Porffor.IR.gcBarrier(vals, Porffor.TYPES.array);
   }
   Porffor.IR.storeI32(container, 16, 0);
+  Porffor.IR.storeI32(container, 24, 0);
 
   const capacity: i32 = Porffor.IR.loadI32(container, 12);
   __Porffor_hashtableRebuild(container, capacity);
@@ -413,6 +415,17 @@ export const __Porffor_hashtableTombstone = (container: any, key: any, index: an
 
   // compacted on the next grow
   Porffor.IR.storeI32(container, 16, Porffor.IR.loadI32(container, 16) + 1);
+
+  // else taking the oldest entry walks every one deleted before it
+  let first: i32 = Porffor.IR.loadI32(container, 24);
+  if (index == first) {
+    const len: i32 = keys.length;
+    while (first < len) {
+      if (Porffor.IR.loadU64(keysEntries + first * 8, 0) != -1) break;
+      first++;
+    }
+    Porffor.IR.storeI32(container, 24, first);
+  }
 };
 
 export const __Porffor_hashtableNew = (withVals: boolean): any => {
@@ -422,13 +435,14 @@ export const __Porffor_hashtableNew = (withVals: boolean): any => {
   if (withVals) vals = Porffor.array.new(4);
 
   // 20: a weakmap's index below which every entry is old
-  const out: any = Porffor.malloc(24);
+  const out: any = Porffor.malloc(28);
   Porffor.IR.storeI32(out, 0, keys);
   Porffor.IR.storeI32(out, 4, vals);
   Porffor.IR.storeI32(out, 8, 0);
   Porffor.IR.storeI32(out, 12, 0);
   Porffor.IR.storeI32(out, 16, 0);
   Porffor.IR.storeI32(out, 20, 0);
+  Porffor.IR.storeI32(out, 24, 0);
 
   return out;
 };
@@ -437,6 +451,7 @@ export const __Porffor_hashtableClear = (container: any): void => {
   const keys: any[] = Porffor.IR.loadI32(container, 0);
   if (keys.length == 0) return;
   if (Porffor.IR.loadI32(container, 20) != 0) __Porffor_hashtableNewOrder(container, 0);
+  Porffor.IR.storeI32(container, 24, 0);
   keys.length = 0;
 
   const vals: i32 = Porffor.IR.loadI32(container, 4);

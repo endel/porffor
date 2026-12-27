@@ -5,7 +5,7 @@ import { setInspect } from './errors.js';
 const customInspect = Symbol.for('nodejs.util.inspect.custom');
 
 const defaultOptions = {
-  showHidden: false, depth: 2, colors: false, customInspect: true, maxArrayLength: 100, maxStringLength: 10000, breakLength: 80, compact: 3
+  showHidden: false, depth: 2, colors: false, customInspect: true, showProxy: false, maxArrayLength: 100, maxStringLength: 10000, breakLength: 80, compact: 3, sorted: false, getters: false, numericSeparator: false
 };
 
 const styles = Object.assign(Object.create(null), {
@@ -70,7 +70,19 @@ const strEscape = str => {
   return quote + out + str.slice(last) + quote;
 };
 
-const formatNumber = (fn, number) => fn(Object.is(number, -0) ? '-0' : `${number}`, 'number');
+const separateThousands = digits => digits.replace(/\B(?=(\d{3})+$)/g, '_');
+
+const formatNumber = (fn, number, numericSeparator) => {
+  let str = Object.is(number, -0) ? '-0' : `${number}`;
+  if (numericSeparator && Number.isFinite(number) && !str.includes('e')) {
+    const [ integer, fraction ] = str.split('.');
+    str = separateThousands(integer);
+    if (fraction !== undefined) str += `.${fraction.replace(/\d{3}(?=\d)/g, '$&_')}`;
+  }
+  return fn(str, 'number');
+};
+
+const formatBigInt = (fn, bigint, numericSeparator) => fn(`${numericSeparator ? separateThousands(`${bigint}`) : bigint}n`, 'bigint');
 
 const formatPrimitive = (fn, value, ctx) => {
   switch (typeof value) {
@@ -87,8 +99,8 @@ const formatPrimitive = (fn, value, ctx) => {
       }
       return fn(strEscape(value), 'string') + trailer;
     }
-    case 'number': return formatNumber(fn, value);
-    case 'bigint': return fn(`${value}n`, 'bigint');
+    case 'number': return formatNumber(fn, value, ctx.numericSeparator);
+    case 'bigint': return formatBigInt(fn, value, ctx.numericSeparator);
     case 'boolean': return fn(`${value}`, 'boolean');
     case 'undefined': return fn('undefined', 'undefined');
   }
@@ -116,8 +128,7 @@ const getKeys = (value, showHidden) => {
   return [ ...Object.keys(value), ...symbols.filter(key => Object.prototype.propertyIsEnumerable.call(value, key)) ];
 };
 
-const isIndex = key => /^(0|[1-9][0-9]*)$/.test(key) && +key < 2 ** 32 - 1;
-const getOwnNonIndexProperties = (value, showHidden) => getKeys(value, showHidden).filter(key => typeof key === 'symbol' || !isIndex(key));
+const getOwnNonIndexProperties = (value, showHidden) => __Porffor_object_ownKeys(value, showHidden ? 0b1011 : 0b1111);
 
 const getClassBase = (value, constructor, tag) => {
   let base = `class ${(Object.hasOwn(value, 'name') && value.name) || '(anonymous)'}`;
@@ -239,6 +250,26 @@ const formatPromise = (ctx, value, recurseTimes) => {
   return [ state === 2 ? `${ctx.stylize('<rejected>', 'special')} ${str}` : str ];
 };
 
+const formatGetter = (ctx, value, recurseTimes, desc) => {
+  const label = desc.set !== undefined ? 'Getter/Setter' : 'Getter';
+  if (ctx.getters !== true && ctx.getters !== (desc.set !== undefined ? 'set' : 'get')) return ctx.stylize(`[${label}]`, 'special');
+
+  let result;
+  ctx.indentationLvl += 2;
+  try {
+    const got = desc.get.call(value);
+    if ((typeof got === 'object' && got !== null) || typeof got === 'function') {
+      return `${ctx.stylize(`[${label}]`, 'special')} ${formatValue(ctx, got, recurseTimes)}`;
+    }
+    result = formatValue(ctx, got, recurseTimes);
+  } catch (err) {
+    result = `<Inspection threw (${formatValue(ctx, err, recurseTimes)})>`;
+  } finally {
+    ctx.indentationLvl -= 2;
+  }
+  return `${ctx.stylize(`[${label}:`, 'special')} ${result}${ctx.stylize(']', 'special')}`;
+};
+
 const formatProperty = (ctx, value, recurseTimes, key, type, desc = Object.getOwnPropertyDescriptor(value, key) ?? { value: value[key], enumerable: false }) => {
   let str, extra = ' ';
   if (desc.value !== undefined) {
@@ -248,7 +279,7 @@ const formatProperty = (ctx, value, recurseTimes, key, type, desc = Object.getOw
     if (diff === 3 && ctx.breakLength < removeColors(str).length) extra = `\n${' '.repeat(ctx.indentationLvl)}`;
     ctx.indentationLvl -= diff;
   } else if (desc.get !== undefined) {
-    str = ctx.stylize(desc.set !== undefined ? '[Getter/Setter]' : '[Getter]', 'special');
+    str = formatGetter(ctx, value, recurseTimes, desc);
   } else if (desc.set !== undefined) {
     str = ctx.stylize('[Setter]', 'special');
   } else {
@@ -347,14 +378,26 @@ const reduceToSingleString = (ctx, output, base, braces, extrasType, recurseTime
   return `${braces[0]}${ln}${output.join(`,\n${indentation}  `)} ${braces[1]}`;
 };
 
+const formatProxy = (ctx, target, handler, recurseTimes) => {
+  if (recurseTimes > ctx.depth && ctx.depth !== null) return ctx.stylize('Proxy [Array]', 'special');
+  recurseTimes++;
+  ctx.indentationLvl += 2;
+  const output = [ formatValue(ctx, target, recurseTimes), formatValue(ctx, handler, recurseTimes) ];
+  ctx.indentationLvl -= 2;
+  return reduceToSingleString(ctx, output, '', [ 'Proxy [', ']' ], kArrayExtrasType, recurseTimes);
+};
+
 const formatValue = (ctx, value, recurseTimes) => {
   if (typeof value !== 'object' && typeof value !== 'function') return formatPrimitive(ctx.stylize, value, ctx);
   if (value === null) return ctx.stylize('null', 'null');
 
   const context = value;
-  if (Porffor.type(value) == Porffor.TYPES.proxy) {
-    value = __Porffor_proxy_target(value);
-    if (value === null) return ctx.stylize('<Revoked Proxy>', 'special');
+  // namespaces are proxies too
+  while (types.isProxy(value)) {
+    const [ target, handler ] = Porffor.as(value, Porffor.TYPES.array);
+    if (handler === null) return ctx.stylize('<Revoked Proxy>', 'special');
+    if (ctx.showProxy && !types.isModuleNamespaceObject(value)) return formatProxy(ctx, target, handler, recurseTimes);
+    value = target;
   }
 
   if (ctx.customInspect) {
@@ -462,6 +505,13 @@ const formatRaw = (ctx, value, recurseTimes) => {
       else braces[0] = `${reference} ${braces[0]}`;
   }
   ctx.seen.pop();
+
+  if (ctx.sorted) {
+    const comparator = ctx.sorted === true ? undefined : ctx.sorted;
+    if (extrasType === kObjectType) output.sort(comparator);
+      // elements keep their order
+      else output.push(...output.splice(output.length - keys.length).sort(comparator));
+  }
   return reduceToSingleString(ctx, output, base, braces, extrasType, recurseTimes, value);
 };
 
@@ -507,7 +557,7 @@ const hasBuiltInToString = value => {
 };
 
 const formatWithOptionsInternal = (inspectOptions, args) => {
-  const first = args[0];
+  const first = args[0], numericSeparator = inspectOptions?.numericSeparator ?? currentDefaults.numericSeparator;
   let a = 0, str = '', join = '';
   if (typeof first === 'string') {
     if (args.length === 1) return first;
@@ -519,8 +569,8 @@ const formatWithOptionsInternal = (inspectOptions, args) => {
         switch (nextChar) {
           case 's': {
             const arg = args[++a];
-            if (typeof arg === 'number') tempStr = formatNumber(stylizeNoColor, arg);
-              else if (typeof arg === 'bigint') tempStr = `${arg}n`;
+            if (typeof arg === 'number') tempStr = formatNumber(stylizeNoColor, arg, numericSeparator);
+              else if (typeof arg === 'bigint') tempStr = formatBigInt(stylizeNoColor, arg, numericSeparator);
               else if (typeof arg !== 'object' || arg === null || !hasBuiltInToString(arg)) tempStr = String(arg);
               else tempStr = inspect(arg, { ...inspectOptions, depth: 0, colors: false, compact: 3 });
             break;
@@ -535,9 +585,9 @@ const formatWithOptionsInternal = (inspectOptions, args) => {
             break;
           case 'd': case 'i': case 'f': {
             const arg = args[++a];
-            if (typeof arg === 'bigint' && nextChar !== 'f') tempStr = `${arg}n`;
+            if (typeof arg === 'bigint' && nextChar !== 'f') tempStr = formatBigInt(stylizeNoColor, arg, numericSeparator);
               else if (typeof arg === 'symbol') tempStr = 'NaN';
-              else tempStr = formatNumber(stylizeNoColor, nextChar === 'd' ? Number(arg) : nextChar === 'i' ? parseInt(arg) : parseFloat(arg));
+              else tempStr = formatNumber(stylizeNoColor, nextChar === 'd' ? Number(arg) : nextChar === 'i' ? parseInt(arg) : parseFloat(arg), numericSeparator);
             break;
           }
           case 'O':

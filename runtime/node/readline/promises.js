@@ -1,14 +1,5 @@
-import { Interface as BaseInterface } from '../readline.js';
+import { promises } from '../readline.js';
 
-export class Interface extends BaseInterface {
-  question(query) {
-    return new Promise((resolve, reject) => {
-      this._questionReject = reject;
-      this._question(query, resolve);
-    });
-  }
-}
+export const Interface = promises.Interface, createInterface = promises.createInterface;
 
-export const createInterface = (input, output, completer, terminal) => new Interface(input, output, completer, terminal);
-
-export default { Interface, createInterface };
+export default promises;

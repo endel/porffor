@@ -53,7 +53,7 @@ const stripTsWrappers = node => {
   return node;
 };
 
-// entry: link options for a program entry ({ file?, scripts? }), null for a lone source
+// entry: link options for a program entry ({ file? }), null for a lone source
 const parseProgram = (input, entry = null, evalContext = null) => {
   const types = Prefs.parseTypes || Prefs.t || globalThis.file?.endsWith('.ts');
   // a snippet parsed while the program compiles (a shared helper, a Function's body, an eval) has no entry and leaves
@@ -71,7 +71,7 @@ const parseProgram = (input, entry = null, evalContext = null) => {
   const linked = entry && !globalThis.precompile && (Prefs.module || usesGlobals || /\bimport\s*\(/.test(input));
   let ast;
   try {
-    ast = linked ? link(input, absolute(file), { ts: types, scripts: entry.scripts, script: !Prefs.module, cjs, runtimeImports: entry.runtimeImports, runtimeGlobals: globals }) : parse(input, { module: !!Prefs.module, ts: types, eval: evalContext });
+    ast = linked ? link(input, absolute(file), { ts: types, script: !Prefs.module, cjs, runtimeImports: entry.runtimeImports, runtimeGlobals: globals }) : parse(input, { module: !!Prefs.module, ts: types, eval: evalContext });
   } catch (e) {
     // like node, a script file with a top-level return is cjs ([eval] and [stdin] are not)
     if (!entry?.file || entry.file.endsWith(']') || Prefs.module || !e.message.startsWith("'return' outside of function")) throw e;

@@ -15,8 +15,7 @@
 //   2 @ prefilter kind (u8): 0 none, 1 anchored start, 2 single unit, 3 first-unit bitmap
 //   3 @ wide start (u8)    - first unit may be >255 (disables bitmap scan on utf16 input)
 //   4 @ prefilter unit (u16)
-//   6 @ counter slots (u8)
-//   7 @ (pad)
+//   6 @ counter slots (u16)
 //   8 @ first-unit bitmap (32 bytes)
 //  40 @ bytecode
 //
@@ -38,15 +37,15 @@
 //   0x0a runAny [backward u8][min u16][max u16]
 //   0x0b fork [prefer u32][alt u32]
 //   0x0c jump [target u32]
-//   0x0d forkLoop [slot u8][prefer u32][alt u32]
-//   0x0e loopEnd [slot u8][target u32]  - empty iteration -> backtrack, else jump
-//   0x0f counterReset [slot u8]
-//   0x10 counterFork [slot u8][lazy u8][min u16][max u16][exit u32]
-//   0x11 counterInc [slot u8]
-//   0x12 capWrite [idx u8][which u8]    - which: 0 start edge, 1 end edge
-//   0x13 capClear [from u8][to u8]
-//   0x14 backref [idx u8]
-//   0x15 backrefMulti [count u8][idx u8]*count
+//   0x0d forkLoop [slot u16][prefer u32][alt u32]
+//   0x0e loopEnd [slot u16][target u32]  - empty iteration -> backtrack, else jump
+//   0x0f counterReset [slot u16]
+//   0x10 counterFork [slot u16][lazy u8][min u16][max u16][exit u32]
+//   0x11 counterInc [slot u16]
+//   0x12 capWrite [idx u16][which u8]   - which: 0 start edge, 1 end edge
+//   0x13 capClear [from u16][to u16]
+//   0x14 backref [idx u16]
+//   0x15 backrefMulti [count u16][idx u16]*count
 //   0x16 assertStart
 //   0x17 assertEnd
 //   0x18 assertWordB
@@ -55,8 +54,8 @@
 //   0x1b lookEnd
 //   0x1c reject
 //   0x1d charCp [u32]                   - astral code point (u mode), consumes both units
-//   0x1e loopEndCounted [slot u8][min u16][target u32]
-//   0x1f forkLoopLazy [slot u8][exit u32]
+//   0x1e loopEndCounted [slot u16][min u16][target u32]
+//   0x1f forkLoopLazy [slot u16][exit u32]
 //   0x20 runNotChar [backward u8][min u16][max u16][unit u16]
 //   0x22 assertStartM, 0x23 assertEndM  - multiline variants (m flag or modifier)
 //   0x24 assertWordBI, 0x25 assertNotWordBI, 0x26 backrefI, 0x27 backrefMultiI - ignoring case
@@ -541,7 +540,7 @@ export const __Porffor_regex_rangesFoldClose = (start: i32, count: i32, which: i
 //   +0 kind u8, aux u8   +4 d1   +8 d2   +12 child   +16 sib   +20 capFirst u16 | capCount u16
 // kinds: 0 empty, 1 char (d1 cp), 2 class (d1 ranges start, d2 count), 3 any,
 //        4 assert (aux: 0 ^, 1 $, 2 \b, 3 \B), 5 backref (d1 idx, or -nameId-1),
-//        6 group (aux 0 capture (d1 idx), 1 ncg), 7 look (aux: bit0 neg, bit1 behind),
+//        6 capture group (d1 idx), 7 look (aux: bit0 neg, bit1 behind),
 //        8 alt, 9 concat, 10 quant (d1 min, d2 max -1=inf, aux bit0 greedy)
 
 let __Porffor_regex_nodesTop: i32 = 0;
@@ -656,6 +655,8 @@ export const __Porffor_regex_prescan = (): void => {
     }
     i += 1;
   }
+  // like v8's register limit
+  if (caps > 32766) __Porffor_regex_err('Regex parse: too many captures');
   __Porffor_regex_pTotalCaps = caps;
   __Porffor_regex_pHasNames = named;
 };
@@ -994,6 +995,12 @@ export const __Porffor_regex_parseUnicodeProperty = (): i32 => {
   return 0;
 };
 
+export const __Porffor_regex_isGroupNameChar = (cp: i32, first: boolean): boolean => {
+  if (cp < 128) return Porffor.fastOr(cp == 36, cp == 95, Porffor.fastAnd((cp | 32) >= 97, (cp | 32) <= 122), Porffor.fastAnd(!first, cp >= 48, cp <= 57));
+  if (first) return __Porffor_regex_propHas(32, cp);
+  return Porffor.fastOr(cp == 0x200C, cp == 0x200D) || __Porffor_regex_propHas(31, cp);
+};
+
 // does cp have the binary property, used by group name parsing
 export const __Porffor_regex_propHas = (propIdx: i32, cp: i32): boolean => {
   const saveTop: i32 = __Porffor_regex_rangesTop;
@@ -1013,17 +1020,12 @@ export const __Porffor_regex_propHas = (propIdx: i32, cp: i32): boolean => {
 export const __Porffor_regex_isSyntaxChar = (c: i32): boolean =>
   Porffor.fastOr(c == 94, c == 36, c == 92, c == 46, c == 42, c == 43, c == 63, c == 40, c == 41, c == 91, c == 93, c == 123, c == 125, c == 124);
 
-// append to parent's child list (sibling-linked)
+// append to parent's child list (sibling-linked), its last child is at +20 until capRangePass
 export const __Porffor_regex_appendChild = (parent: i32, child: i32): void => {
   const pp: i32 = __Porffor_regex_nPtr(parent);
-  const first: i32 = Porffor.IR.loadI32(pp, 12);
-  if (first == -1) {
-    Porffor.IR.storeI32(pp, 12, child);
-    return;
-  }
-  let cur: i32 = first;
-  while (Porffor.IR.loadI32(__Porffor_regex_nPtr(cur), 16) != -1) cur = Porffor.IR.loadI32(__Porffor_regex_nPtr(cur), 16);
-  Porffor.IR.storeI32(__Porffor_regex_nPtr(cur), 16, child);
+  if (Porffor.IR.loadI32(pp, 12) == -1) Porffor.IR.storeI32(pp, 12, child);
+    else Porffor.IR.storeI32(__Porffor_regex_nPtr(Porffor.IR.loadI32(pp, 20)), 16, child);
+  Porffor.IR.storeI32(pp, 20, child);
 };
 
 // char node, or a class node when i-folding gives more than the cp itself
@@ -1109,10 +1111,7 @@ export const __Porffor_regex_parseGroupName = (): any => {
       w = 0; // pos already advanced
       escaped = true;
     }
-    const idOk: boolean = first
-      ? Porffor.fastOr(cp == 36, cp == 95, __Porffor_regex_propHas(32, cp))
-      : Porffor.fastOr(cp == 36, cp == 0x200C, cp == 0x200D, __Porffor_regex_propHas(31, cp));
-    if (!idOk) __Porffor_regex_err('Regex parse: invalid group name');
+    if (!__Porffor_regex_isGroupNameChar(cp, first)) __Porffor_regex_err('Regex parse: invalid group name');
     first = false;
     built = __Porffor_strcat(built, String.fromCodePoint(cp));
     __Porffor_regex_pPos += w;
@@ -1860,12 +1859,14 @@ export const __Porffor_regex_parseTerm = (): i32 => {
 
       const outerFlags: i32 = __Porffor_regex_pFlags;
       __Porffor_regex_pFlags = (outerFlags | add) & ~remove;
-      const g: i32 = __Porffor_regex_node(6, 1);
-      __Porffor_regex_appendChild(g, __Porffor_regex_parseDisjunction());
+      let body: i32 = __Porffor_regex_parseDisjunction();
       __Porffor_regex_pFlags = outerFlags;
+      // a lone char or class can be repeated as a run
+      const only: i32 = __Porffor_regex_nChild(body);
+      if (__Porffor_regex_nKind(body) == 9 && only != -1) if (__Porffor_regex_nSib(only) == -1) body = only;
       if (__Porffor_regex_pAt(__Porffor_regex_pPos) != 41) __Porffor_regex_err('Regex parse: unmatched (');
       __Porffor_regex_pPos += 1;
-      return __Porffor_regex_parseQuantifier(g);
+      return __Porffor_regex_parseQuantifier(body);
     }
     // capturing group
     __Porffor_regex_pPos += 1;
@@ -1932,6 +1933,32 @@ export const __Porffor_regex_parseAlternative = (): i32 => {
   return concat;
 };
 
+// a|[bc] as [abc], -1 unless every alternative is one char or class
+export const __Porffor_regex_mergeAlternatives = (alt: i32): i32 => {
+  let c: i32 = __Porffor_regex_nChild(alt);
+  while (c != -1) {
+    const only: i32 = __Porffor_regex_nChild(c);
+    if (only == -1) return -1;
+    if (__Porffor_regex_nSib(only) != -1 || Porffor.fastAnd(__Porffor_regex_nKind(only) != 1, __Porffor_regex_nKind(only) != 2)) return -1;
+    c = __Porffor_regex_nSib(c);
+  }
+
+  const start: i32 = __Porffor_regex_rangesTop;
+  c = __Porffor_regex_nChild(alt);
+  while (c != -1) {
+    const only: i32 = __Porffor_regex_nChild(c);
+    const d1: i32 = __Porffor_regex_nD1(only);
+    if (__Porffor_regex_nKind(only) == 1) __Porffor_regex_rangePush(d1, d1);
+      else for (let i: i32 = 0; i < __Porffor_regex_nD2(only); i++) __Porffor_regex_rangePush(__Porffor_regex_rangeLo(d1 + i), __Porffor_regex_rangeHi(d1 + i));
+    c = __Porffor_regex_nSib(c);
+  }
+
+  const node: i32 = __Porffor_regex_node(2, 0);
+  Porffor.IR.storeI32(__Porffor_regex_nPtr(node), 8, __Porffor_regex_rangesNormalize(start, __Porffor_regex_rangesTop - start));
+  Porffor.IR.storeI32(__Porffor_regex_nPtr(node), 4, start);
+  return node;
+};
+
 export const __Porffor_regex_parseDisjunction = (): i32 => {
   const disjId: i32 = __Porffor_regex_pDisj;
   __Porffor_regex_pDisj += 1;
@@ -1955,7 +1982,9 @@ export const __Porffor_regex_parseDisjunction = (): i32 => {
     __Porffor_regex_appendChild(alt, __Porffor_regex_parseAlternative());
   }
   path.length = path.length - 2;
-  return alt;
+
+  const merged: i32 = __Porffor_regex_mergeAlternatives(alt);
+  return merged == -1 ? alt : merged;
 };
 
 // entry point, returns the root node
@@ -2009,7 +2038,7 @@ export const __Porffor_regex_capRangePass = (node: i32): void => {
   const kind: i32 = __Porffor_regex_nKind(node);
   let first: i32 = 0xFFFF;
   let count: i32 = 0;
-  if (kind == 6 && __Porffor_regex_nAux(node) == 0) {
+  if (kind == 6) {
     first = __Porffor_regex_nD1(node);
     count = 1;
   }
@@ -2320,22 +2349,20 @@ export const __Porffor_regex_emitNode = (node: i32, bwd: i32): void => {
       const multi: any[] = __Porffor_regex_pMulti;
       const idxs: any[] = multi[d1];
       __Porffor_regex_e8(__Porffor_regex_nD2(node) != 0 ? 0x27 : 0x15);
-      __Porffor_regex_e8(idxs.length);
-      for (let i: i32 = 0; i < idxs.length; i++) __Porffor_regex_e8((idxs[i] as i32) + 1);
+      __Porffor_regex_e16(idxs.length);
+      for (let i: i32 = 0; i < idxs.length; i++) __Porffor_regex_e16((idxs[i] as i32) + 1);
     } else {
       __Porffor_regex_e8(__Porffor_regex_nD2(node) != 0 ? 0x26 : 0x14);
-      __Porffor_regex_e8(d1);
+      __Porffor_regex_e16(d1);
     }
     return;
   }
 
   if (kind == 6) { // group
-    if (__Porffor_regex_nAux(node) == 0) {
-      const idx: i32 = __Porffor_regex_nD1(node);
-      __Porffor_regex_e8(0x12); __Porffor_regex_e8(idx); __Porffor_regex_e8(bwd);
-      if (__Porffor_regex_nChild(node) != -1) __Porffor_regex_emitNode(__Porffor_regex_nChild(node), bwd);
-      __Porffor_regex_e8(0x12); __Porffor_regex_e8(idx); __Porffor_regex_e8(1 - bwd);
-    } else if (__Porffor_regex_nChild(node) != -1) __Porffor_regex_emitNode(__Porffor_regex_nChild(node), bwd);
+    const idx: i32 = __Porffor_regex_nD1(node);
+    __Porffor_regex_e8(0x12); __Porffor_regex_e16(idx); __Porffor_regex_e8(bwd);
+    if (__Porffor_regex_nChild(node) != -1) __Porffor_regex_emitNode(__Porffor_regex_nChild(node), bwd);
+    __Porffor_regex_e8(0x12); __Porffor_regex_e16(idx); __Porffor_regex_e8(1 - bwd);
     return;
   }
 
@@ -2461,8 +2488,8 @@ export const __Porffor_regex_emitNode = (node: i32, bwd: i32): void => {
   const capCount: i32 = packed >>> 16;
   const exit: i32 = __Porffor_regex_eLabel();
 
-  // max 1 is a plain fork, unless an empty-matchable optional body sets captures (needs the loop's empty check)
-  if (max == 1) if (!(min == 0 && capCount > 0 && __Porffor_regex_minLenPass(child) == 0)) {
+  // max 1 is a plain fork, unless an optional body can match empty
+  if (max == 1) if (!(min == 0 && __Porffor_regex_minLenPass(child) == 0)) {
     if (min == 0) {
       __Porffor_regex_e8(0x0b); // fork
       if (greedy == 1) {
@@ -2477,8 +2504,8 @@ export const __Porffor_regex_emitNode = (node: i32, bwd: i32): void => {
     }
     if (capCount > 0) {
       __Porffor_regex_e8(0x13);
-      __Porffor_regex_e8(capFirst);
-      __Porffor_regex_e8(capFirst + capCount);
+      __Porffor_regex_e16(capFirst);
+      __Porffor_regex_e16(capFirst + capCount);
     }
     __Porffor_regex_emitNode(child, bwd);
     __Porffor_regex_eBind(exit);
@@ -2487,52 +2514,53 @@ export const __Porffor_regex_emitNode = (node: i32, bwd: i32): void => {
 
   const slot: i32 = __Porffor_regex_eCounters;
   __Porffor_regex_eCounters += 1;
-  const useCounter: boolean = min > 0 || max != -1;
+  if (slot > 0xFFFF) __Porffor_regex_err('Regex parse: too many loops');
+  const useCounter: boolean = max != 1 && (min > 0 || max != -1);
   const l0: i32 = __Porffor_regex_eLabel();
 
   if (useCounter) {
     __Porffor_regex_e8(0x0f); // counterReset
-    __Porffor_regex_e8(slot);
+    __Porffor_regex_e16(slot);
   }
 
   __Porffor_regex_eBind(l0);
   if (useCounter) {
     __Porffor_regex_e8(0x10); // counterFork
-    __Porffor_regex_e8(slot);
+    __Porffor_regex_e16(slot);
     __Porffor_regex_e8(greedy == 1 ? 0 : 1);
     __Porffor_regex_e16(min > 0xFFFE ? 0xFFFE : min);
     __Porffor_regex_e16(max == -1 || max > 0xFFFE ? 0xFFFF : max);
     __Porffor_regex_eRef(exit);
   } else if (greedy == 1) {
     __Porffor_regex_e8(0x0d); // forkLoop
-    __Porffor_regex_e8(slot);
+    __Porffor_regex_e16(slot);
     const preferAt: i32 = __Porffor_regex_bcTop;
     __Porffor_regex_e32(preferAt + 8); // prefer the body
     __Porffor_regex_eRef(exit); // alt exits the loop
   } else {
     __Porffor_regex_e8(0x1f); // forkLoopLazy
-    __Porffor_regex_e8(slot);
+    __Porffor_regex_e16(slot);
     __Porffor_regex_eRef(exit); // prefer exit, the body goes in as a backtrack entry
   }
 
   if (capCount > 0) {
     __Porffor_regex_e8(0x13);
-    __Porffor_regex_e8(capFirst);
-    __Porffor_regex_e8(capFirst + capCount);
+    __Porffor_regex_e16(capFirst);
+    __Porffor_regex_e16(capFirst + capCount);
   }
   __Porffor_regex_emitNode(child, bwd);
 
   if (useCounter) {
     __Porffor_regex_e8(0x11); // counterInc
-    __Porffor_regex_e8(slot);
+    __Porffor_regex_e16(slot);
     __Porffor_regex_e8(0x1e); // loopEndCounted
-    __Porffor_regex_e8(slot);
+    __Porffor_regex_e16(slot);
     __Porffor_regex_e16(min > 0xFFFE ? 0xFFFE : min);
     __Porffor_regex_eRef(l0);
   } else {
     __Porffor_regex_e8(0x0e); // loopEnd: loop back unless empty
-    __Porffor_regex_e8(slot);
-    __Porffor_regex_eRef(l0);
+    __Porffor_regex_e16(slot);
+    __Porffor_regex_eRef(max == 1 ? exit : l0);
   }
   __Porffor_regex_eBind(exit);
 };
@@ -2552,7 +2580,7 @@ export const __Porffor_regex_btEnsure = (top: i32): void => {
   if (needBytes <= __Porffor_regex_capBt) return;
   let newCap: i32 = __Porffor_regex_capBt == 0 ? 8192 : __Porffor_regex_capBt;
   while (newCap < needBytes) newCap *= 2;
-  if (newCap > 8388608) throw new RangeError('Regex backtrack stack overflow');
+  if (newCap > 0x4000000) throw new RangeError('Regex backtrack stack overflow');
   const nbuf: any = __Porffor_regex_alloc(newCap);
   if (__Porffor_regex_bufBt != 0) Porffor.IR.copy(Porffor.IR.ptr(nbuf), Porffor.IR.ptr(__Porffor_regex_bufBt), top * 20);
   __Porffor_regex_bufBt = nbuf;
@@ -2839,7 +2867,7 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
 
         pc = Porffor.IR.loadI32(code + pc, 1);
       } else if (op == 0x12) { // capWrite
-        const slot: i32 = Porffor.IR.loadU8(code + pc, 1) * 2 + Porffor.IR.loadU8(code + pc, 2);
+        const slot: i32 = Porffor.IR.loadU16(code + pc, 1) * 2 + Porffor.IR.loadU8(code + pc, 3);
 
         if ((undoTop + 1) * 8 > __Porffor_regex_capUndo) __Porffor_regex_undoEnsure(undoTop);
         const undoEntry: i32 = Porffor.IR.ptr(__Porffor_regex_bufUndo) + undoTop * 8;
@@ -2848,15 +2876,15 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
         undoTop += 1;
 
         Porffor.IR.storeI32(caps + slot * 4, 0, sp);
-        pc += 3;
+        pc += 4;
       } else if (op == 0x0c) { // jump
         pc = Porffor.IR.loadI32(code + pc, 1);
       } else if (op == 0x0e) { // loopEnd
-        const slot: i32 = Porffor.IR.loadU8(code + pc, 1);
+        const slot: i32 = Porffor.IR.loadU16(code + pc, 1);
         if (sp == Porffor.IR.loadI32(loopSp + slot * 4, 0)) fail = true; // empty iteration
-          else pc = Porffor.IR.loadI32(code + pc, 2);
+          else pc = Porffor.IR.loadI32(code + pc, 3);
       } else if (op == 0x0d) { // forkLoop (greedy)
-        const slot: i32 = Porffor.IR.loadU8(code + pc, 1);
+        const slot: i32 = Porffor.IR.loadU16(code + pc, 1);
 
         if ((undoTop + 1) * 8 > __Porffor_regex_capUndo) __Porffor_regex_undoEnsure(undoTop);
         const undoEntry: i32 = Porffor.IR.ptr(__Porffor_regex_bufUndo) + undoTop * 8;
@@ -2868,18 +2896,18 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
         if ((btTop + 1) * 20 > __Porffor_regex_capBt) __Porffor_regex_btEnsure(btTop);
         const entry: i32 = Porffor.IR.ptr(__Porffor_regex_bufBt) + btTop * 20;
         Porffor.IR.storeI32(entry, 0, 0);
-        Porffor.IR.storeI32(entry, 4, Porffor.IR.loadI32(code + pc, 6));
+        Porffor.IR.storeI32(entry, 4, Porffor.IR.loadI32(code + pc, 7));
         Porffor.IR.storeI32(entry, 8, sp);
         Porffor.IR.storeI32(entry, 16, undoTop);
         btTop += 1;
 
-        pc = Porffor.IR.loadI32(code + pc, 2);
+        pc = Porffor.IR.loadI32(code + pc, 3);
       } else if (op == 0x10) { // counterFork
-        const slot: i32 = Porffor.IR.loadU8(code + pc, 1);
-        const lazy: boolean = Porffor.IR.loadU8(code + pc, 2) != 0;
-        const min: i32 = Porffor.IR.loadU16(code + pc, 3);
-        const max: i32 = Porffor.IR.loadU16(code + pc, 5);
-        const exitPc: i32 = Porffor.IR.loadI32(code + pc, 7);
+        const slot: i32 = Porffor.IR.loadU16(code + pc, 1);
+        const lazy: boolean = Porffor.IR.loadU8(code + pc, 3) != 0;
+        const min: i32 = Porffor.IR.loadU16(code + pc, 4);
+        const max: i32 = Porffor.IR.loadU16(code + pc, 6);
+        const exitPc: i32 = Porffor.IR.loadI32(code + pc, 8);
         const count: i32 = Porffor.IR.loadI32(counters + slot * 4, 0);
 
         if (count < min) {
@@ -2891,14 +2919,14 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
           undoTop += 1;
           Porffor.IR.storeI32(loopSp + slot * 4, 0, sp);
 
-          pc += 11;
+          pc += 12;
         } else if (count < max) {
           if (lazy) {
             // lazy: take exit, the body becomes the backtrack alternative
             if ((btTop + 1) * 20 > __Porffor_regex_capBt) __Porffor_regex_btEnsure(btTop);
             const entry: i32 = Porffor.IR.ptr(__Porffor_regex_bufBt) + btTop * 20;
             Porffor.IR.storeI32(entry, 0, 7);
-            Porffor.IR.storeI32(entry, 4, pc + 11);
+            Porffor.IR.storeI32(entry, 4, pc + 12);
             Porffor.IR.storeI32(entry, 8, sp);
             Porffor.IR.storeI32(entry, 12, slot);
             Porffor.IR.storeI32(entry, 16, undoTop);
@@ -2922,13 +2950,13 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
             Porffor.IR.storeI32(entry, 16, undoTop);
             btTop += 1;
 
-            pc += 11;
+            pc += 12;
           }
         } else {
           pc = exitPc;
         }
       } else if (op == 0x11) { // counterInc
-        const slot: i32 = Porffor.IR.loadU8(code + pc, 1);
+        const slot: i32 = Porffor.IR.loadU16(code + pc, 1);
         const old: i32 = Porffor.IR.loadI32(counters + slot * 4, 0);
 
         if ((undoTop + 1) * 8 > __Porffor_regex_capUndo) __Porffor_regex_undoEnsure(undoTop);
@@ -2938,9 +2966,9 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
         undoTop += 1;
 
         Porffor.IR.storeI32(counters + slot * 4, 0, old + 1);
-        pc += 2;
+        pc += 3;
       } else if (op == 0x0f) { // counterReset
-        const slot: i32 = Porffor.IR.loadU8(code + pc, 1);
+        const slot: i32 = Porffor.IR.loadU16(code + pc, 1);
 
         if ((undoTop + 1) * 8 > __Porffor_regex_capUndo) __Porffor_regex_undoEnsure(undoTop);
         const undoEntry: i32 = Porffor.IR.ptr(__Porffor_regex_bufUndo) + undoTop * 8;
@@ -2949,10 +2977,10 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
         undoTop += 1;
 
         Porffor.IR.storeI32(counters + slot * 4, 0, 0);
-        pc += 2;
+        pc += 3;
       } else if (op == 0x13) { // capClear
-        const from: i32 = Porffor.IR.loadU8(code + pc, 1);
-        const to: i32 = Porffor.IR.loadU8(code + pc, 2);
+        const from: i32 = Porffor.IR.loadU16(code + pc, 1);
+        const to: i32 = Porffor.IR.loadU16(code + pc, 3);
 
         for (let group: i32 = from; group < to; group++) {
           for (let half: i32 = 0; half < 2; half++) {
@@ -2968,7 +2996,7 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
             Porffor.IR.storeI32(caps + slot * 4, 0, -1);
           }
         }
-        pc += 3;
+        pc += 5;
       } else if (op == 0x09 || op == 0x0a) { // runClass / runAny
         const runBackward: i32 = Porffor.IR.loadU8(code + pc, 1);
         const min: i32 = Porffor.IR.loadU16(code + pc, 2);
@@ -3185,14 +3213,14 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
         let index: i32 = 0;
         let afterPc: i32 = 0;
         if (op == 0x14 || op == 0x26) {
-          index = Porffor.IR.loadU8(code + pc, 1);
-          afterPc = pc + 2;
+          index = Porffor.IR.loadU16(code + pc, 1);
+          afterPc = pc + 3;
         } else {
           // duplicate-named backref, the first candidate group that captured wins
-          const candidates: i32 = Porffor.IR.loadU8(code + pc, 1);
-          afterPc = pc + 2 + candidates;
+          const candidates: i32 = Porffor.IR.loadU16(code + pc, 1);
+          afterPc = pc + 3 + candidates * 2;
           for (let k: i32 = 0; k < candidates; k++) {
-            const candidate: i32 = Porffor.IR.loadU8(code + pc + 2 + k, 0);
+            const candidate: i32 = Porffor.IR.loadU16(code + pc + 3 + k * 2, 0);
             if (Porffor.IR.loadI32(caps + (candidate - 1) * 8, 0) != -1 &&
                 Porffor.IR.loadI32(caps + (candidate - 1) * 8, 4) != -1) {
               index = candidate;
@@ -3351,25 +3379,25 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
           }
         }
       } else if (op == 0x1e) { // loopEndCounted
-        const slot: i32 = Porffor.IR.loadU8(code + pc, 1);
-        const min: i32 = Porffor.IR.loadU16(code + pc, 2);
+        const slot: i32 = Porffor.IR.loadU16(code + pc, 1);
+        const min: i32 = Porffor.IR.loadU16(code + pc, 3);
 
         // empty iterations are only allowed while below min
         if (sp == Porffor.IR.loadI32(loopSp + slot * 4, 0) && Porffor.IR.loadI32(counters + slot * 4, 0) > min) fail = true;
-          else pc = Porffor.IR.loadI32(code + pc, 4);
+          else pc = Porffor.IR.loadI32(code + pc, 5);
       } else if (op == 0x1f) { // forkLoopLazy
-        const slot: i32 = Porffor.IR.loadU8(code + pc, 1);
+        const slot: i32 = Porffor.IR.loadU16(code + pc, 1);
 
         if ((btTop + 1) * 20 > __Porffor_regex_capBt) __Porffor_regex_btEnsure(btTop);
         const entry: i32 = Porffor.IR.ptr(__Porffor_regex_bufBt) + btTop * 20;
         Porffor.IR.storeI32(entry, 0, 7);
-        Porffor.IR.storeI32(entry, 4, pc + 6);
+        Porffor.IR.storeI32(entry, 4, pc + 7);
         Porffor.IR.storeI32(entry, 8, sp);
         Porffor.IR.storeI32(entry, 12, slot);
         Porffor.IR.storeI32(entry, 16, undoTop);
         btTop += 1;
 
-        pc = Porffor.IR.loadI32(code + pc, 2);
+        pc = Porffor.IR.loadI32(code + pc, 3);
       } else { // 0x1c reject / unknown
         fail = true;
       }
@@ -3409,7 +3437,7 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
           if ((kind & 3) == 1) {
             const resumePc: i32 = Porffor.IR.loadI32(entry, 4);
             let probePc: i32 = resumePc;
-            while (Porffor.IR.loadU8(code + probePc, 0) == 0x12) probePc += 3;
+            while (Porffor.IR.loadU8(code + probePc, 0) == 0x12) probePc += 4;
 
             const nextOp: i32 = Porffor.IR.loadU8(code + probePc, 0);
             let wanted: i32 = -1;
@@ -3442,6 +3470,7 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
               }
 
               Porffor.IR.storeI32(entry, 12, scanPos);
+              undoTop = __Porffor_regex_undoTo(Porffor.IR.loadI32(entry, 16), caps, counters, loopSp, undoTop);
               sp = scanPos;
               pc = resumePc;
               break;
@@ -3467,6 +3496,7 @@ export const __Porffor_regex_attempt = (code: i32, inputPtr: i32, inputLen: i32,
           }
 
           Porffor.IR.storeI32(entry, 12, nextPos);
+          undoTop = __Porffor_regex_undoTo(Porffor.IR.loadI32(entry, 16), caps, counters, loopSp, undoTop);
           sp = nextPos;
           pc = Porffor.IR.loadI32(entry, 4);
           break;
@@ -3601,8 +3631,7 @@ export const __Porffor_regex_compileBlob = (pattern: any, flags: i32): i32 => {
   Porffor.IR.storeU8(blob, 2, prefKind);
   Porffor.IR.storeU8(blob, 3, __Porffor_regex_fsWide ? 1 : 0);
   Porffor.IR.storeU16(blob, 4, prefUnit);
-  Porffor.IR.storeU8(blob, 6, __Porffor_regex_eCounters);
-  Porffor.IR.storeU8(blob, 7, 0);
+  Porffor.IR.storeU16(blob, 6, __Porffor_regex_eCounters);
   Porffor.IR.copy(blob + 8, Porffor.IR.ptr(__Porffor_regex_fsBitmap), 32);
   Porffor.IR.copy(blob + 40, Porffor.IR.ptr(__Porffor_regex_bufBc), __Porffor_regex_bcTop);
 
@@ -3637,7 +3666,11 @@ export const __Porffor_regex_compile = (patternStr: bytestring|string, flagsStr:
   } else if (canCache) {
     let prev: i32 = 0;
     let entry: i32 = __Porffor_regex_cache;
+    let walked: i32 = 0;
     while (entry != 0) {
+      // the least recently used past 512 are dropped
+      if (++walked == 512) Porffor.IR.storeI32(entry, 0, 0);
+
       const pattern: i32 = Porffor.IR.loadI32(entry, 4), flags: i32 = Porffor.IR.loadI32(entry, 8);
       if (Porffor.fastAnd(pattern == Porffor.IR.ptr(patternStr), flags == Porffor.IR.ptr(flagsStr)) ||
           (Porffor.strcmp(patternStr, pattern as bytestring) && Porffor.strcmp(flagsStr, flags as bytestring))) {
@@ -3817,7 +3850,7 @@ export const __Porffor_regex_interpretFrom = (regexp: RegExp, input: any, mode: 
   const prefKind: i32 = Porffor.IR.loadU8(blob, 2);
   const wideStart: boolean = Porffor.IR.loadU8(blob, 3) != 0;
   const prefUnit: i32 = Porffor.IR.loadU16(blob, 4);
-  const nSlots: i32 = Porffor.IR.loadU8(blob, 6);
+  const nSlots: i32 = Porffor.IR.loadU16(blob, 6);
 
   // aux buffer: caps + counters + loopSp + frames (64 lookaround frames is plenty)
   const auxBytes: i32 = nCaps * 8 + nSlots * 8 + 64 * 24;

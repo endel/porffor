@@ -2,6 +2,7 @@
 import { decodeUtf8, decodeLatin1, encodeUtf8, encodeLatin1, concatBytes } from './bytes.js';
 import { Blob, File, blobBytes } from './blob.js';
 import { AbortController } from './event_target.js';
+import { errInvalidArgType } from './errors.js';
 import { URL, URLSearchParams } from '../url.js';
 import { ReadableStream } from './webstreams/readablestream.js';
 
@@ -225,6 +226,8 @@ const serializeFormData = form => {
   return [ concatBytes(parts), `multipart/form-data; boundary=${boundary}` ];
 };
 
+const decodeFormName = s => decodeUtf8(encodeLatin1(s), 0, s.length).replace(/%0A/gi, '\n').replace(/%0D/gi, '\r').replace(/%22/g, '"');
+
 const parseMultipart = (bytes, boundary) => {
   const form = new FormData();
   const text = decodeLatin1(bytes, 0, bytes.length);
@@ -234,12 +237,30 @@ const parseMultipart = (bytes, boundary) => {
     if (headerEnd === -1) continue;
     const head = part.slice(2, headerEnd);
     const content = encodeLatin1(part.slice(headerEnd + 4, part.endsWith('\r\n') ? -2 : undefined));
-    const name = /name="([^"]*)"/.exec(head)?.[1] ?? '';
+    const name = decodeFormName(/[;\s]name="([^"]*)"/.exec(head)?.[1] ?? '');
     const filename = /filename="([^"]*)"/.exec(head)?.[1];
     if (filename === undefined) form.append(name, decodeUtf8(content, 0, content.length));
-      else form.append(name, new File([ content ], decodeUtf8(encodeLatin1(filename), 0, filename.length), { type: /content-type:\s*([^\r\n]*)/i.exec(head)?.[1] ?? '' }));
+      else form.append(name, new File([ content ], decodeFormName(filename), { type: /content-type:\s*([^\r\n]*)/i.exec(head)?.[1] ?? '' }));
   }
   return form;
+};
+
+const extractBytes = value => typeof value === 'string' ? encodeUtf8(value) : value instanceof Uint8Array ? value : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value);
+
+// async iterables as bytes, node streams too
+const iterableStream = iterable => {
+  const iterator = iterable[Symbol.asyncIterator]();
+  return new ReadableStream({
+    async pull(controller) {
+      const { value, done } = await iterator.next();
+      if (done) return controller.close();
+      if (typeof value !== 'string' && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer)) throw errInvalidArgType('chunk', [ 'string', 'ArrayBuffer', 'Buffer', 'TypedArray', 'DataView' ], value);
+      controller.enqueue(extractBytes(value));
+    },
+    cancel(reason) {
+      return iterator.return?.(reason);
+    }
+  }, { highWaterMark: 0 });
 };
 
 // bodies are kept as a string, bytes or a stream; [ body, default content-type ]
@@ -247,11 +268,11 @@ const extractBody = body => {
   if (body == null) return [ null, null ];
   if (body instanceof ReadableStream || body instanceof Uint8Array) return [ body, null ];
   if (typeof body === 'string') return [ body, 'text/plain;charset=UTF-8' ];
-  if (ArrayBuffer.isView(body)) return [ new Uint8Array(body.buffer, body.byteOffset, body.byteLength), null ];
-  if (body instanceof ArrayBuffer) return [ new Uint8Array(body), null ];
+  if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) return [ extractBytes(body), null ];
   if (body instanceof Blob) return [ blobBytes(body), body.type || null ];
   if (body instanceof URLSearchParams) return [ body.toString(), 'application/x-www-form-urlencoded;charset=UTF-8' ];
   if (body instanceof FormData) return serializeFormData(body);
+  if (typeof body[Symbol.asyncIterator] === 'function') return [ iterableStream(body), null ];
   return [ String(body), 'text/plain;charset=UTF-8' ];
 };
 
@@ -260,18 +281,20 @@ const bodyBytes = body => body === null ? new Uint8Array(0) : typeof body === 's
 
 // the whole body once, a stream read to its end first
 // a fetched body read whole skips the web stream
-const readSource = source => new Promise((resolve, reject) => {
+const readSource = (source, toError) => new Promise((resolve, reject) => {
+  // failed before it was read
+  if (source.destroyed) return reject(toError(source.errored));
   const chunks = [];
   source.on('data', chunk => chunks.push(chunk));
   source.on('end', () => resolve(concatBytes(chunks)));
-  source.on('error', cause => reject(new TypeError('terminated', { cause })));
-  source.on('close', () => reject(new TypeError('terminated')));
+  source.on('error', error => reject(toError(error)));
+  source.on('close', () => reject(toError()));
 });
 
 const readBody = async target => {
   if (target.bodyUsed) throw new TypeError('Body is unusable: Body has already been read');
   target.bodyUsed = true;
-  if (target._source) return readSource(target._source);
+  if (target._source) return readSource(target._source, target._toError);
   if (!(target._body instanceof ReadableStream)) return target._body;
   const chunks = [];
   for await (const chunk of target._body) chunks.push(chunk);
@@ -325,6 +348,8 @@ export class Request {
       this._body = init.body !== undefined ? extractBody(init.body)[0] : input._body;
       this._signal = init.signal ?? input._signal;
       this._redirect = init.redirect ?? input._redirect;
+      this._integrity = init.integrity ?? input._integrity;
+      this._dispatcher = init.dispatcher ?? input._dispatcher;
     } else {
       this._url = String(input instanceof URL ? input.href : input);
       this._method = 'GET';
@@ -334,6 +359,8 @@ export class Request {
       if (type !== null && !this.headers._has('content-type')) this.headers._entries().push('content-type', type);
       this._signal = init.signal;
       this._redirect = init.redirect ?? 'follow';
+      if (init.integrity !== undefined) this._integrity = init.integrity;
+      if (init.dispatcher !== undefined) this._dispatcher = init.dispatcher;
     }
     if (init.method !== undefined) this._method = String(init.method).toUpperCase();
     if (this._body !== null && (this.method === 'GET' || this.method === 'HEAD')) throw new TypeError('Request with GET/HEAD method cannot have body');
@@ -351,6 +378,10 @@ export class Request {
 
   get redirect() {
     return this._redirect;
+  }
+
+  get integrity() {
+    return this._integrity ?? '';
   }
 
   // a stream of a kept body, made when first read as one
@@ -387,7 +418,7 @@ Object.defineProperty(Request.prototype, 'headers', {
 // a fetched body stays a node stream until something needs the web stream
 const streamBody = target => {
   if (target._source) {
-    target._body = target._toWeb(target._source);
+    target._body = target._toWeb(target._source, { toError: target._toError });
     target._source = null;
   }
   if (target._body === null || target._body instanceof ReadableStream) return target._body;

@@ -1,4 +1,32 @@
+let groupLevel: i32 = 0;
+export const __Porffor_consoleIndent = (): void => {
+  if (Porffor.comptime.flag`hasFunc.__console_group`) {
+    for (let i: i32 = 0; i < groupLevel; i++) Porffor.printStatic('  ');
+  }
+};
+
 export const __Porffor_printString = (arg: bytestring|string): void => {
+  if (Porffor.comptime.flag`hasFunc.__console_group`) {
+    // later lines are indented too
+    if (groupLevel > 0) {
+      const level: i32 = groupLevel;
+      let start: i32 = 0;
+      let end: i32 = arg.indexOf('\n');
+      while (end != -1) {
+        groupLevel = 0;
+        __Porffor_printString(arg.slice(start, end + 1));
+        groupLevel = level;
+        __Porffor_consoleIndent();
+        start = end + 1;
+        end = arg.indexOf('\n', start);
+      }
+      groupLevel = 0;
+      __Porffor_printString(arg.slice(start));
+      groupLevel = level;
+      return;
+    }
+  }
+
   const ptr: i32 = Porffor.IR.ptr(arg);
   const len: i32 = arg.length;
   if (Porffor.type(arg) == Porffor.TYPES.bytestring) { // latin-1 -> utf-8
@@ -62,8 +90,27 @@ export const __Porffor_consoleColors = (): boolean => {
   return consoleColors == 1;
 };
 
+// what made an object, undefined for null prototypes
+export const __Porffor_className = (arg: any): any => {
+  let proto: any = __Porffor_object_getPrototype(arg);
+  if (proto === null) return undefined;
+  while (Porffor.type(proto) == Porffor.TYPES.object && proto !== null) {
+    const slot: i32 = __Porffor_object_find(proto, 'constructor', __Porffor_object_hash('constructor'));
+    if (slot != 0 && (__Porffor_object_slotFlags(proto, slot - 1) & 0b0001) == 0) {
+      const constructor: any = __Porffor_object_slotValue(proto, slot - 1);
+      if (Porffor.type(constructor) == Porffor.TYPES.function) {
+        const name: any = __Porffor_funcLut_name(constructor);
+        if (name != '') return name;
+      }
+    }
+    proto = __Porffor_object_getPrototype(proto);
+  }
+  return 'Object';
+};
+
 // values being printed, for cycles
 let printStack: any = 0;
+let printDepth: number = 2;
 
 export const __Porffor_printEnter = (arg: any): boolean => {
   if (printStack == 0) printStack = Porffor.array.new(4);
@@ -75,6 +122,12 @@ export const __Porffor_printEnter = (arg: any): boolean => {
       return false;
     }
   }
+  if (len > printDepth) {
+    Porffor.printStatic('[');
+    __Porffor_printString(Porffor.type(arg) == Porffor.TYPES.object ? (__Porffor_className(arg) ?? 'Object: null prototype') : Porffor.typeName(Porffor.type(arg)));
+    Porffor.printStatic(']');
+    return false;
+  }
   Porffor.array.fastPush(stack, arg);
   return true;
 };
@@ -84,8 +137,75 @@ export const __Porffor_printLeave = (): void => {
   stack.length = stack.length - 1;
 };
 
+export const __Porffor_printNewline = (depth: number): void => {
+  Porffor.printStatic('\n');
+  __Porffor_consoleIndent();
+  for (let i: i32 = 0; i < depth; i++) Porffor.printStatic('  ');
+};
+
+export const __Porffor_printProperty = (obj: any, key: any, colors: boolean, depth: number): void => {
+  const target: any = __Porffor_object_underlying(obj);
+  const slot: i32 = __Porffor_object_find(target, key, __Porffor_object_hash(key)) - 1;
+  const flags: i32 = __Porffor_object_slotFlags(target, slot);
+  const hidden: boolean = (flags & 0b0100) == 0;
+
+  if (hidden) Porffor.printStatic('[');
+  if (Porffor.type(key) == Porffor.TYPES.symbol) __Porffor_printString(Porffor.callThis(__Symbol_prototype_toString, key));
+    else __Porffor_printString(key);
+  if (hidden) Porffor.printStatic(']');
+  Porffor.printStatic(': ');
+
+  if (flags & 0b0001) {
+    const get: any = __Porffor_object_slotGetter(target, slot);
+    const set: any = __Porffor_object_slotSetter(target, slot);
+    if (get === undefined) Porffor.printStatic('[Setter]');
+      else if (set === undefined) Porffor.printStatic('[Getter]');
+      else Porffor.printStatic('[Getter/Setter]');
+    return;
+  }
+  __Porffor_print(__Porffor_object_slotValue(target, slot), colors, depth);
+};
+
+export const __Porffor_printProperties = (obj: any, keys: any[], colors: boolean, depth: number): void => {
+  const len: i32 = keys.length;
+  Porffor.printStatic('{');
+  for (let i: i32 = 0; i < len; i++) {
+    if (i != 0) Porffor.printStatic(',');
+    __Porffor_printNewline(depth + 1);
+    __Porffor_printProperty(obj, keys[i], colors, depth + 1);
+  }
+
+  __Porffor_printNewline(depth);
+  Porffor.printStatic('}');
+};
+
+export const __Porffor_printError = (error: any, colors: boolean, depth: number): void => {
+  const target: any = __Porffor_object_underlying(error);
+  const header: any = Porffor.callThis(__Error_prototype_toString, error);
+  const keys: any[] = Porffor.array.new(4);
+  for (const key of __Porffor_object_ownKeys(target, 0b111)) {
+    // the header has these already
+    if (key === 'name' || key === 'message' || key === 'stack') continue;
+    Porffor.array.fastPush(keys, key);
+  }
+  for (const key of [ 'cause', 'errors' ]) {
+    const slot: i32 = __Porffor_object_find(target, key, __Porffor_object_hash(key));
+    if (slot != 0) if ((__Porffor_object_slotFlags(target, slot - 1) & 0b0100) == 0) Porffor.array.fastPush(keys, key);
+  }
+
+  if (keys.length == 0) {
+    __Porffor_printString(header);
+    return;
+  }
+  if (!__Porffor_printEnter(error)) return;
+  __Porffor_printString(header);
+  Porffor.printStatic(' ');
+  __Porffor_printProperties(error, keys, colors, depth);
+  __Porffor_printLeave();
+};
+
 export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleColors(), depth: number = 0): void => {
-  const __Porffor_printArray = (arg: any[]|Uint8Array|Int8Array|Uint8ClampedArray|Uint16Array|Int16Array|Uint32Array|Int32Array|Float16Array|Float32Array|Float64Array, colors: boolean, length: boolean = false) => {
+  const __Porffor_printArray = (arg: any[]|Uint8Array|Int8Array|Uint8ClampedArray|Uint16Array|Int16Array|Uint32Array|Int32Array|BigUint64Array|BigInt64Array|Float16Array|Float32Array|Float64Array, colors: boolean, depth: number, length: boolean = false) => {
     const arrLen: i32 = arg.length;
     if (length) {
       Porffor.printStatic('(');
@@ -93,13 +213,22 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
       Porffor.printStatic(') ');
     }
 
-    if (arrLen == 0) {
+    // properties besides the elements, like a regexp match's
+    let keys: any[] = Porffor.array.new(0);
+    if (Porffor.type(arg) == Porffor.TYPES.array) if (Porffor.IR.loadI32(arg, 12) != 0) keys = __Porffor_object_ownKeys(__Porffor_object_underlying(arg), 0b111);
+    const keysLen: i32 = keys.length;
+
+    if (arrLen + keysLen == 0) {
       Porffor.printStatic('[]');
     } else if (__Porffor_printEnter(arg)) {
       Porffor.printStatic('[ ');
       for (let i: i32 = 0; i < arrLen; i++) {
-        __Porffor_print(arg[i], colors);
-        if (i != arrLen - 1) Porffor.printStatic(', ');
+        if (i != 0) Porffor.printStatic(', ');
+        __Porffor_print(arg[i], colors, depth);
+      }
+      for (let i: i32 = 0; i < keysLen; i++) {
+        if (i + arrLen != 0) Porffor.printStatic(', ');
+        __Porffor_printProperty(arg, keys[i], colors, depth);
       }
       Porffor.printStatic(' ]');
       __Porffor_printLeave();
@@ -128,7 +257,6 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
       return;
 
     case Porffor.TYPES.boolean:
-    case Porffor.TYPES.booleanobject:
       if (colors) Porffor.printStatic('\x1b[33m'); // yellow
       if (Porffor.IR.ptr(arg) != 0) {
         Porffor.printStatic('true');
@@ -157,30 +285,22 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
 
     case Porffor.TYPES.object:
       if (arg) {
-        const keys: any[] = Object.keys(arg);
+        // enumerable strings and symbols
+        const keys: any[] = __Porffor_object_ownKeys(arg, 0b111);
+        if (keys.length != 0) if (!__Porffor_printEnter(arg)) return;
+
+        const name: any = __Porffor_className(arg);
+        if (name === undefined) Porffor.printStatic('[Object: null prototype] ');
+          else if (name != 'Object') {
+            __Porffor_printString(name);
+            Porffor.printStatic(' ');
+          }
         if (keys.length == 0) {
           Porffor.printStatic('{}');
           return;
         }
-        if (!__Porffor_printEnter(arg)) return;
 
-        Porffor.printStatic('{\n');
-        const len: i32 = keys.length - 1;
-        for (let i: i32 = 0; i <= len; i++) {
-          const x: any = keys[i];
-
-          for (let j: i32 = 0; j <= depth; j++) Porffor.printStatic('  ');
-          __Porffor_printString(x);
-
-          Porffor.printStatic(': ');
-          __Porffor_print(Porffor.object.get(arg, ecma262.ToPropertyKey(x)), colors, depth + 1);
-
-          if (i != len) Porffor.printStatic(',\n');
-        }
-
-        Porffor.printStatic('\n');
-        for (let j: i32 = 0; j < depth; j++) Porffor.printStatic('  ');
-        Porffor.printStatic('}');
+        __Porffor_printProperties(arg, keys, colors, depth);
         __Porffor_printLeave();
       } else {
         if (colors) Porffor.printStatic('\x1b[1m'); // bold
@@ -191,9 +311,28 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
       return;
 
     case Porffor.TYPES.function:
-      Porffor.printStatic('[Function ');
-      __Porffor_printString(__Porffor_funcLut_name(arg) || '(anonymous)');
-      Porffor.printStatic(']');
+      const fnKeys: any[] = __Porffor_object_ownKeys(arg, 0b111);
+      if (fnKeys.length != 0) if (!__Porffor_printEnter(arg)) return;
+
+      const fnName: bytestring = __Porffor_funcLut_name(arg);
+      if (fnName == '') Porffor.printStatic('[Function (anonymous)]');
+        else {
+          Porffor.printStatic('[Function: ');
+          __Porffor_printString(fnName);
+          Porffor.printStatic(']');
+        }
+
+      if (fnKeys.length != 0) {
+        Porffor.printStatic(' ');
+        __Porffor_printProperties(arg, fnKeys, colors, depth);
+        __Porffor_printLeave();
+      }
+      return;
+
+    case Porffor.TYPES.regexp:
+      if (colors) Porffor.printStatic('\x1b[31m'); // red
+      __Porffor_printString(Porffor.callThis(__RegExp_prototype_toString, arg));
+      if (colors) Porffor.printStatic('\x1b[0m');
       return;
 
     case Porffor.TYPES.promise: {
@@ -225,7 +364,8 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
 
     case Porffor.TYPES.date:
       if (colors) Porffor.printStatic('\x1b[35m'); // purple
-      __Porffor_printString(Porffor.callThis(__Date_prototype_toISOString, arg));
+      if (Number.isNaN(Porffor.callThis(__Date_prototype_getTime, arg))) Porffor.printStatic('Invalid Date');
+        else __Porffor_printString(Porffor.callThis(__Date_prototype_toISOString, arg));
       if (colors) Porffor.printStatic('\x1b[0m');
       return;
 
@@ -236,7 +376,7 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
       return;
 
     case Porffor.TYPES.array:
-      __Porffor_printArray(arg, colors, false);
+      __Porffor_printArray(arg, colors, depth);
       return;
 
     case Porffor.TYPES.uint8array:
@@ -246,23 +386,26 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
     case Porffor.TYPES.int16array:
     case Porffor.TYPES.uint32array:
     case Porffor.TYPES.int32array:
+    case Porffor.TYPES.biguint64array:
+    case Porffor.TYPES.bigint64array:
     case Porffor.TYPES.float16array:
     case Porffor.TYPES.float32array:
     case Porffor.TYPES.float64array:
       __Porffor_printString(Porffor.typeName(Porffor.type(arg)));
-      __Porffor_printArray(arg, colors, true);
+      __Porffor_printArray(arg, colors, depth, true);
       return;
 
     case Porffor.TYPES.sharedarraybuffer:
     case Porffor.TYPES.arraybuffer:
       if (Porffor.type(arg) == Porffor.TYPES.sharedarraybuffer) Porffor.printStatic('SharedArrayBuffer');
         else Porffor.printStatic('ArrayBuffer');
-      Porffor.printStatic(' {\n');
+      Porffor.printStatic(' {');
+      __Porffor_printNewline(depth + 1);
 
       if (colors) Porffor.printStatic('\x1b[34m'); // blue
-      Porffor.printStatic('  [Uint8Contents]');
+      Porffor.printStatic('[Uint8Contents]');
       if (colors) Porffor.printStatic('\x1b[0m');
-      Porffor.printStatic('): <');
+      Porffor.printStatic(': <');
 
       const bufferPtr: i32 = Porffor.IR.ptr(arg);
       const bufferLen: i32 = Porffor.IR.loadI32(bufferPtr, 0) - 1;
@@ -273,23 +416,32 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
         if (i != bufferLen) Porffor.printStatic(' ');
       }
 
-      Porffor.printStatic('>,\n  byteLength: ');
+      Porffor.printStatic('>,');
+      __Porffor_printNewline(depth + 1);
+      Porffor.printStatic('byteLength: ');
       if (colors) Porffor.printStatic('\x1b[33m'); // yellow
       const byteLength: number = arg.byteLength;
       Porffor.c`printf("%.15g", ${byteLength});`;
       if (colors) Porffor.printStatic('\x1b[0m');
-      Porffor.printStatic('\n}');
+      __Porffor_printNewline(depth);
+      Porffor.printStatic('}');
       return;
 
     case Porffor.TYPES.dataview:
-      Porffor.printStatic('DataView {\n');
-      Porffor.printStatic('  byteLength: ');
+      Porffor.printStatic('DataView {');
+      __Porffor_printNewline(depth + 1);
+      Porffor.printStatic('byteLength: ');
       __Porffor_print(Porffor.callThis(__DataView_prototype_byteLength$get, arg), colors);
-      Porffor.printStatic(',\n  byteOffset: ');
+      Porffor.printStatic(',');
+      __Porffor_printNewline(depth + 1);
+      Porffor.printStatic('byteOffset: ');
       __Porffor_print(Porffor.callThis(__DataView_prototype_byteOffset$get, arg), colors);
-      Porffor.printStatic(',\n  buffer: ');
-      __Porffor_print(Porffor.callThis(__DataView_prototype_buffer$get, arg), colors);
-      Porffor.printStatic('\n}');
+      Porffor.printStatic(',');
+      __Porffor_printNewline(depth + 1);
+      Porffor.printStatic('buffer: ');
+      __Porffor_print(Porffor.callThis(__DataView_prototype_buffer$get, arg), colors, depth + 1);
+      __Porffor_printNewline(depth);
+      Porffor.printStatic('}');
       return;
 
     case Porffor.TYPES.weakmap:
@@ -315,10 +467,10 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
         if (!first) Porffor.printStatic(', ');
         first = false;
 
-        __Porffor_print(keys[i], colors);
+        __Porffor_print(keys[i], colors, depth);
         if (Porffor.fastOr(Porffor.type(arg) == Porffor.TYPES.map, Porffor.type(arg) == Porffor.TYPES.weakmap)) {
           Porffor.printStatic(' => ');
-          __Porffor_print(vals[i], colors);
+          __Porffor_print(vals[i], colors, depth);
         }
       }
 
@@ -339,10 +491,37 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
     case Porffor.TYPES.evalerror:
     case Porffor.TYPES.urierror:
     case Porffor.TYPES.suppressederror:
-      __Porffor_printString(Porffor.callThis(__Error_prototype_toString, arg));
+      __Porffor_printError(arg, colors, depth);
       return;
 
+    // new String(x) and proxies don't mark their types used
     default: {
+      if (Porffor.comptime.flag`hasFunc.Proxy`) {
+        if (Porffor.type(arg) == Porffor.TYPES.proxy) {
+          Porffor.printStatic('Proxy(');
+          __Porffor_print(__Porffor_proxy_target(arg), colors, depth);
+          Porffor.printStatic(')');
+          return;
+        }
+      }
+
+      if (Porffor.fastOr(Porffor.type(arg) == Porffor.TYPES.stringobject, Porffor.type(arg) == Porffor.TYPES.numberobject, Porffor.type(arg) == Porffor.TYPES.booleanobject)) {
+        let value: any;
+        if (Porffor.type(arg) == Porffor.TYPES.stringobject) {
+          Porffor.printStatic('[String: ');
+          value = Porffor.callThis(__String_prototype_valueOf, arg);
+        } else if (Porffor.type(arg) == Porffor.TYPES.numberobject) {
+          Porffor.printStatic('[Number: ');
+          value = Porffor.callThis(__Number_prototype_valueOf, arg);
+        } else {
+          Porffor.printStatic('[Boolean: ');
+          value = Porffor.callThis(__Boolean_prototype_valueOf, arg);
+        }
+        __Porffor_print(value, colors);
+        Porffor.printStatic(']');
+        return;
+      }
+
       const tag: any = arg[Symbol.toStringTag];
       if (Porffor.fastOr(Porffor.type(tag) == Porffor.TYPES.bytestring, Porffor.type(tag) == Porffor.TYPES.string)) {
         Porffor.printStatic('Object [');
@@ -354,16 +533,9 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
   }
 };
 
-let tabLevel: i32 = 0;
-export const __Porffor_consoleIndent = (): void => {
-  for (let i: i32 = 0; i < tabLevel; i++) {
-    Porffor.printStatic('\t');
-  }
-};
-
 export const __console_clear = (): void => {
+  if (!__Porffor_consoleColors()) return;
   Porffor.printStatic('\x1b[1;1H\x1b[J');
-  tabLevel = 0;
 };
 
 export const __Porffor_consolePrint = (arg: any): void => {
@@ -372,22 +544,6 @@ export const __Porffor_consolePrint = (arg: any): void => {
     return;
   }
   __Porffor_print(arg);
-};
-
-export const __console_group = (label: bytestring): void => {
-  if (Porffor.type(label) != Porffor.TYPES.undefined) {
-    __Porffor_consoleIndent();
-    __Porffor_consolePrint(label);
-  }
-
-  tabLevel++;
-};
-
-export const __console_groupCollapsed = (label: bytestring): void => __console_group(label);
-
-export const __console_groupEnd = (): void => {
-  tabLevel--;
-  if (tabLevel < 0) tabLevel = 0;
 };
 
 // a leading string formats like node's util.format: %s %d %i %f %j %o %O %c %%
@@ -450,6 +606,17 @@ export const __Porffor_consolePrintArgs = (args: any[]): void => {
   Porffor.printStatic('\n');
 };
 
+export const __console_group = (...args: any[]): void => {
+  if (args.length > 0) __Porffor_consolePrintArgs(args);
+  groupLevel++;
+};
+
+export const __console_groupCollapsed = (...args: any[]): void => __console_group(...args);
+
+export const __console_groupEnd = (): void => {
+  if (groupLevel > 0) groupLevel--;
+};
+
 export const __console_log = (...args: any[]): void => __Porffor_consolePrintArgs(args);
 export const __console_debug = (...args: any[]): void => __Porffor_consolePrintArgs(args);
 export const __console_info = (...args: any[]): void => __Porffor_consolePrintArgs(args);
@@ -457,9 +624,12 @@ export const __Porffor_consolePrintErr = (args: any[]): void => {
   // stdout is const on some libcs, so fd 1 points at stderr meanwhile
   Porffor.c`fflush(stdout); const int porf_out = dup(1); dup2(2, 1);`;
   consoleErr = true;
-  __Porffor_consolePrintArgs(args);
-  consoleErr = false;
-  Porffor.c`fflush(stdout); dup2(porf_out, 1); close(porf_out);`;
+  try {
+    __Porffor_consolePrintArgs(args);
+  } finally {
+    consoleErr = false;
+    Porffor.c`fflush(stdout); dup2(porf_out, 1); close(porf_out);`;
+  }
 };
 
 export const __console_warn = (...args: any[]): void => __Porffor_consolePrintErr(args);
@@ -474,31 +644,14 @@ export const __console_trace = (...args: any[]): void => {
 
 export const __console_assert = (assertion: any, ...args: any[]): void => {
   if (assertion) return;
-
-  __Porffor_consoleIndent();
-  Porffor.printStatic('Assertion failed');
-  if (args.length != 0) {
-    Porffor.printStatic(': ');
-  }
-
-  const argLen: i32 = args.length - 1;
-  for (let i: i32 = 0; i <= argLen; i++) {
-    __Porffor_consolePrint(args[i]);
-    if (i != argLen) Porffor.printStatic(' ');
-  }
-
-  Porffor.printStatic('\n');
+  if (Porffor.fastOr(Porffor.type(args[0]) == Porffor.TYPES.bytestring, Porffor.type(args[0]) == Porffor.TYPES.string)) args[0] = 'Assertion failed: ' + args[0];
+    else args.unshift('Assertion failed');
+  __Porffor_consolePrintErr(args);
 };
 
-export const __Porffor_dirObject = (obj: any, colors: boolean, depth: number, showHidden: boolean): void => {
+export const __Porffor_dirObject = (obj: any, colors: boolean, showHidden: boolean): void => {
   if (Porffor.type(obj) != Porffor.TYPES.object || obj == null) {
     __Porffor_print(obj, colors);
-    return;
-  }
-
-  // nested past depth, like node
-  if (depth < 0) {
-    Porffor.printStatic('[Object]');
     return;
   }
 
@@ -520,7 +673,7 @@ export const __Porffor_dirObject = (obj: any, colors: boolean, depth: number, sh
     if (hidden) Porffor.printStatic(']');
     Porffor.printStatic(': ');
 
-    __Porffor_dirObject(__Porffor_object_get(obj, key), colors, depth - 1, showHidden);
+    __Porffor_dirObject(__Porffor_object_get(obj, key), colors, showHidden);
 
     if (i < keysLen - 1) Porffor.printStatic(', ');
   }
@@ -531,81 +684,225 @@ export const __Porffor_dirObject = (obj: any, colors: boolean, depth: number, sh
 
 export const __console_dir = (obj: any, options: any): void => {
   let colors: boolean = __Porffor_consoleColors();
-  let depth: number = 2;
   let showHidden: boolean = false;
 
   if (options) {
     if (options.colors !== undefined) colors = options.colors;
     // depth: null recurses all the way, like node
-    if (options.depth === null) depth = Infinity;
-      else if (options.depth !== undefined) depth = options.depth;
+    if (options.depth === null) printDepth = Infinity;
+      else if (options.depth !== undefined) printDepth = options.depth;
     if (options.showHidden !== undefined) showHidden = options.showHidden;
   }
 
   __Porffor_consoleIndent();
   if (printStack != 0) (printStack as any[]).length = 0;
-  __Porffor_dirObject(obj, colors, depth, showHidden);
+  __Porffor_dirObject(obj, colors, showHidden);
+  printDepth = 2;
   Porffor.printStatic('\n');
 };
 
 export const __console_dirxml = (obj: any): void => __console_dir(obj);
 
+// one line, objects inside others are only named
+export const __Porffor_tableCell = (value: any, nested: boolean): any => {
+  if (Porffor.fastOr(Porffor.type(value) == Porffor.TYPES.bytestring, Porffor.type(value) == Porffor.TYPES.string)) return "'" + value + "'";
+  if (Porffor.type(value) == Porffor.TYPES.bigint) return __Porffor_bigint_toString(value, 10) + 'n';
+  if (Porffor.type(value) == Porffor.TYPES.symbol) return Porffor.callThis(__Symbol_prototype_toString, value);
+  if (Porffor.type(value) == Porffor.TYPES.function) return '[Function: ' + (__Porffor_funcLut_name(value) || '(anonymous)') + ']';
+  if (Porffor.type(value) == Porffor.TYPES.number) if (Object.is(value, -0)) return '-0';
+
+  if (Porffor.type(value) == Porffor.TYPES.array) {
+    const len: i32 = value.length;
+    if (len == 0) return '[]';
+    if (nested) return '[Array]';
+    let out: any = '[ ';
+    for (let i: i32 = 0; i < len && i < 3; i++) {
+      if (i != 0) out += ', ';
+      out += __Porffor_tableCell(value[i], true);
+    }
+    if (len > 3) out += ', ... ' + (len - 3) + (len == 4 ? ' more item' : ' more items');
+    return out + ' ]';
+  }
+
+  if (Porffor.type(value) == Porffor.TYPES.object && value !== null) {
+    const name: any = __Porffor_className(value) ?? 'Object: null prototype';
+    const prefix: any = name == 'Object' ? '' : name + ' ';
+    const keys: any[] = __Object_keys(value);
+    if (keys.length == 0) return prefix + '{}';
+    if (nested || keys.length > 2) return '[' + name + ']';
+    let out: any = prefix + '{ ';
+    for (let i: i32 = 0; i < keys.length; i++) {
+      if (i != 0) out += ', ';
+      out += keys[i] + ': ' + __Porffor_tableCell(value[keys[i]], true);
+    }
+    return out + ' }';
+  }
+
+  return ecma262.ToString(value);
+};
+
+export const __Porffor_printTable = (head: any[], columns: any[], rows: i32): void => {
+  let top: any = '\u250c', middle: any = '\u251c', bottom: any = '\u2514';
+  const widths: any[] = Porffor.array.new(head.length);
+  for (let i: i32 = 0; i < head.length; i++) {
+    const column: any[] = columns[i];
+    let width: number = head[i].length;
+    for (let j: i32 = 0; j < rows; j++) {
+      const cell: any = column[j] ??= '';
+      if (cell.length > width) width = cell.length;
+    }
+    widths.push(width);
+
+    const line: any = '\u2500'.repeat(width + 2);
+    const last: boolean = i == head.length - 1;
+    top += line + (last ? '\u2510' : '\u252c');
+    middle += line + (last ? '\u2524' : '\u253c');
+    bottom += line + (last ? '\u2518' : '\u2534');
+  }
+
+  let out: any = top + '\n';
+  for (let j: i32 = -1; j < rows; j++) {
+    out += '\u2502';
+    for (let i: i32 = 0; i < head.length; i++) {
+      const column: any[] = columns[i];
+      const cell: any = j == -1 ? head[i] : column[j];
+      out += ' ' + cell + ' '.repeat(widths[i] - cell.length) + ' \u2502';
+    }
+    out += '\n';
+    if (j == -1) out += middle + '\n';
+  }
+  __Porffor_consolePrintArgs([ out + bottom ]);
+};
+
+export const __console_table = (data: any, properties: any): void => {
+  if (!Porffor.object.isObject(data)) {
+    __Porffor_consolePrintArgs([ data ]);
+    return;
+  }
+
+  // literals here would be shared between calls
+  const index: any[] = Porffor.array.new(4);
+  const values: any[] = Porffor.array.new(4);
+  const head: any[] = Porffor.array.new(4);
+  const columns: any[] = Porffor.array.new(4);
+  columns.push(index);
+
+  const map: boolean = Porffor.type(data) == Porffor.TYPES.map;
+  if (map || Porffor.type(data) == Porffor.TYPES.set) {
+    const names: any[] = Porffor.array.new(4);
+    const keys: any[] = Porffor.IR.loadI32(data, 0);
+    const keysEntries: i32 = Porffor.IR.loadI32(keys, 4);
+    const vals: any[] = Porffor.IR.loadI32(data, 4);
+    for (let i: i32 = 0; i < keys.length; i++) {
+      // deleted
+      if (Porffor.IR.loadU64(keysEntries + i * 8, 0) == -1) continue;
+      index.push(ecma262.ToString(index.length));
+      names.push(__Porffor_tableCell(keys[i], false));
+      if (map) values.push(__Porffor_tableCell(vals[i], false));
+    }
+
+    head.push('(iteration index)');
+    if (map) {
+      head.push('Key');
+      columns.push(names);
+    }
+    head.push('Values');
+    columns.push(map ? values : names);
+    __Porffor_printTable(head, columns, index.length);
+    return;
+  }
+
+  head.push('(index)');
+  let primitives: boolean = false;
+  for (const row of __Object_keys(data)) {
+    const item: any = data[row];
+    const i: i32 = index.length;
+    index.push(row);
+
+    const primitive: boolean = !Porffor.object.isObject(item);
+    if (primitive && properties === undefined) {
+      primitives = true;
+      values[i] = __Porffor_tableCell(item, false);
+      continue;
+    }
+
+    for (const key of (properties ?? __Object_keys(item))) {
+      let at: i32 = head.indexOf(key, 1);
+      if (at == -1) {
+        at = head.length;
+        head.push(key);
+        columns.push(Porffor.array.new(4));
+      }
+      const column: any[] = columns[at];
+      column[i] = primitive || !__Object_hasOwn(item, key) ? '' : __Porffor_tableCell(item[key], false);
+    }
+  }
+  if (primitives) {
+    head.push('Values');
+    columns.push(values);
+  }
+  __Porffor_printTable(head, columns, index.length);
+};
+
 const countMap = new Map();
 export const __console_count = (label: any): void => {
-  label ??= 'default';
+  label = label === undefined ? 'default' : ecma262.ToString(label);
   const val = (countMap.get(label) ?? 0) + 1;
   countMap.set(label, val);
 
-  __Porffor_consoleIndent();
-  __Porffor_consolePrint(label);
-  Porffor.printStatic(': ');
-  Porffor.c`printf("%.15g", ${val}.val);`;
-  Porffor.printStatic('\n');
+  __Porffor_consolePrintArgs([ label + ': ' + val ]);
 };
 
 export const __console_countReset = (label: any): void => {
-  label ??= 'default';
-  countMap.set(label, -1);
-  __console_count(label);
+  label = label === undefined ? 'default' : ecma262.ToString(label);
+  if (!countMap.delete(label)) __Porffor_consolePrintErr([ "Warning: Count for '" + label + "' does not exist" ]);
 };
 
 const timeMap = new Map();
 export const __console_time = (label: any): void => {
-  label ??= 'default';
-
-  // warn if label already exists
+  label = label === undefined ? 'default' : ecma262.ToString(label);
   if (timeMap.has(label)) {
-    Porffor.printStatic("Warning: Timer '");
-    __Porffor_consolePrint(label);
-    Porffor.printStatic("' already exists for console.time()\n");
+    __Porffor_consolePrintErr([ "Warning: Label '" + label + "' already exists for console.time()" ]);
+    return;
   }
 
   timeMap.set(label, performance.now());
 };
 
-export const __console_timeLog = (label: any): void => {
-  label ??= 'default';
-  __Porffor_consoleIndent();
-
-  const val = timeMap.get(label);
-  if (val === undefined) {
-    Porffor.printStatic("Timer '");
-    __Porffor_consolePrint(label);
-    Porffor.printStatic("' does not exist\n");
+export const __Porffor_consoleTime = (method: bytestring, label: any, args: any[]): void => {
+  const start: any = timeMap.get(label);
+  if (start === undefined) {
+    __Porffor_consolePrintErr([ "Warning: No such label '" + label + "' for console." + method + '()' ]);
     return;
   }
 
-  __Porffor_consolePrint(label);
-  Porffor.printStatic(': ');
+  // like node: 1.234ms, 1.234s, 1:02.345 (m:ss.mmm), 1:02:03 (h:mm:ss)
+  const ms: number = performance.now() - start;
+  let elapsed: any;
+  if (ms < 1000) {
+    elapsed = ecma262.ToString(Number(Porffor.callThis(__Number_prototype_toFixed, ms, 3))) + 'ms';
+  } else if (ms < 60000) {
+    elapsed = Porffor.callThis(__Number_prototype_toFixed, ms / 1000, 3) + 's';
+  } else {
+    const hours: number = Math.floor(ms / 3600000);
+    const minutes: number = Math.floor(ms / 60000) % 60;
+    let seconds: any = Porffor.callThis(__Number_prototype_toFixed, ms / 1000 % 60, hours > 0 ? 0 : 3);
+    if (ms / 1000 % 60 < 10) seconds = '0' + seconds;
+    if (hours > 0) elapsed = hours + (minutes < 10 ? ':0' : ':') + minutes + ':' + seconds + ' (h:mm:ss)';
+      else elapsed = minutes + ':' + seconds + ' (m:ss.mmm)';
+  }
 
-  const elapsed: number = performance.now() - val;
-  Porffor.c`printf("%.15g", ${elapsed});`;
-  Porffor.printStatic(' ms\n');
+  args.unshift(label + ': ' + elapsed);
+  __Porffor_consolePrintArgs(args);
+};
+
+export const __console_timeLog = (label: any, ...args: any[]): void => {
+  label = label === undefined ? 'default' : ecma262.ToString(label);
+  __Porffor_consoleTime('timeLog', label, args);
 };
 
 export const __console_timeEnd = (label: any): void => {
-  label ??= 'default';
-
-  __console_timeLog(label);
+  label = label === undefined ? 'default' : ecma262.ToString(label);
+  __Porffor_consoleTime('timeEnd', label, Porffor.array.new(1));
   timeMap.delete(label);
 };

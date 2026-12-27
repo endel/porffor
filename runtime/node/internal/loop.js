@@ -1,6 +1,15 @@
 // the node event loop: timers, immediates and nextTick in js, i/o through a backend (libuv) when one is linked
 import { errInvalidArgType } from './errors.js';
 
+Porffor.c`
+#include <errno.h>
+#include <poll.h>
+#ifndef __APPLE__
+#include <stdio_ext.h>
+#define fpurge __fpurge
+#endif
+`;
+
 const getContext = () => __Porffor_promise_getContext();
 const setContext = context => __Porffor_promise_setContext(context);
 
@@ -8,9 +17,6 @@ let backend = null;
 export const setBackend = b => {
   backend = b;
 };
-
-// c run(arg) on the threadpool then callback(status) on the loop, false without a backend so callers work inline
-export const queueWork = (run, arg, callback) => backend !== null && backend.queueWork(run, arg, callback);
 
 // errors no callback caught go to process's 'uncaughtException' handling, else end the program
 let uncaughtHandler = null;
@@ -20,6 +26,26 @@ export const setUncaughtHandler = handler => {
 
 export const reportUncaught = err => {
   if (!uncaughtHandler || !uncaughtHandler(err)) throw err;
+};
+
+// console.log's failed writes
+let consoleErrorHandler = (errno, message) => reportUncaught(new Error(`write: ${message}`));
+export const setConsoleErrorHandler = handler => {
+  consoleErrorHandler = handler;
+};
+
+const checkConsole = () => {
+  let failed = 0, message;
+  Porffor.c`if (ferror(stdout)) {
+  // flushing again gives the errno
+  int err;
+  while ((err = fflush(stdout) ? errno : 0) == EAGAIN) poll(&(struct pollfd){ 1, POLLOUT, 0 }, 1, -1);
+  if (err) fpurge(stdout);
+  clearerr(stdout);
+  ${failed} = err;
+  ${message} = porf_bstr_of(strerror(err), strlen(strerror(err)));
+}`;
+  if (failed) consoleErrorHandler(failed, message);
 };
 
 // callbacks run so far: an await idling on the loop made progress if this moved
@@ -326,13 +352,13 @@ const step = () => {
   // timers that ran may have settled a top-level await, so no waiting
   const next = peekTimer();
   const timeout = immediates.length > 0 || invoked !== before ? 0 : next ? Math.max(0, next[0] - performance.now()) : -1;
-  // only message ports alive: nothing can wake the loop, so it sleeps for good
-  if (timeout < 0 && (backend === null || !backend.alive())) sleep(1e9);
-    else if (backend) backend.poll(timeout);
-    else if (timeout > 0) sleep(timeout);
+  // without a backend nothing wakes message ports
+  if (backend) backend.poll(timeout);
+    else if (timeout !== 0) sleep(timeout < 0 ? 1e9 : timeout);
   drain();
 
   runImmediates();
+  checkConsole();
   return true;
 };
 

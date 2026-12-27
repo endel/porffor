@@ -8,7 +8,7 @@ Porffor.link`static libuv`;
 Porffor.c`
 #include <uv.h>
 
-enum { PORF_UV_READ = 1, PORF_UV_CONNECTION, PORF_UV_CONNECT, PORF_UV_WRITE, PORF_UV_SHUTDOWN, PORF_UV_CLOSE, PORF_UV_DNS, PORF_UV_EXIT, PORF_UV_WORK, PORF_UV_RECV, PORF_UV_SEND };
+enum { PORF_UV_READ = 1, PORF_UV_CONNECTION, PORF_UV_CONNECT, PORF_UV_WRITE, PORF_UV_SHUTDOWN, PORF_UV_CLOSE, PORF_UV_DNS, PORF_UV_EXIT, PORF_UV_WORK, PORF_UV_RECV, PORF_UV_SEND, PORF_UV_FS_EVENT, PORF_UV_FS_POLL, PORF_UV_SIGNAL };
 
 typedef struct { i32 kind, id; i64 status; char *data; size_t len; } porf_uv_event;
 static porf_uv_event *porf_uv_events;
@@ -23,7 +23,7 @@ static void porf_uv_push(i32 kind, i32 id, i64 status, char *data, size_t len) {
 }
 
 typedef struct {
-  union { uv_handle_t handle; uv_stream_t stream; uv_tcp_t tcp; uv_pipe_t pipe; uv_process_t process; uv_udp_t udp; } h;
+  union { uv_handle_t handle; uv_stream_t stream; uv_tcp_t tcp; uv_pipe_t pipe; uv_process_t process; uv_udp_t udp; uv_fs_event_t fs_event; uv_fs_poll_t fs_poll; uv_signal_t signal; uv_tty_t tty; } h;
   i32 id;
 } porf_uv_handle;
 
@@ -36,6 +36,7 @@ typedef struct { struct sockaddr_storage addr; char data[]; } porf_uv_datagram;
 static uv_loop_t *porf_uv_loop;
 static uv_timer_t porf_uv_wake;
 static char *porf_uv_buf;
+static i32 porf_uv_signals;
 
 #define PORF_UV_ID(x) ((porf_uv_handle*)(x))->id
 #define PORF_UV_H(v) ((porf_uv_handle*)(u64)porf_jv_val((v)))
@@ -82,6 +83,7 @@ static void porf_uv_shutdown_cb(uv_shutdown_t *req, i32 status) {
 }
 
 static void porf_uv_close_cb(uv_handle_t *h) {
+  if (h->type == UV_SIGNAL) porf_uv_signals--;
   porf_uv_push(PORF_UV_CLOSE, PORF_UV_ID(h), 0, NULL, 0);
   free(h);
 }
@@ -125,6 +127,21 @@ static void porf_uv_send_cb(uv_udp_send_t *req, i32 status) {
 
 static void porf_uv_exit_cb(uv_process_t *p, i64 status, i32 signal) {
   porf_uv_push(PORF_UV_EXIT, PORF_UV_ID(p), status, NULL, signal);
+}
+
+// raw mode doesn't outlive the program
+static void porf_uv_tty_restore(void) {
+  uv_tty_reset_mode();
+}
+
+static void porf_uv_tty_killed(i32 signum) {
+  uv_tty_reset_mode();
+  signal(signum, SIG_DFL);
+  raise(signum);
+}
+
+static void porf_uv_signal_cb(uv_signal_t *h, i32 signum) {
+  porf_uv_push(PORF_UV_SIGNAL, PORF_UV_ID(h), signum, NULL, 0);
 }
 
 // addresses as "<family> <ip>\n" lines
@@ -213,12 +230,11 @@ static i32 porf_uv_sockaddr(jsval host, f64 port, struct sockaddr_storage *addr)
 const init = () => {
   Porffor.c`porf_uv_loop = uv_default_loop();
 porf_uv_buf = malloc(65536);
-uv_timer_init(porf_uv_loop, &porf_uv_wake);
-uv_unref((uv_handle_t*)&porf_uv_wake);`;
+uv_timer_init(porf_uv_loop, &porf_uv_wake);`;
 };
 init();
 
-export const READ = 1, CONNECTION = 2, CONNECT = 3, WRITE = 4, SHUTDOWN = 5, CLOSE = 6, DNS = 7, EXIT = 8, WORK = 9, RECV = 10, SEND = 11;
+export const READ = 1, CONNECTION = 2, CONNECT = 3, WRITE = 4, SHUTDOWN = 5, CLOSE = 6, DNS = 7, EXIT = 8, WORK = 9, RECV = 10, SEND = 11, FS_EVENT = 12, FS_POLL = 13, SIGNAL = 14;
 export const EOF = -4095;
 export const [ ETIMEDOUT, EADDRINUSE, EBADF, EINVAL ] = (() => {
   let timedOut = 0, inUse = 0, badFd = 0, invalid = 0;
@@ -227,6 +243,15 @@ ${inUse} = UV_EADDRINUSE;
 ${badFd} = UV_EBADF;
 ${invalid} = UV_EINVAL;`;
   return [ timedOut, inUse, badFd, invalid ];
+})();
+
+// getaddrinfo's hint flags
+export const [ AI_ADDRCONFIG, AI_ALL, AI_V4MAPPED ] = (() => {
+  let addrconfig = 0, all = 0, v4mapped = 0;
+  Porffor.c`${addrconfig} = AI_ADDRCONFIG;
+${all} = AI_ALL;
+${v4mapped} = AI_V4MAPPED;`;
+  return [ addrconfig, all, v4mapped ];
 })();
 
 // event targets by id: a handle's or request's callback(kind, status, data, extra) and its async context
@@ -265,7 +290,8 @@ const adoptDatagram = (p, bytes) => {
 const dispatch = (kind, id, status, p, n) => {
   const callback = callbacks[id], context = contexts[id];
   let data = null, extra = n;
-  if (kind === READ && status > 0) data = adoptBytes(p, n);
+  if ((kind === READ && status > 0) || (kind === FS_EVENT && n > 0)) data = adoptBytes(p, n);
+    else if (kind === FS_POLL) data = p;
     else if (kind === DNS) data = adoptString(p, n);
     else if (kind === RECV && status >= 0) {
       data = new Uint8Array(n);
@@ -297,23 +323,28 @@ const pollEvents = () => {
 
 // wait for i/o, at most timeout ms (-1 forever)
 const poll = timeout => {
-  Porffor.c`if (!uv_loop_alive(porf_uv_loop)) {
-  if (porf_jv_val(${timeout}) > 0) porf_idle_sleep(porf_jv_val(${timeout}));
-} else if (porf_jv_val(${timeout}) == 0) {
+  Porffor.c`f64 wait = porf_jv_val(${timeout});
+const int alive = uv_loop_alive(porf_uv_loop);
+if (!alive && wait < 0) wait = 1e9;
+if (!alive && !porf_uv_signals) {
+  if (wait > 0) porf_idle_sleep(wait);
+} else if (wait == 0) {
+  // libuv only polls for signals while the timer runs
+  if (!alive) uv_timer_start(&porf_uv_wake, porf_uv_noop, 0, 0);
   porf_scrub_stack();
   uv_run(porf_uv_loop, UV_RUN_NOWAIT);
-}
-else {
+  uv_timer_stop(&porf_uv_wake);
+} else {
   // idle gc once a second passes without minor gcs, waking for it if the wait runs past
   i64 idle_in = porf_gc_idle_due();
   if (idle_in == 0) {
     porf_gc_idle();
     idle_in = -1;
   }
-  const int idle = idle_in > 0 && (porf_jv_val(${timeout}) < 0 || porf_jv_val(${timeout}) > idle_in);
-  if (porf_jv_val(${timeout}) > 0 || idle) {
+  const int idle = idle_in > 0 && (wait < 0 || wait > idle_in);
+  if (wait > 0 || idle) {
     uv_update_time(porf_uv_loop);
-    uv_timer_start(&porf_uv_wake, idle ? porf_uv_idle : porf_uv_noop, idle ? (u64)idle_in : (u64)ceil(porf_jv_val(${timeout})), 0);
+    uv_timer_start(&porf_uv_wake, idle ? porf_uv_idle : porf_uv_noop, idle ? (u64)idle_in : (u64)ceil(wait), 0);
   }
   porf_uv_idled = 0;
   porf_scrub_stack();
@@ -330,18 +361,13 @@ const alive = () => {
   return out !== 0;
 };
 
+// c run(arg) on the threadpool, then callback() on the loop
 export const queueWork = (run, arg, callback) => {
-  const id = register((kind, status) => callback(status));
-  let err = 0;
-  Porffor.c`${err} = porf_uv_queue((i32)porf_jv_val(${id}), (void (*)(void*))(u64)porf_jv_val(${run}), (void*)(u64)porf_jv_val(${arg}));`;
-  if (err) {
-    release(id);
-    return false;
-  }
-  return true;
+  const id = register(callback);
+  Porffor.c`porf_uv_queue((i32)porf_jv_val(${id}), (void (*)(void*))(u64)porf_jv_val(${run}), (void*)(u64)porf_jv_val(${arg}));`;
 };
 
-setBackend({ poll, alive, queueWork });
+setBackend({ poll, alive });
 
 export const errName = err => {
   let out;
@@ -395,6 +421,23 @@ export const processNew = id => {
   return p;
 };
 
+export const signalNew = id => {
+  let p = 0;
+  Porffor.c`{
+  porf_uv_handle *h = porf_uv_new(porf_jv_val(${id}));
+  uv_signal_init(porf_uv_loop, &h->h.signal);
+  porf_uv_signals++;
+  ${p} = (f64)(u64)h;
+}`;
+  return p;
+};
+
+export const signalStart = (handle, signum) => {
+  let err = 0;
+  Porffor.c`${err} = uv_signal_start(&PORF_UV_H(${handle})->h.signal, porf_uv_signal_cb, (i32)porf_jv_val(${signum}));`;
+  return err;
+};
+
 const setStdio = (modes, handles, i, mode, handle) => {
   Porffor.c`((i32*)(u64)porf_jv_val(${modes}))[(size_t)porf_jv_val(${i})] = (i32)porf_jv_val(${mode});
 ((porf_uv_handle**)(u64)porf_jv_val(${handles}))[(size_t)porf_jv_val(${i})] = PORF_UV_H(${handle});`;
@@ -420,17 +463,37 @@ ${cPipes} = (f64)(u64)malloc((size_t)porf_jv_val(${count}) * sizeof(porf_uv_hand
   return { err, pid };
 };
 
-// a tty gets its own open file like libuv's tty handles, so libuv's nonblocking mode stays off stdout's
 export const pipeOpen = (handle, fd) => {
   let err = 0;
+  Porffor.c`${err} = uv_pipe_open(&PORF_UV_H(${handle})->h.pipe, (i32)porf_jv_val(${fd}));`;
+  return err;
+};
+
+export const ttyNew = (id, fd) => {
+  let p = 0;
   Porffor.c`{
-  i32 f = (i32)porf_jv_val(${fd});
-  char path[256];
-  if (isatty(f) && ttyname_r(f, path, sizeof(path)) == 0) {
-    const i32 own = open(path, O_RDWR | O_CLOEXEC | O_NOCTTY);
-    if (own >= 0) f = own;
+  porf_uv_handle *h = porf_uv_new(porf_jv_val(${id}));
+  uv_tty_init(porf_uv_loop, &h->h.tty, (i32)porf_jv_val(${fd}), 0);
+  ${p} = (f64)(u64)h;
+}`;
+  return p;
+};
+
+export const ttySetRaw = (handle, raw) => {
+  let err = 0;
+  Porffor.c`{
+  static int restores = 0;
+  if (!restores) {
+    restores = 1;
+    atexit(porf_uv_tty_restore);
+    const i32 signals[] = { SIGINT, SIGTERM };
+    for (i32 i = 0; i < 2; i++) {
+      struct sigaction current;
+      sigaction(signals[i], NULL, &current);
+      if (current.sa_handler == SIG_DFL) signal(signals[i], porf_uv_tty_killed);
+    }
   }
-  ${err} = uv_pipe_open(&PORF_UV_H(${handle})->h.pipe, f);
+  ${err} = uv_tty_set_mode(&PORF_UV_H(${handle})->h.tty, porf_jv_val(${raw}) != 0 ? UV_TTY_MODE_RAW : UV_TTY_MODE_NORMAL);
 }`;
   return err;
 };
@@ -615,7 +678,7 @@ export const address = (handle, peer) => {
   return { address: ip, family: family === 4 ? 'IPv4' : 'IPv6', port };
 };
 
-// flags: node's ADDRCONFIG bit
+// flags: AI_* bits
 export const getaddrinfo = (id, host, family, flags) => {
   let err = 0;
   Porffor.c`{
@@ -624,7 +687,7 @@ export const getaddrinfo = (id, host, family, flags) => {
   struct addrinfo hints = { 0 };
   hints.ai_family = porf_jv_val(${family}) == 4 ? AF_INET : porf_jv_val(${family}) == 6 ? AF_INET6 : AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
-  hints.ai_flags = porf_jv_val(${flags}) == 1024 ? AI_ADDRCONFIG : 0;
+  hints.ai_flags = (i32)porf_jv_val(${flags});
   char *s = porf_node_bytes(${host}, NULL);
   ${err} = uv_getaddrinfo(porf_uv_loop, &d->req, porf_uv_dns_cb, s, NULL, &hints);
   free(s);
