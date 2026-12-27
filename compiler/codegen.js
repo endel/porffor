@@ -263,11 +263,13 @@ const reuseNamed = (scope, expr) => {
 const assign = (scope, target, value) => stmt(scope, Assign(target, value));
 
 const emitIf = (scope, cond, thenFn, elseFn = null) => {
+  let then, els = null;
   inferBranchStart(scope);
-  const then = collect(scope, thenFn);
-  if (elseFn) inferBranchElse(scope);
-  const els = elseFn ? collect(scope, elseFn) : null;
-  inferBranchEnd(scope);
+  // (a fast copy that can't be made throws out of here)
+  try {
+    then = collect(scope, thenFn);
+    if (elseFn) { inferBranchElse(scope); els = collect(scope, elseFn); }
+  } finally { inferBranchEnd(scope); }
   stmt(scope, If(cond, then, els));
 };
 
