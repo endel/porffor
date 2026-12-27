@@ -6507,16 +6507,18 @@ static inline f64 porf_num_both(f64 a, f64 b) { return a + b; }
 #endif
 // an object there (0: none), or what else elements or fields may be taken from (undefined: a number)
 static inline u32 porf_object_at(u32 at, i64 i) { const jsbits b = *(jsbits*)(MEM + at + ((u64)i << 3)); return (b >> 43) == ((JV_PATTERN >> 43) | ${TYPES.object}) ? (u32)b : 0; }
+// what an element that is no number holds (a bigint with bit 42: 2^51 more)
+#define PORF_PAYLOAD(b) ((f64)(((b) & 0xFFFFFFFFull) | ((b) & (1ull << 42)) << 9))
 #define porf_place_at(at, i) ({ \\
   const jsbits pb_ = *(jsbits*)(MEM + (at) + ((u64)(i) << 3)); \\
   const i32 is_ = (pb_ & JV_PATTERN) == JV_PATTERN; \\
-  (jsval){ .val = is_ ? (f64)(u32)pb_ : 0, .type = is_ ? (pb_ >> 43) & 0xff : 0 }; \\
+  (jsval){ .val = is_ ? PORF_PAYLOAD(pb_) : 0, .type = is_ ? (pb_ >> 43) & 0xff : 0 }; \\
 })
 // whatever is there (undefined: a hole too)
 #define porf_any_at(at, i) ({ \\
   const jsbits ab_ = *(jsbits*)(MEM + (at) + ((u64)(i) << 3)); \\
   const i32 an_ = ab_ < JV_PATTERN, as_ = (ab_ & JV_TYPE_MASK) != 0; \\
-  (jsval){ .val = an_ ? porf_bits_to_f64(ab_) : as_ ? (f64)(u32)ab_ : 0, .type = an_ ? ${TYPES.number} : as_ ? (ab_ >> 43) & 0xff : 0 }; \\
+  (jsval){ .val = an_ ? porf_bits_to_f64(ab_) : as_ ? PORF_PAYLOAD(ab_) : 0, .type = an_ ? ${TYPES.number} : as_ ? (ab_ >> 43) & 0xff : 0 }; \\
 })
 // v, whatever it is, stored as element i of a, whose elements are at at, or in a field of o: the collector is told
 static PORF_NOINLINE void porf_any_put_other(u32 a, u32 at, i64 i, jsval v) {
