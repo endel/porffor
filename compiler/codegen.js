@@ -6022,7 +6022,6 @@ const genNumberRun = (scope, statements, plan) => {
   };
   const turns = () => {
     out = fresh(scope);
-    next = fresh(scope);
     // what no turn stores to is read before them
     const first = new Map(), ok = tmp(scope, T.i32);
     if (!hasStores) for (const [ k, x ] of kept) first.set(k, x);
@@ -6040,7 +6039,9 @@ const genNumberRun = (scope, statements, plan) => {
       assign(scope, ok, Const(T.i32, 0));
       const asks = [];
       askIndexes(true, asks);
+      // (there once for each kind of list where that is asked in the turn)
       const inside = () => {
+        next = fresh(scope);
         if (loop.type !== 'dowhile') for (const x of tests.slice(lead)) unless(x);
         assign(scope, ok, Const(T.i32, 1));
         stmt(scope, BlockStmt(collect(scope, () => { for (const x of written) statement(x); }), next));
