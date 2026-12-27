@@ -1973,7 +1973,7 @@ export const __Porffor_object_get_keyed = (_obj: any, key: any, slot: i32): any 
       const entryPtr: i32 = seen != 0 ? Porffor.IR.loadI32(_obj, 12) + (seen - 1) * 20 : __Porffor_object_lookupEntry(_obj, key, __Porffor_object_hash(key));
       if (entryPtr != 0) if ((Porffor.IR.loadU8(entryPtr, 16) & 0b0001) == 0) {
         if (seen == 0) if ((Porffor.IR.loadU8(entryPtr, 16) & 0b1000) != 0) __Porffor_object_noteFound(_obj, key, (entryPtr - Porffor.IR.loadI32(_obj, 12)) / 20);
-        return Porffor.as(Porffor.IR.loadUnF64(entryPtr, 8), Porffor.IR.loadU8(entryPtr, 17));
+        return __Porffor_object_readValue(entryPtr);
       }
     }
   }
