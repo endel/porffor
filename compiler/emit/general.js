@@ -132,7 +132,7 @@ export default (Body, Emitter, typeOfAV) => {
     const c = typeof k !== 'string' && k.av && !k.av.sym && constOf(k.av);
     return c && typeof c.v === 'string' && !/^[\d-]/.test(c.v) ? c.v : k;
   };
-  B.getAny = function (o, k, av = ANY) {
+  B.getAny = function (o, k, av = ANY, method = false) {
     k = named(k);
     const t = typeOf(o);
     if (typeof k !== 'string') {
@@ -162,7 +162,7 @@ export default (Body, Emitter, typeOfAV) => {
         return { ...jv(out, av), done: true };
       }
     }
-    return this.getNamed(o, k, t, av);
+    return this.getNamed(o, k, t, av, method);
   };
   // what the program asks for by name has to be included
   B.asked = function (k, o, t) {
@@ -170,13 +170,14 @@ export default (Body, Emitter, typeOfAV) => {
     this.link.demand(k, !this.em.main && t == null && !!o.maybeGlobal, !this.em.main && (t == null || t === TYPES.proxy || t === TYPES.object || t === TYPES.__porffor_generator));
   };
   const REMEMBERED = new Set([ 'object', 'function', 'promise', 'map', 'set', 'date', 'arraybuffer', 'weakmap', '__porffor_iteratorhelper', '__porffor_asynciterator' ].map(x => TYPES[x]));
-  B.getNamed = function (o, k, t = null, av = ANY) {
+  // method: it is called on o, and o rarely has it itself
+  B.getNamed = function (o, k, t = null, av = ANY, method = false) {
     const key = this.em.constV(k), hash = hashOf(k);
     if (hash === null) return this.lib('__Porffor_object_get', [ o, key ], av);
     const site = !this.once() && (t == null || REMEMBERED.has(t)) ? this.link.site(this.f) : null;
     if (!site) return this.lib('__Porffor_object_get_withHash', [ o, key, num32(hash) ], av);
-    const v = this.lib('__Porffor_object_get_ic', [ o, piece(C.i32, `(i32)${this.pointerOf(key)}`), site ], av);
-    return this.near() && typeof v.code === 'string' ? { ...v, code: v.code.replace('porf_ic_get(', 'porf_ic_near(') } : v;
+    const read = this.link.call('__Porffor_object_get_ic', [ o, piece(C.i32, `(i32)${this.pointerOf(key)}`), site ].map(x => this.arg(x)));
+    return this.result(this.near() ? { ...read, text: read.text.replace('porf_ic_get(', method ? 'porf_ic_method(' : 'porf_ic_near(') } : read, av);
   };
   // code that runs often has the usual case of a general access in place: loops, and functions with many
   const BUSY = 8;
@@ -371,7 +372,7 @@ ${cases}  }
     if (!this.em.main) link.demandIterator(k);
     if (!f) {
       const r = this.hold(o);
-      return this.callValueAny(this.getAny(r, k), r, args, av);
+      return this.callValueAny(this.getAny(r, k, ANY, true), r, args, av);
     }
     this.asked(k, o, t);
     const r = this.hold(o), vals = args.map(x => this.hold(x));

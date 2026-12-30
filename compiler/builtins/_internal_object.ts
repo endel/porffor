@@ -333,6 +333,8 @@ export const __Porffor_object_shapeTransition = (shape: i32, key: any, hash: i32
   }
 
   const parent: i32 = shapeTable + shape * 24;
+  // caches by shape & 7 have what isn't an object with a shape at 0
+  if ((shapeCount & 7) == 0) shapeCount++;
   const child: i32 = shapeCount++;
   const node: i32 = shapeTable + child * 24;
   Porffor.IR.storeI32(node, 0, id);
@@ -378,6 +380,7 @@ export const __Porffor_object_shapeTransition = (shape: i32, key: any, hash: i32
     shapeHashCap *= 2;
     shapeHash = Porffor.malloc(shapeHashCap * 2);
     for (let i: i32 = 4; i < shapeCount; i++) {
+      if ((i & 7) == 0) continue;
       const base: i32 = shapeTable + i * 24;
       let s2: i32 = __Porffor_object_shapeHashSlot(Porffor.IR.loadU16(base, 4), Porffor.IR.loadI32(base, 0), Porffor.IR.loadU8(base, 20));
       while (Porffor.IR.loadU16(shapeHash + s2 * 2, 0) != 0) s2 = (s2 + 1) & (shapeHashCap - 1);
@@ -1970,38 +1973,48 @@ export const __Porffor_object_icAbsentType = (slot: i32, t: i32): void => {
 // small enough to need no saved registers
 export const __Porffor_object_get_ic = (_obj: any, key: i32, slot: i32): any => {
   if (Porffor.type(_obj) == Porffor.TYPES.object) {
+    let holder: i32 = 0;
+    let at: i32 = 0;
+    let own: i32 = 0;
     Porffor.c`const u8* const m = MEM + (u32)${_obj}.val;
     const u32 shape = *(const u16*)(m + 6);
     if (shape != 0) {
       u32* const s = (u32*)(MEM + (u32)${slot});
-      const u32* const p = s + (s[8] == shape ? 8 : 12);
-      const u32 proto = *(const u32*)(m + 8), epoch = (u32)${icEpoch};
+      const u32* p = s + (s[8] == shape ? 8 : 12);
+      const u32 proto = *(const u32*)(m + 8);
       const u8* from = 0;
-      u32 i = 0, absent = 0;
-      if (p[0] == shape) {
-        if (p[3] == ~0u && p[2] > 0xffffu) {
-          if ((proto == p[1] || proto == 0) && *(const u16*)(MEM + p[1] + 6) == p[2] >> 16) {
-            from = MEM + p[1];
-            i = p[2] & 0xffffu;
-          }
-        } else absent = p[1] == 0 && p[3] == epoch;
-      } else if (${icMega} != 0) {
+      u32 i = 0, known = p[0] == shape;
+      if (!known && ${icMega} != 0) {
         // placed as icMegaAt does
-        const u32* const e = (const u32*)(MEM + (u32)${icMega} + ((((u32)${key} >> 2) * 0x9e3779b1u ^ shape * 0x85ebca6bu) >> 20) * 20ull);
-        if (e[0] == shape && e[4] == (u32)${key}) {
-          if (e[3] == (u32)-3) {
-            from = m;
-            i = e[2];
-            s[shape & 7u] = shape << 16 | i;
-          } else absent = e[1] == 0 && e[3] == epoch && p[3] == epoch;
+        p = (const u32*)(MEM + (u32)${icMega} + ((((u32)${key} >> 2) * 0x9e3779b1u ^ shape * 0x85ebca6bu) >> 20) * 20ull);
+        known = p[0] == shape && p[4] == (u32)${key};
+        if (known && p[3] == (u32)-3) {
+          from = m;
+          i = p[2];
+          s[shape & 7u] = shape << 16 | i;
+          known = 0;
+        }
+      }
+      // as icEntry: on the receiver's own prototype, or further up a chain that hasn't changed
+      if (known && (p[3] == ~0u ? proto == p[1] || proto == 0 : p[3] == (u32)${icEpoch} && (proto == 0 || MEM[proto + 4] & 16u))) {
+        if (p[1] == 0) return JV_UNDEFINED;
+        if (p[2] > 0xffffu && *(const u16*)(MEM + p[1] + 6) == p[2] >> 16) {
+          from = MEM + p[1];
+          i = p[2] & 0xffffu;
+        } else {
+          ${holder} = (i32)p[1];
+          ${at} = (i32)(p[2] & 0xffffu);
+          ${own} = p[3] == ~0u;
         }
       }
       if (from) {
         const u8* const v = MEM + *(const u32*)(from + 12);
         return porf_box(*(const f64*)(v + 8 + (i & ~7u) + i * 8ull), v[i + (i & ~7u) * 8ull]);
       }
-      if (absent && (proto == 0 || MEM[proto + 4] & 16u)) return JV_UNDEFINED;
     }`;
+    // a getter, or a holder without a shape. nothing says when the receiver's own prototype changes. what is deleted has 0 for a hash, as a site has until its first miss
+    if (holder != 0) if (Porffor.fastOr(own == 0, Porffor.fastAnd(at < __Porffor_object_size(Porffor.as(holder, Porffor.TYPES.object)), Porffor.IR.loadI32(slot, 64) != 0, __Porffor_object_slotHash(Porffor.as(holder, Porffor.TYPES.object), at) == Porffor.IR.loadI32(slot, 64))))
+      return __Porffor_object_slotRead(Porffor.as(holder, Porffor.TYPES.object), at, _obj);
 
     if (Porffor.IR.loadU16(_obj, 6) == 0) {
       // null has no size
