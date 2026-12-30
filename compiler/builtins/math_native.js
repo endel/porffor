@@ -45,8 +45,20 @@ export const __Porffor_prng = (): u64 => {
   randomB = b;
   return out;
 };
+// PORF_RANDOM_SEED=<n>: mulberry32 from n instead, the same numbers a page gets from that generator written in JS, so
+// a benchmark's two runs, or a browser's and a build's, play the same game. Its 32 bits land where random's 53 come from
+export const __Porffor_random = (): u64 => {
+  let seeded: i32 = 0;
+  let out: u64 = 0;
+  Porffor.c\`static int asked = -1;
+static u32 st;
+if (asked < 0) { const char* s = getenv("PORF_RANDOM_SEED"); asked = s && *s; if (asked) st = (u32)strtoul(s, NULL, 10); }
+if (asked) { u32 t = (st += 0x6D2B79F5u); t = (t ^ (t >> 15)) * (t | 1u); t ^= t + (t ^ (t >> 7)) * (t | 61u); \${out} = (u64)(t ^ (t >> 14)) << 32; \${seeded} = 1; }\`;
+  if (seeded == 0) out = __Porffor_prng();
+  return out;
+};
 export const __Math_random = (): number => {
-  const bits: u64 = __Porffor_prng();
+  const bits: u64 = __Porffor_random();
   let out: f64 = 0;
   Porffor.c\`\${out} = (f64)(\${bits} >> 11) * 0x1p-53;\`;
   return out;
