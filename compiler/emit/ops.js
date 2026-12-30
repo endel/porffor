@@ -253,7 +253,7 @@ export default B => {
       case 'tokey': return skip ? undefined : v(0).av.f === S && !v(0).av.o.length ? done(v(0)) : done(this.builtin('__ecma262_ToPropertyKey', [ v(0) ], strict));
       case 'defelem': case 'defmethod': {
         const k = v(1).av.sym ? { v: symbolName(v(1).av.sym) } : constOf(v(1).av), key = k && !/^\d/.test(k.v);
-        if (name === 'defelem') return key ? this.define1(v(0), k.v, v(2)) : this.builtinVoid('__Porffor_object_expr_init', [ v(0), v(1), v(2) ]);
+        if (name === 'defelem') return k ? this.define1(v(0), String(k.v), v(2)) : this.builtinVoid('__Porffor_object_expr_init', [ v(0), v(1), v(2) ]);
         return this.defMethod(v(0), key ? literal(k.v) : v(1), v(2), { kind: i.x.kind, e: !!i.x.e });
       }
       case 'setname': {

@@ -2892,8 +2892,12 @@ export class Analysis {
       }
       case 'defelem': case 'defmethod': {
         const k = v[1].sym ? { v: symbolName(v[1].sym) } : constOf(v[1]);
-        if (k && !/^\d/.test(k.v)) {
-          if (name === 'defelem') this.define(v[0], k.v, v[2], true); else this.method(v[0], { key: k.v, kind: i.x.kind, e: !!i.x.e }, v[2]);
+        if (k && (name === 'defelem' || !/^\d/.test(k.v))) {
+          if (name === 'defelem') this.define(v[0], String(k.v), v[2], true); else this.method(v[0], { key: k.v, kind: i.x.kind, e: !!i.x.e }, v[2]);
+        } else if (name === 'defelem' && !v[0].f && v[0].o.every(known)) {
+          if (v[1].f & O || v[1].o.length) { this.escape(v[1]); this.unknown(); }
+          this.renamed(v[1], v[2]);
+          for (const x of v[0].o) { this.expose(x); this.setAny(x, v[2], v[1]); }
         } else if (/^[gs]et$/.test(i.x.kind) && !v[0].f && v[0].o.every(known)) {
           // as with Object.defineProperty
           if (v[1].f & O || v[1].o.length) { this.escape(v[1]); this.unknown(); }
