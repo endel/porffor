@@ -182,7 +182,7 @@ export default (Body, Emitter, typeOfAV) => {
   // code that runs often has the usual case of a general access in place: loops, and functions with many
   const BUSY = 8;
   B.near = function () {
-    if (this.slowly) return false;
+    if (this.slowly || this.rare) return false;
     if (this.f.loops) return true;
     if (this.busy === undefined) {
       let n = 0;

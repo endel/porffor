@@ -5,7 +5,7 @@ import { valueRep, SIZE, CTYPE } from './layout.js';
 import { TYPES } from '../types.js';
 import { C, piece, num32 } from './c.js';
 import { single } from '../library/annotations.js';
-import { cnum, KIND, FUNC_B, ARRAY_B, unpacked, packer } from './index.js';
+import { cnum, KIND, FUNC_B, ARRAY_B, unpacked, packer, isWrapper } from './index.js';
 import { libraryName } from '../library/names.js';
 import ops, { ident, literal, memberAt } from './ops.js';
 import general, { hashOf } from './general.js';
@@ -169,7 +169,7 @@ export default (Body, Emitter) => {
   B.genericElem = function (i, o, k) {
     const name = nameOf(k);
     if (name !== null) return this.genericGet(i, o, name);
-    if (!(k.av.f & NUM) || !this.used.has(i) || this.known(i) || !this.repeats(i) && !this.near()) return this.otherElem(i, o, k);
+    if (!(k.av.f & NUM) || !this.used.has(i) || this.known(i) || this.rare || !this.repeats(i) && !this.near()) return this.otherElem(i, o, k);
     const b = this.temp('u64', this.em.conv(o, 'box')), box = k.av.f & ~(NUM | NZ) || k.av.o.length ? this.temp('u64', this.em.conv(k, 'box')) : null;
     const at = box ? `ISNUM(${box}) ? d2idx(UD(${box})) : -1` : this.index(k);
     const x = this.temp('u64', `(${b} >> 43) == (${ARRAY_B} >> 43) ? arr_stored((u32)${b}, (u64)(${at})) : 0`);
@@ -189,6 +189,168 @@ export default (Body, Emitter) => {
     this.slowly = slowly;
     this.line('} }');
   };
+  // several elements of an unknown list in a row: whether it is a plain list and has them is asked once, and so is whether
+  // those that have to be numbers are. after anything unusual the rest of the row goes the usual way
+  const SPAN = 1024;
+  const plain = av => !(av.f & (O | ARGS)) && !av.o.length;
+  const indexAt = (b, i) => constOf(b.av(i.a[1])).v;
+  const isNumber = av => av instanceof AV && av.f !== 0 && !(av.f & ~(NUM | NZ)) && !av.o.length;
+  B.findSpans = function (still) {
+    if (this.c.fn.program || this.c.fn.async || this.c.fn.generator || isWrapper(this.c)) return;
+    const at = i => { const k = constOf(this.av(i.a[1]))?.v; return Number.isInteger(k) && k >= 0 && k < SPAN ? k : -1; };
+    const listed = i => { const { f, o } = this.av(i.a[0]); return !(f & ARGS) && i.a.every(x => !isBot(this.av(x))) && (f & O || o.length > 0) && !o.some(isTyped) && at(i) !== -1 && !this.c.appends?.get(i) && (i.op === 'setelem' || this.used.has(i) && !this.known(i)); };
+    const leaves = i => this.fast && this.v.checks.has(i);
+    // in a version that assumes nothing, what is only stored again or counted with is most likely a number
+    const counted = i => this.fast ? leaves(i) : i.uses.some(u => u.op === 'setelem' && u.a[2] === i && this.spans.has(u) || u.op === 'bin' && /^([-/%]|\*\*?)$/.test(u.x));
+    // stores with only this between them can be done together
+    const pure = i => !leaves(i) && (i.op === 'const' || i.op === 'refine' || (i.op === 'bin' || i.op === 'un' || i.op === 'toprim') && i.a.every(x => isNumber(this.av(x))));
+    for (const b of this.c.ssa.blocks) {
+      if (!this.v.reach[b.id] || this.views.has(b)) continue;
+      const runs = [];
+      let run = new Map(), all = [], n = 0;
+      const read = new Map(), same = new Map();
+      // a variable read again is the same list until something can set it
+      const baseOf = v => { while (v.op === 'refine' || v.op === 'tdz') v = v.a[0]; return same.get(v) ?? v; };
+      const end = () => {
+        const place = new Map(all.map((i, n) => [ i, n ])), long = [ ...run.values() ].filter(s => s.of.length > 1);
+        // one alone between those of another list has to tell when it ran something
+        const amid = n => long.some(s => place.get(s.of[0]) < n && n < place.get(s.of.at(-1)));
+        for (const s of run.values()) if (s.of.length > 1 || amid(place.get(s.of[0]))) for (const i of s.of) (this.spans ??= new Map()).set(i, s);
+        if (run.size) { runs.push([ run, all, place ]); run = new Map(); all = []; }
+      };
+      for (const i of b.ins) {
+        if (i.op === 'getvar') {
+          const key = `${i.x.id} ${i.a[0].id}`;
+          if (read.has(key)) same.set(i, read.get(key)); else read.set(key, i);
+        } else if (i.op === 'setvar' || i.op === 'call') read.clear();
+        if ((i.op === 'getelem' || i.op === 'setelem') && this.av(i.a[0]) instanceof AV && listed(i)) {
+          const base = baseOf(i.a[0]);
+          let s = run.get(base);
+          if (!s) run.set(base, s = { run, all, of: [], p: `s${b.id}_${base.id}_${n++}`, size: 0, fixed: false, sure: false, numbers: null, loaded: null });
+          s.of.push(i);
+          all.push(i);
+          s.size = Math.max(s.size, at(i) + 1);
+          if (i.op === 'setelem') s.fixed = true;
+        } else if (!still(i)) { end(); read.clear(); }
+      }
+      end();
+      for (const [ run, all, place ] of runs) {
+        const hopes = new Map(), hoped = v => [ ...hopes.values() ].some(l => l.has(v));
+        for (const s of run.values()) if (s.of.length > 1) hopes.set(s, new Set(s.of.filter(i => i.op === 'getelem' && counted(i))));
+        // any of the lists can be this one: what was tested to be a number is one until something else is stored. what was read
+        // as a number after the test is one too, or this list was shut
+        const number = (v, s) => isNumber(this.av(v)) || place.get(v) >= place.get(s.of[0]) && hoped(v);
+        for (let again = true; again;) {
+          again = false;
+          for (const [ s, l ] of hopes) if (l.size) {
+            const [ first ] = l, end = all.findIndex((i, n) => n > place.get(first) && i.op === 'setelem' && !number(i.a[2], s));
+            if (end !== -1) for (const i of l) if (place.get(i) > end) { l.delete(i); again = true; }
+          }
+        }
+        for (const [ s, of ] of hopes) if (of.size > 1) {
+          const [ first ] = of;
+          s.numbers = { of, first, at: [ ...new Set([ ...of ].map(at)) ].sort((x, y) => x - y) };
+          // taken where they are tested, unless something can be stored before they are read
+          if (this.fast) { s.loaded = new Set(); for (let k = place.get(first); k < all.length && leaves(all[k]); k++) if (of.has(all[k])) s.loaded.add(all[k]); }
+        }
+      }
+      let group = null;
+      const close = () => { if (group?.length > 1) for (const i of group) (this.puts ??= new Map()).set(i, group); group = null; };
+      if (this.spans) for (const i of b.ins) {
+        const s = i.op === 'setelem' ? this.spans.get(i) : null;
+        if (s) {
+          if (group && this.spans.get(group[0]) !== s) close();
+          (group ??= []).push(i);
+        } else if (this.v.vals[i.id] && !pure(i)) close();
+      }
+      close();
+    }
+  };
+  B.openSpan = function (i, s) {
+    if (s.of[0] !== i) return;
+    const l = this.jv(this.val(i.a[0])), at = /^\w+$/.test(l) ? l : this.temp('jsval', l);
+    (this.moreVars ??= new Map()).set(s.p, 'u32');
+    this.line(`${s.p} = ${at}.type == ${TYPES.array}${s.fixed ? ` && !porf_arr_fixed((u32)${at}.val)` : ''} ? arr_span((u32)${at}.val, ${s.size}) : 0;`);
+  };
+  // the usual way can run anything, which can change the lists
+  B.shutSpans = function (i, s) {
+    const now = s.all.indexOf(i), l = [ ...s.run.values() ].filter(x => x.of.length > 1 && s.all.indexOf(x.of[0]) <= now && s.all.indexOf(x.of.at(-1)) > now);
+    if (l.length) this.line(l.map(x => x.p + ' = ').join('') + '0;');
+  };
+  // two at a time
+  const paired = at => { const l = []; for (const k of at) { const p = l.at(-1); if (p?.length === 1 && p[0] === k - 1) p.push(k); else l.push([ k ]); } return l; };
+  const together = l => { while (l.length > 1) l.push(`span_both(${l.shift()}, ${l.shift()})`); return `span_ok(${l[0]})`; };
+  B.spanGet = function (i, s) {
+    const at = indexAt(this, i) * 8, vars = this.moreVars ??= new Map(), leave = this.fast && this.v.checks.has(i), counted = s.numbers?.of.has(i);
+    this.openSpan(i, s);
+    if (s.numbers?.first === i) {
+      const l = paired(s.numbers.at), not = `${s.p} == 0 || !${together(l.map((_, n) => 'q' + n))}`;
+      this.line(l.map((x, n) => `const span2 q${n} = span_${x.length > 1 ? 'two' : 'one'}(${s.p} + ${x[0] * 8});`).join(' '));
+      this.line(`if (UNLIKELY(${not})) ${leave ? this.exit(i) : `${s.p} = 0;`}`);
+      if (leave) for (const x of s.loaded) {
+        const k = indexAt(this, x), n = l.findIndex(p => p.includes(k));
+        vars.set('sn' + x.id, 'double');
+        this.line(`sn${x.id} = SPAN_${l[n][0] === k ? 'A' : 'B'}(q${n});`);
+      }
+      s.sure = true;
+    }
+    if (leave && counted) {
+      if (!s.sure) this.line(`if (UNLIKELY(${s.p} == 0)) ${this.exit(i)}`);
+      s.sure = true;
+      return this.assign(i, { av: NUMBER, rep: 'f64', code: s.loaded.has(i) ? 'sn' + i.id : `UD(*(const u64*)(MEM + ${s.p} + ${at}))` });
+    }
+    if (leave) {
+      const x = this.temp('u64', `span_get(${s.p}, ${at})`);
+      this.line(`if (UNLIKELY(x == 0 || !ISNUM(x))) ${this.exit(i)}`.replaceAll(/\bx\b/g, x));
+      return this.assign(i, { av: NUMBER, rep: 'f64', code: `UD(${x})` });
+    }
+    const moved = i.uses.some(u => u.op === 'setelem' && u.a[2] === i && this.spans.has(u)), x = this.temp('u64', counted ? `span_get(${s.p}, ${at})` : `span_any(${s.p}, ${at})`);
+    if (moved) { vars.set('w' + i.id, 'u64'); this.line(`w${i.id} = ${x};`); }
+    this.line(`if (LIKELY(${counted ? s.p : x} != 0)) {`);
+    this.assign(i, counted ? { av: NUMBER, rep: 'f64', code: `UD(${x})` } : { av: this.full(i), rep: 'box', code: x });
+    this.line('} else {');
+    this.seldom(() => this.elementOf(i, null));
+    if (moved) this.line(`w${i.id} = ${this.em.conv(this.val(i), 'box')};`);
+    this.shutSpans(i, s);
+    this.line('}');
+    for (const x of s.run.values()) x.sure = false;
+  };
+  B.spanSet = function (i, s) {
+    this.openSpan(i, s);
+    const group = this.puts?.get(i), l = group ?? [ i ];
+    if (i !== l.at(-1)) return;
+    // read as a number while this list was open too
+    const moved = v => this.moreVars?.has('w' + v.id), counted = v => moved(v) && this.spans.get(v).numbers?.of.has(v) && s.all.indexOf(v) > s.all.indexOf(s.of[0]);
+    if (group) {
+      // of several to one place the last
+      const numbers = l.every(x => isNumber(this.av(x.a[2]))), of = new Map(l.map(x => [ indexAt(this, x), x.a[2] ]));
+      const to = new Map([ ...of ].map(([ k, x ]) => [ k, numbers ? this.f64(this.val(x)) : moved(x) ? 'w' + x.id : this.em.conv(this.val(x), 'box') ]));
+      const at = [ ...to.keys() ].sort((x, y) => x - y), pairs = paired(at);
+      if (numbers) {
+        this.line(pairs.map(([ k, next ], n) => `const span2 q${n} = span_pair(${to.get(k)}, ${next ? to.get(next) : '0.0'});`).join(' '));
+        this.line(`if (LIKELY(${s.p} != 0 && ${together(pairs.map((_, n) => 'q' + n))})) {`);
+        this.line(pairs.map(([ k, next ], n) => `span_put${next ? '2' : '1'}(${s.p} + ${k * 8}, q${n});`).join(' '));
+      } else {
+        this.line(`if (LIKELY(${s.p} != 0)) {`);
+        for (const k of at) this.line(counted(of.get(k)) ? `*(u64*)(MEM + ${s.p} + ${k * 8}) = ${to.get(k)};` : `span_set(${s.p} + ${k * 8}, ${to.get(k)});`);
+        const any = at.filter(k => !counted(of.get(k)) && !isNumber(this.av(of.get(k)))).map(k => to.get(k)).filter(x => !/^\(?0x|^NULL_B$|^UNDEF/.test(x));
+        if (any.length) this.line(`if (!(${any.map(x => `ISNUM(${x})`).join(' && ')})) span_cards((u32)${this.em.conv(this.val(i.a[0]), 'box')}, ${s.p}, ${s.p} + ${at[0] * 8}, ${s.p} + ${at.at(-1) * 8});`);
+      }
+    } else {
+      const of = i.a[2], v = this.val(of), number = isNumber(v.av), raw = moved(of), at = `${s.p} + ${indexAt(this, i) * 8}`;
+      const known = number || counted(of);
+      const x = this.temp('u64', number ? `span_num(${this.f64(v)})` : raw ? 'w' + of.id : this.em.conv(v, 'box'));
+      this.line(`if (LIKELY(${s.p} != 0)) {`);
+      this.line(known ? `*(u64*)(MEM + ${at}) = ${x};` : `span_put((u32)${this.em.conv(this.val(i.a[0]), 'box')}, ${s.p}, ${at}, ${x});`);
+    }
+    this.line('} else {');
+    this.seldom(() => { for (const x of l) this.anysetelem(x); });
+    this.shutSpans(i, s);
+    this.line('}');
+    for (const x of s.run.values()) x.sure = false;
+  };
+  // code for what rarely happens is short
+  B.seldom = function (f) { const was = this.rare; this.rare = true; try { return f(); } finally { this.rare = was; } };
   E.elemAt = function () {
     return this.helper('#elem_at', [ { name: '#o', type: C.u64 }, { name: '#k', type: C.f64 } ], C.u64, b => {
       b.line(`const i64 i = d2idx(tk); const u64 x = (to >> 43) == (${ARRAY_B} >> 43) ? arr_stored((u32)to, (u64)i) : 0; if (LIKELY(x != 0)) return x;`);

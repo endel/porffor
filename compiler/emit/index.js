@@ -514,7 +514,7 @@ const QUIET = new Set([ 'setname', 'restargs', 'privatein', 'rawout', 'protoget'
 
 const NO_LOOPS = new Uint16Array(0);
 // a whole library in a function
-const isWrapper = c => c.ssa.instrs.length > 4000 && !c.fn.cls && !c.fn.generator && !c.fn.async && !c.ssa.blocks.some(b => b.preds.some(p => p.id >= b.id));
+export const isWrapper = c => c.ssa.instrs.length > 4000 && !c.fn.cls && !c.fn.generator && !c.fn.async && !c.ssa.blocks.some(b => b.preds.some(p => p.id >= b.id));
 export class Body {
   constructor(em, c, v, slow) {
     this.em = em;
@@ -534,7 +534,7 @@ export class Body {
     this.fast = slow !== null;
     // all are set here so objects have one shape
     this.f = this.first = this.used = this.at = this.out = this.liveIn = this.tracked = this.folded = this.loops = this.depths = this.views = this.extended = this.growing = this.clean = this.cuts = this.range = this.falls = this.proofs = this.tries = undefined;
-    this.entries = this.results = this.moreVars = this.points = this.iters = this.reads = this.dom = this.sums = this.shown = this.on = undefined;
+    this.entries = this.results = this.moreVars = this.points = this.iters = this.reads = this.dom = this.sums = this.shown = this.on = this.spans = this.puts = undefined;
     this.mark();
     this.findFolds();
   }
@@ -547,7 +547,7 @@ export class Body {
     b.tracked = this.tracked; b.folded = this.folded; b.loops = this.loops; b.depths = this.depths; b.views = this.views; b.extended = this.extended;
     b.growing = this.growing; b.clean = this.clean; b.cuts = this.cuts; b.range = this.range; b.falls = this.falls; b.proofs = this.proofs;
     b.tries = this.tries; b.entries = this.entries; b.results = this.results; b.moreVars = this.moreVars; b.points = this.points;
-    b.iters = this.iters; b.reads = this.reads; b.dom = this.dom; b.sums = this.sums; b.on = this.on;
+    b.iters = this.iters; b.reads = this.reads; b.dom = this.dom; b.sums = this.sums; b.on = this.on; b.spans = this.spans; b.puts = this.puts;
     b.shown = null;
     return b;
   }
@@ -848,6 +848,7 @@ export class Body {
         return 'no';
       }
     };
+    // no set: nothing may run at all, as where nothing is looked at again after it
     const quiet = (i, set) => {
       if (i.op === 'rt' && i.x.name === 'coercible') return true;
       switch (i.op) {
@@ -855,17 +856,17 @@ export class Body {
           const f = this.av(i.a[0]);
           if (f.f || !f.o.length) return false;
           const of = f.o.map(x => x.kind === 'func' && !x.fn.cls && !x.loose ? only(x, this.v, i) : 'no');
-          if (of.includes('maybe')) (this.shaky ??= new Set()).add(i);
+          if (of.includes('maybe')) { if (!set) return false; (this.shaky ??= new Set()).add(i); }
           return !of.includes('no');
         }
         case 'tdz': case 'const': case 'phi': case 'env': case 'param': case 'this': case 'jmp': case 'br': case 'refine': case 'getvar': case 'setvar': case 'getmem': case 'setmem': case 'ret': case 'throw': return true;
-        case 'toprim': return true;
+        case 'toprim': return set !== null || primitive(this.av(i.a[0]));
         case 'global': return this.isConst(i) && this.a.realm.globals.has(i.x.name ?? i.x);
         case 'un': return i.x === '!' || primitive(this.av(i.a[0]));
         case 'bin': return /^[!=]==$/.test(i.x) || i.a.every(x => primitive(this.av(x)));
         case 'getprop': if (i.x === 'length' && buffers(this.av(i.a[0]))) return true; return typed(this.av(i.a[0])) && !this.accessible(this.av(i.a[0]), i.x);
         case 'setprop': return typed(this.av(i.a[0])) && !this.accessible(this.av(i.a[0]), i.x) && !this.arrays(this.av(i.a[0])).length;
-        case 'getelem': case 'setelem': { if (hopes(i, set)) return true; const v = this.av(i.a[0]); if (buffers(v)) return !((k => k.f & ~(NUM | NZ | U) || k.o.length)(this.av(i.a[1]))) && (i.op === 'getelem' || primitive(this.av(i.a[2]))); return !(v.f & S) && typed(v) && v.o.every(x => x.kind === 'array' && (isBot(x.extra.av) || (k => !(k.f & ~(NUM | NZ)) && !k.o.length)(this.av(i.a[1])))) && simple(this.av(i.a[1])); }
+        case 'getelem': case 'setelem': { if (set && hopes(i, set)) return true; const v = this.av(i.a[0]); if (buffers(v)) return !((k => k.f & ~(NUM | NZ | U) || k.o.length)(this.av(i.a[1]))) && (i.op === 'getelem' || primitive(this.av(i.a[2]))); return !(v.f & S) && typed(v) && v.o.every(x => x.kind === 'array' && (isBot(x.extra.av) || (k => !(k.f & ~(NUM | NZ)) && !k.o.length)(this.av(i.a[1])))) && simple(this.av(i.a[1])); }
         case 'callm': {
           const o = this.av(i.a[0]);
           if (o.f & ~NIL || i.a.slice(1).some(x => !simple(this.av(x)))) return false;
@@ -912,6 +913,8 @@ export class Body {
       const region = { header: h, set, own: list, list: around ? new Map([ ...around.list, ...list ]) : list, around, twice: around ? around.twice : size < 400, hope: !!around?.hope || [ ...list.values() ].some(x => x.hope) };
       for (const b of set) this.views.set(b, region);
     }
+    const still = i => !this.v.vals[i.id] || quiet(i, null);
+    this.findSpans(still);
   }
   dominates(x, y) {
     if (x === y) return true;
@@ -1484,6 +1487,8 @@ export class Body {
     if (sym) return this.getprop(i, symbolName(sym));
     const view = this.viewOf(i);
     if (view?.kind) return this.viewed(i, view);
+    const span = this.spans?.get(i);
+    if (span) return this.spanGet(i, span);
     if (i.a[0].op === 'forinkeys' && this.moreVars?.has(`fi${i.a[0].id}`)) this.line(`fi${i.a[0].id} = (u32)${this.index(this.val(i.a[1]))};`);
     const own = !view && this.used.has(i) && !this.known(i) && !(this.fast && this.v.checks.has(i)) && !this.appendOf(i) ? this.loopKey(i.a[0], i.a[1]) : null;
     if (own) {
@@ -1695,7 +1700,7 @@ export class Body {
     const { sym } = this.av(i.a[1]);
     if (sym) return this.setprop(i, symbolName(sym), this.val(i.a[2]));
     const view = this.viewOf(i);
-    if (!view) return this.anysetelem(i);
+    if (!view) return this.spans?.has(i) ? this.spanSet(i, this.spans.get(i)) : this.anysetelem(i);
     if (view.kind) return this.viewed(i, view);
     const arrays = this.arrays(this.av(i.a[0])), slot = arrays[0].elem, g = this.layout.group(slot), rep = this.layout.repOf(g), v = this.val(i.a[2]);
     const at = this.temp('i64', this.index(this.val(i.a[1])));

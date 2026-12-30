@@ -405,6 +405,53 @@ static inline __attribute__((always_inline)) u64 arr_stored(u32 a, u64 i) {
   const u64 b = *(const u64*)(MEM + PORF_ARR_ENT(a) + (i << 3));
   return (b & (JV_PATTERN | 1ull << 42)) == (JV_PATTERN | 1ull << 42) ? 0 : b;
 }
+// where the entries of a list are when it has n of them, else 0
+static inline __attribute__((always_inline)) u32 arr_span(u32 a, u32 n) { return (u32)PORF_ARR_LEN(a) >= n && (u32)PORF_ARR_CAP(a) >= n ? PORF_ARR_ENT(a) : 0; }
+static inline __attribute__((always_inline)) u64 span_get(u32 p, u32 at) { return LIKELY(p != 0) ? *(const u64*)(MEM + p + at) : 0; }
+static inline __attribute__((always_inline)) u64 span_any(u32 p, u32 at) { const u64 b = span_get(p, at); return (b & (JV_PATTERN | 1ull << 42)) == (JV_PATTERN | 1ull << 42) ? 0 : b; }
+static inline __attribute__((always_inline)) u64 span_num(double d) { const u64 b = BDC(d); return LIKELY(b != 0) ? b : JV_ZERO_BITS; }
+static inline __attribute__((always_inline)) void span_set(u32 at, u64 x) { *(u64*)(MEM + at) = x != 0 ? x : JV_ZERO_BITS; }
+static NOINLINE void span_card(u32 a, u32 p, u32 at) { porf_gc_barrier_slot(a, p, at); }
+static inline __attribute__((always_inline)) void span_cards(u32 a, u32 p, u32 from, u32 to) {
+  span_card(a, p, to);
+  for (; UNLIKELY(from >> 9 != to >> 9); from += 512) span_card(a, p, from);
+}
+static inline __attribute__((always_inline)) void span_put(u32 a, u32 p, u32 at, u64 x) {
+  span_set(at, x);
+  if (!ISNUM(x) && porf_gc_type_can_reference((i32)(x >> 43) & 0xFF)) span_card(a, p, at);
+}
+// two elements as numbers, NaN for each that isn't one
+#ifdef __TINYC__
+typedef struct { double a, b; } span2;
+#define SPAN_A(q) (q).a
+#define SPAN_B(q) (q).b
+static double span_num_at(u32 at) { const u64 x = *(const u64*)(MEM + at); return x == JV_ZERO_BITS ? 0.0 : x == 0 ? NAN : DB(x); }
+static span2 span_pair(double a, double b) { span2 r; r.a = a; r.b = b; return r; }
+static span2 span_two(u32 at) { return span_pair(span_num_at(at), span_num_at(at + 8)); }
+static span2 span_one(u32 at) { return span_pair(span_num_at(at), 0.0); }
+static span2 span_both(span2 a, span2 b) { return span_pair(a.a + b.a, a.b + b.b); }
+static int span_ok(span2 a) { return a.a == a.a && a.b == a.b; }
+static void span_put1(u32 at, span2 q) { *(u64*)(MEM + at) = span_num(q.a); }
+static void span_put2(u32 at, span2 q) { span_put1(at, q); *(u64*)(MEM + at + 8) = span_num(q.b); }
+#else
+typedef double span2 __attribute__((vector_size(16)));
+typedef u64 span2b __attribute__((vector_size(16)));
+typedef u64 span2m __attribute__((vector_size(16), aligned(8), may_alias));
+#define SPAN_A(q) (q)[0]
+#define SPAN_B(q) (q)[1]
+static inline __attribute__((always_inline)) span2 span_nums(span2b x) { return (span2)((x & ~(span2b)(x == JV_ZERO_BITS)) | (span2b)(x == 0)); }
+static inline __attribute__((always_inline)) span2 span_two(u32 at) { return span_nums(*(const span2m*)(MEM + at)); }
+static inline __attribute__((always_inline)) span2 span_one(u32 at) { const u64 x = *(const u64*)(MEM + at); return (span2){ x == 0 ? NAN : UD(x), 0.0 }; }
+static inline __attribute__((always_inline)) span2 span_pair(double a, double b) { return (span2){ a, b }; }
+#if defined(__aarch64__) && __has_builtin(__builtin_elementwise_maximum)
+static inline __attribute__((always_inline)) span2 span_both(span2 a, span2 b) { return __builtin_elementwise_maximum(a, b); }
+#else
+static inline __attribute__((always_inline)) span2 span_both(span2 a, span2 b) { return a + b; }
+#endif
+static inline __attribute__((always_inline)) int span_ok(span2 a) { return a[0] == a[0] && a[1] == a[1]; }
+static inline __attribute__((always_inline)) void span_put2(u32 at, span2 q) { const span2b x = (span2b)q; *(span2m*)(MEM + at) = x | ((span2b)(x == 0) & JV_ZERO_BITS); }
+static inline __attribute__((always_inline)) void span_put1(u32 at, span2 q) { const u64 x = BD(q[0]); *(u64*)(MEM + at) = x != 0 ? x : JV_ZERO_BITS; }
+#endif
 ${Object.keys(KEPT).some(x => used.has(TYPES[x])) ? `// one of a typed array, when it is there
 #define ISBUFFER(b) (((b) >> 43) - ${hex(tag(TYPES.uint8clampedarray) >> 43n)} < ${TYPES.float64array - TYPES.uint8clampedarray + 1}u)
 static inline __attribute__((always_inline)) int typed_elem(u64 b, u64 i, double* v) {
