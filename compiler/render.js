@@ -6692,6 +6692,18 @@ static PORF_ALWAYS_INLINE porf_looked porf_look_still(const u8* e, u32 o, const 
   if (__builtin_expect(*(const u32*)e == *(const u16*)(MEM + o + 6) && (of[3] == 0u || porf_look_good(e, o)), 1)) return (porf_looked){ e, MEM + *(const u32*)(MEM + o + 12) };
   return porf_look_again(o, of);
 }
+// what __Porffor_object_superGet noted
+static PORF_ALWAYS_INLINE jsval porf_super_known(jsval home, u32 site) {
+  const u32* const s = (const u32*)(MEM + site);
+  const u32 h = home.type == ${TYPES.object} ? (u32)home.val : 0u;
+  // a new prototype where one that died was has the same shape, but no flag
+  if (__builtin_expect(s[0] != (*(const u16*)(MEM + h + 6) | 0x10000u) || s[1] != (u32)${epoch} || !porf_look_flagged(h), 0)) return PORF_ASK;
+  const u8* const v = MEM + *(const u32*)(MEM + s[2] + 12);
+  const i32 type = v[s[3] >> 16];
+  // a dictionary can have a text that isn't put together yet
+  if (__builtin_expect(type == ${TYPES.__porffor_rope}, 0)) return PORF_ASK;
+  return porf_box(*(const f64*)(v + (s[3] & 0xffffu)), type);
+}
 // when it isn't the one tried first, which what comes often takes the place of
 ${st}PORF_RARE const u8* porf_look_other(u32 o, const u32* of) {
   const u32 shape = *(const u16*)(MEM + o + 6);

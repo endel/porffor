@@ -179,6 +179,18 @@ export default (Body, Emitter, typeOfAV) => {
     const read = this.link.call('__Porffor_object_get_ic', [ o, piece(C.i32, `(i32)${this.pointerOf(key)}`), site ].map(x => this.arg(x)));
     return this.result(this.near() ? { ...read, text: read.text.replace('porf_ic_get(', method ? 'porf_ic_method(' : 'porf_ic_near(') } : read, av);
   };
+  B.superOf = function (home, k, self, done, av) {
+    const hash = typeof k === 'string' && String(Number(k)) !== k ? hashOf(k) : null, site = hash !== null && !this.once() && this.link.site(this.f);
+    if (!site) return false;
+    this.link.include('__Porffor_object_dataSlot');
+    this.link.include('__Porffor_object_holder');
+    const h = this.hold(home), out = this.temp('jsval', `porf_super_known(${h.code}, ${site.text})`);
+    this.line(`if (UNLIKELY(${out}.type == PORF_ASK.type)) {`);
+    this.line(`${out} = ${this.jv(this.lib('__Porffor_object_superGet', [ h, this.em.constV(k), num32(hash), self, site ]))};`);
+    this.line('}');
+    done({ ...jv(out, av), done: true });
+    return true;
+  };
   // code that runs often has the usual case of a general access in place: loops, and functions with many
   const BUSY = 8;
   B.near = function () {

@@ -2323,6 +2323,29 @@ export const __Porffor_object_holder = (obj: i32, key: i32, hash: i32, kind: i32
   }
 };
 
+// super.key in code of home. site: home's shape with bit 16, which fixes its prototype, an icEpoch, who has the key as plain
+// data and the offsets of value and type there
+export const __Porffor_object_superGet = (home: any, key: any, hash: i32, self: any, site: i32): any => {
+  const proto: any = __Object_getPrototypeOf(home);
+  if (Porffor.fastAnd(Porffor.type(home) == Porffor.TYPES.object, Porffor.type(proto) == Porffor.TYPES.object, Porffor.IR.ptr(proto) != 0)) {
+    const shape: i32 = Porffor.IR.loadU16(home, 6);
+    let has: i32 = Porffor.IR.ptr(proto);
+    let slot: i32 = __Porffor_object_dataSlot(has, Porffor.IR.ptr(key), hash, 0);
+    if (slot == 0) {
+      has = __Porffor_object_holder(has, Porffor.IR.ptr(key), hash, 0);
+      if (Porffor.fastAnd(has != 0, has != -1)) slot = __Porffor_object_dataSlot(has, Porffor.IR.ptr(key), hash, 0);
+    }
+    if (Porffor.fastAnd(shape != 0, slot != 0, slot < 3000)) {
+      __Porffor_object_icFlagProto(proto);
+      Porffor.c`porf_look_place((u16*)(MEM + (u32)${site} + 12), (u32)${has}, (u32)${slot} - 1u);`;
+      Porffor.IR.storeI32(site, 0, shape | 0x10000);
+      Porffor.IR.storeI32(site, 4, icEpoch);
+      Porffor.IR.storeI32(site, 8, has);
+    }
+  }
+  return __Porffor_object_getWithReceiver(proto, key, self);
+};
+
 // flags each prototype from the receiver's first up to the holder
 export const __Porffor_object_icFlagChainTo = (obj: any, holder: any): void => {
   while (true) {

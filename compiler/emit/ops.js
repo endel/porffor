@@ -325,7 +325,7 @@ export default B => {
             if (r?.getter) return isBot(r.getter) ? done(em.constV(undefined)) : this.callValue(i, this.constSource(r.getter).v, self, [], done);
             done(r);
           }),
-          q => from(q))), h => from(this.builtin('__Object_getPrototypeOf', [ h ])));
+          q => from(q))), h => k && this.superOf(h, String(k.v), self, done, this.full(i)) || from(this.builtin('__Object_getPrototypeOf', [ h ])));
       }
       case 'superset': {
         const p = any(this.temp('u64', em.conv(this.builtin('__Object_getPrototypeOf', [ v(0) ]), 'box'))), key = constOf(v(2).av) ? v(2) : any(this.temp('u64', em.conv(this.builtin('__ecma262_ToPropertyKey', [ v(2) ]), 'box')));
