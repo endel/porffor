@@ -332,7 +332,8 @@ export const emitNative = (b, i, name, thisv, args, isNew) => {
     args = mapped;
   }
   let out = b.em.constV(undefined);
-  args = args.map(x => x.av.o.some(o => o.kind === 'regexp' && isTyped(o)) ? b.copied(x) : x);
+  // the library reads a pattern from its own kind, everything else is about the object itself
+  if (/^(String\.prototype\.|RegExp$)/.test(name)) args = args.map(x => x.av.o.some(o => o.kind === 'regexp' && isTyped(o)) ? b.copied(x) : x);
   const avs = args.map(x => x.av);
   if (!isNew) args = args.map((x, k) => {
     const hint = x.av.o.some(isTyped) && turns(name, k, thisv.av, avs);
