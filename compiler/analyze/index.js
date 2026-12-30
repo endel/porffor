@@ -116,6 +116,20 @@ const unknowns = (fn, thisv, args) => {
   while (k > 0 && args[k - 1].f === U && !args[k - 1].o.length) k--;
   return k < fn.params.length ? `${r}n${k}` : r;
 };
+// what inline C hands each value to
+const takers = ({ quasis }) => {
+  let text = '';
+  return quasis.slice(0, -1).map(q => {
+    text += q.value.raw;
+    let k = text.length - 1;
+    for (let deep = 0; k >= 0 && (text[k] !== '(' || deep--); k--) if (text[k] === ')') deep++;
+    const name = /(\w+)\s*$/.exec(text.slice(0, Math.max(k, 0)))?.[1] ?? '';
+    text += 'x';
+    return name;
+  });
+};
+// functions and macros of porth
+const READS_NUMBER = /^(NUM|PG_H|PG_SIZE|pw_flat|pw_flag)$/, READS_BYTES = /^(pw_cstr|pw_whole|PW_(VIEW|LENGTH|ARRAYBUFFER|DATA)|PG_DATA)$/;
 export const COPIES = new Set([ 'refine', 'toprim', 'tdz' ]);
 const numeric = x => x.op === 'const' ? typeof x.x === 'number' : x.op === 'bin' && /^([-*/%&|^]|\*\*|<<|>>>?)$/.test(x.x);
 export const addsTo = i => {
@@ -1771,7 +1785,12 @@ export class Analysis {
         return r;
       }
       case 'rawc':
-        for (const x of i.a) this.escape(c.vals[x.id]);
+        i.takers ??= takers(i.x.quasi);
+        i.a.forEach((x, n) => {
+          const v = c.vals[x.id];
+          if (V.isBot(v) || READS_NUMBER.test(i.takers[n])) return;
+          if (READS_BYTES.test(i.takers[n])) for (const o of v.o) this.expose(o); else this.escape(v);
+        });
         this.unknown();
         for (const x of i.uses) this.push(this.node(c, x));
         return UNDEF;
@@ -3080,7 +3099,7 @@ export class Analysis {
           if (expressions[n]._b !== b) continue;
           const next = quasis[n + 1].value.raw;
           r = join(r, c.vals[raw.a[n].id]);
-          if (/^\s*=[^=]/.test(next) ? !/^\s*=\s*porf_(node_(str|cstr|utf16le)|bstr_of)\(/.test(next) : /^(\.\w+)?\s*([-+*/%|&^]|<<|>>)?=[^=]|^(\.\w+)?\s*(\+\+|--)/.test(next) || /(&|\+\+|--)\s*$/.test(quasis[n].value.raw)) r = ANY;
+          if (/^\s*=[^=]/.test(next) ? !/^\s*=\s*(porf_(node_(str|cstr|utf16le)|bstr_of|ada_take)|pw_(str|info_log))\(/.test(next) : /^(\.\w+)?\s*([-+*/%|&^]|<<|>>)?=[^=]|^(\.\w+)?\s*(\+\+|--)/.test(next) || /(&|\+\+|--)\s*$/.test(quasis[n].value.raw)) r = ANY;
         }
         return r;
       }
