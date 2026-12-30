@@ -4,10 +4,10 @@ export const MAX_INT = 2 ** 53;
 
 const NO_OBJS = [];
 // larger sets are just some object
-const MAX_CLASSES = 48;
-const MAX_FUNCTIONS = 100;
-const MAX_MIXED = 40;
-export const hooks = { lost: null, room: null };
+const MAX_CLASSES = 160;
+const MAX_FUNCTIONS = 400;
+const MAX_MIXED = 160, MAX_STRINGS = 96;
+export const hooks = { lost: null, room: null, text: () => {} };
 
 export class AV {
   constructor(f, lo = 0, hi = 0, s = null, o = NO_OBJS, inst = null, numbered = false) {
@@ -32,7 +32,7 @@ export const ANY = new AV(PRIMITIVE.f | O, -Infinity, Infinity);
 export const NUMBER = new AV(I | D | NAN | NZ, -Infinity, Infinity);
 export const int = (lo, hi) => new AV(I, lo, hi);
 export const INT32 = int(-(2 ** 31), 2 ** 31 - 1), UINT32 = int(0, 2 ** 32 - 1), LENGTH = int(0, 2 ** 30);
-export const strings = list => new AV(S, 0, 0, list.length > 32 ? null : [ ...new Set(list) ].sort());
+export const strings = list => new AV(S, 0, 0, list.length > MAX_STRINGS ? null : [ ...new Set(list) ].sort());
 export const NUMBERED = new AV(S, 0, 0, null, NO_OBJS, null, true);
 const NUMBER_END = /(\d|NaN|Infinity)$/;
 export const endInNumber = a => a.s ? a.s.every(x => NUMBER_END.test(x)) : a.numbered;
@@ -134,7 +134,8 @@ export const join = (a, b) => {
       else {
         const all = new Set(a.s);
         for (const x of b.s) all.add(x);
-        s = all.size === a.s.length ? a.s : all.size > 32 ? null : [ ...all ].sort();
+        s = all.size === a.s.length ? a.s : all.size > MAX_STRINGS ? null : [ ...all ].sort();
+        if (s === null) hooks.text(all);
       }
     }
   } else s = a.f & S ? a.s : b.s;
@@ -142,10 +143,11 @@ export const join = (a, b) => {
   let o = f & O ? joinObjs(apart(a.o), apart(b.o)) : joinObjs(a.o, b.o);
   const most = f & O ? MAX_MIXED : MAX_CLASSES;
   if (o.length > most && !tableOf(o, most) && !hooks.room(o, most)) {
-    const rest = o.filter(x => x.kind !== 'error');
-    if (rest.length < o.length - 1 && rest.length <= MAX_MIXED) {
-      hooks.lost(o.filter(x => x.kind === 'error'));
-      o = rest;
+    // errors first, then functions: read under a name only known at runtime an object gives all its methods
+    const some = [ x => x.kind === 'error', x => x.kind === 'error' || x.kind === 'func', x => x.kind !== 'object' && x.kind !== 'array', x => x.kind !== 'object' && x.kind !== 'array' || x.loose, x => x.kind !== 'object' || x.loose ].find(gone => (n => n > 1 && o.length - n <= MAX_MIXED)(o.filter(gone).length));
+    if (some) {
+      hooks.lost(o.filter(some));
+      o = o.filter(x => !some(x));
     } else {
       // others met later can still be told apart
       hooks.lost(o);
