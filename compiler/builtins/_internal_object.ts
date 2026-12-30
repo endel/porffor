@@ -680,6 +680,13 @@ export const __Porffor_object_keyIndex = (obj: any, key: any): i32 => {
   return found;
 };
 
+// a number that names properties has one text for good, what is known of keys is found by where they are
+export const __Porffor_object_numberKey = (key: any): any => {
+  const n: f64 = key;
+  Porffor.c`${key} = porf_num_key(${n});`;
+  return key;
+};
+
 export const __Porffor_object_knownEntry = (obj: any, key: any): i32 => {
   if (Porffor.fastOr(Porffor.IR.loadU16(obj, 6) != 0, keyCache == 0, Porffor.type(key) != Porffor.TYPES.bytestring)) return 0;
   const ptr: i32 = Porffor.IR.ptr(key);
@@ -1830,6 +1837,7 @@ export const __Porffor_object_get = (_obj: any, key: any): any => {
   let obj: any = _obj;
   let seen: boolean = false;
   if (trueType == Porffor.TYPES.object) if (Porffor.IR.ptr(obj) != 0) {
+    if (Porffor.type(key) == Porffor.TYPES.number) key = __Porffor_object_numberKey(key);
     const entryPtr: i32 = __Porffor_object_knownEntry(obj, key);
     if (entryPtr != 0) if ((Porffor.IR.loadU8(entryPtr, 16) & 0b0001) == 0) return __Porffor_object_readValue(entryPtr);
     const at: i32 = __Porffor_object_keyIndex(obj, key);

@@ -415,6 +415,9 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
   off += 1024 * 8;
   const charStrs = off;
   off += 256 * 8;
+  // filled in as they are used
+  const numKeys = off;
+  off += (65536 - 1024) * 12;
   const staticEnd = off;
 
   // per-unit output and what it references (externs and prototypes in split mode)
@@ -1103,7 +1106,7 @@ ${st}PORF_THK_ATTR PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
   link.push(`${st}const u16 porf_fnlen[] = { ${linkFuncs.map(f => f.jsLength ?? 0).join(', ') || '0'} };\n`);
   link.push(`${st}const u32 porf_fnname[] = { ${fnNameOff.join(', ') || '0'} };\n`);
   link.push(`const u32 porf_static_end = ${staticEnd}u;\n`);
-  link.push(`const u32 porf_num_strs = ${numStrs}u;\nconst u32 porf_char_strs = ${charStrs}u;\nconst u32 porf_stack_text = ${stackText}u;\n`);
+  link.push(`const u32 porf_num_strs = ${numStrs}u;\nconst u32 porf_num_keys = ${numKeys}u;\nconst u32 porf_char_strs = ${charStrs}u;\nconst u32 porf_stack_text = ${stackText}u;\n`);
   if (split) {
     for (const u of unitOrder) link.push(`const u32 porf_fnbase_${u} = ${fnBase[u]}u;\n`);
   }
@@ -4256,7 +4259,7 @@ static inline void porf_zero(u8* to, size_t n) {
 // builtins hold heap offsets in i32s
 #define PORF_HEAP_LIMIT (PORF_ARENA_RESERVE < (1ull << 31) ? PORF_ARENA_RESERVE : (1ull << 31))
 extern const u32 porf_static_end;
-extern const u32 porf_num_strs, porf_char_strs;
+extern const u32 porf_num_strs, porf_num_keys, porf_char_strs;
 static inline u32 porf_char_str(u32 c) {
   const u32 s = porf_char_strs + c * 8u;
   *(u64*)(MEM + s) = 1u | (u64)c << 32;
@@ -5948,6 +5951,18 @@ ${st}jsval porf_num_to_str(f64 d) {
 
   char buf[32];
   return porf_bstr_of(buf, porf_num_write(buf, d));
+}
+
+// the text of a number that names a property
+${st}jsval porf_num_key(f64 d) {
+  const i32 v = d >= 1024 && d < 65536 ? (i32)d : 0;
+  if (v == 0 || (f64)v != d) return porf_num_to_str(d);
+  const u32 s = porf_num_keys + (u32)(v - 1024) * 12u;
+  if (*(u32*)(MEM + s) == 0) {
+    porf_write_u32(MEM + s + 4, (u32)v);
+    *(u32*)(MEM + s) = porf_digits((u32)v);
+  }
+  return porf_box((f64)s, ${TYPES.bytestring});
 }
 
 ${st}jsval porf_num_to_fixed(f64 d, i32 f) {
