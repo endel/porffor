@@ -7,7 +7,7 @@ const TYPED_ARRAYS = [ 'uint8array', 'int8array', 'uint8clampedarray', 'uint16ar
 const ERRORS = Object.keys(TYPES).filter(x => TYPES[x] >= TYPES.error && TYPES[x] <= TYPES.suppressederror);
 const OBJECTS = { __proto__: null, [TYPES.boolean]: 'booleanobject', [TYPES.number]: 'numberobject', [TYPES.string]: 'stringobject' };
 // objects with own properties, which can hide methods
-const HIDING = new Set([ 'Array', 'RegExp', 'TypedArray', 'Map', 'Set', 'Function', 'Porffor_Generator', 'Porffor_AsyncGenerator' ]);
+const HIDING = new Set([ 'Array', 'RegExp', 'TypedArray', 'Map', 'Set', 'WeakMap', 'WeakSet', 'WeakRef', 'Date', 'Promise', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Function', 'Porffor_Generator', 'Porffor_AsyncGenerator' ]);
 const GOTTEN = new Set([ 'size', 'description', 'byteLength', 'byteOffset', 'buffer', 'detached', 'resizable', 'growable', 'maxByteLength', 'name', 'message', 'constructor', 'source', 'flags', 'global', 'ignoreCase', 'multiline', 'dotAll', 'unicode', 'sticky', 'hasIndices', 'unicodeSets', 'lastIndex', 'disposed' ]);
 const OPS = { __proto__: null, '+': 0, '-': 1, '*': 2, '/': 3, '%': 4, '**': 5, '&': 6, '|': 7, '^': 8, '<<': 9, '>>': 10, '>>>': 11 };
 const ORDER = { __proto__: null, '<': 'porf_lt_js', '>': 'porf_gt_js', '<=': 'porf_le_js', '>=': 'porf_ge_js' };
@@ -234,7 +234,7 @@ export default (Body, Emitter, typeOfAV) => {
     const cases = gets.map(x => [ typesOf(ownerOf(x)), x ]).filter(x => x[0].length);
     return this.em.written(`__Porffor_get_${k}`, `(o: any): any => {
   switch (Porffor.type(o)) {
-${cases.map(([ types, f ]) => `    ${types.map(x => `case ${T(x)}:`).join(' ')} return Porffor.callThis(${f}, o);`).join('\n')}
+${cases.map(([ types, f ]) => `    ${types.map(x => `case ${T(x)}:`).join(' ')} ${this.link.definesKey(k) && HIDING.has(ownerOf(f)) ? 'if (__Porffor_object_hasUnderlying(o) == 0) ' : ''}return Porffor.callThis(${f}, o);${this.link.definesKey(k) ? ' break;' : ''}`).join('\n')}
   }
   return Porffor.get(o, '${k}');
 }`);
