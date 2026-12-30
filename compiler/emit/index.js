@@ -1251,8 +1251,7 @@ export class Body {
     this.line('}');
   }
 
-  receiver(i) {
-    const v = this.val(i.a[0]);
+  receiver(i, v = this.val(i.a[0])) {
     const likely = this.fast ? this.a.likely(v.av, i, /elem/.test(i.op) ? this.av(i.a[1]) : undefined) : v.av;
     if (likely !== v.av && !likely.o.length) {
       this.line(`if (UNLIKELY(!ISSTR(${v.code}))) ${this.exit(i)}`);
@@ -1380,8 +1379,7 @@ export class Body {
     this.line('default: __builtin_unreachable(); }');
   }
 
-  getprop(i, key = i.x) {
-    let o = this.receiver(i);
+  getprop(i, key = i.x, o = this.receiver(i)) {
     if (isBot(o.av)) return;
     if (key === 'length' && buffers(o.av)) {
       if (!this.used.has(i) || this.known(i)) return;
@@ -1594,8 +1592,7 @@ export class Body {
     const k = this.val(x);
     return k.av.o.some(isTyped) ? this.primitive(i, k, 'string') : k;
   }
-  anyelem(i) {
-    const o = this.receiver(i);
+  anyelem(i, o = this.receiver(i)) {
     if (isBot(o.av)) return;
     const k = this.key(i, i.a[1]);
     if (this.appendOf(i)) return this.ropeGet(i, o, k);
@@ -1736,8 +1733,8 @@ export class Body {
     if (v.av.f & U && rep !== 'b' && rep !== 'i32') this.line(`if (${this.isUndefined(v.av, rep, rep === 'f64' ? `BD(${code})` : code)}ELKIND(${els}) & GAPS) ELKIND(${els}) &= ~GAPS;`);
     if (rep === 'ti' && !this.whole(v.av)) this.line(`if (${v.av.f & I ? `!ISI(${code}) && ` : ''}ELKIND(${els}) & INTS) ELKIND(${els}) &= ~INTS;`);
   }
-  anysetelem(i) {
-    const o = this.receiver(i), v = this.val(i.a[2]);
+  anysetelem(i, o = this.receiver(i)) {
+    const v = this.val(i.a[2]);
     if (isBot(o.av)) return;
     const k = this.key(i, i.a[1]), grows = this.appendOf(i);
     if (grows) return this.ropeSet(i, o, grows, k);
@@ -2221,8 +2218,8 @@ export class Body {
       }
       case 'instanceof': return this.instanceOf(i);
       case 'refine': return this.ropeCopy(i) ? undefined : this.assign(i, this.val(i.a[0]));
-      case 'getprop': return this.looks?.has(i) ? this.looked(i, this.looks.get(i), () => this.getprop(i)) : this.getprop(i);
-      case 'setprop': return this.looks?.has(i) ? this.looked(i, this.looks.get(i), v => this.setprop(i, i.x, v)) : this.setprop(i);
+      case 'getprop': return this.looks?.has(i) ? this.looked(i, this.looks.get(i), (v, o) => this.getprop(i, i.x, o)) : this.getprop(i);
+      case 'setprop': return this.looks?.has(i) ? this.looked(i, this.looks.get(i), (v, o) => this.setprop(i, i.x, v, o)) : this.setprop(i);
       case 'getelem': return this.getelem(i);
       case 'setelem': return this.setelem(i);
       case 'object': {
@@ -2268,7 +2265,11 @@ export class Body {
       }
       case 'forinkeys': return this.forInKeys(i);
       case 'forinhas': return this.assign(i, this.forInHas(i));
-      case 'call': case 'callm': return this.call(i);
+      case 'call': case 'callm': {
+        const look = this.looks?.get(i);
+        if (look?.state === 0 && this.av(i.a[0]).o.some(isTyped)) this.notLooked(look.l);
+        return this.call(i);
+      }
       case 'new': return this.construct(i);
       case 'catch': return this.assign(i, { av: this.av(i), rep: 'box', code: 'porf_pack(porf_exception)' });
     }

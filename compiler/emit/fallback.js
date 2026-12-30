@@ -195,10 +195,14 @@ export default (Body, Emitter) => {
   const plain = av => !(av.f & (O | ARGS)) && !av.o.length;
   const indexAt = (b, i) => constOf(b.av(i.a[1])).v;
   const isNumber = av => av instanceof AV && av.f !== 0 && !(av.f & ~(NUM | NZ)) && !av.o.length;
+  // known classes among unknown objects: only these go the usual way
+  const mixed = av => av.o.some(isTyped);
+  // some of what it can be is a list, an object in the general format
+  const loosely = (av, kind) => (av.f & O) !== 0 || av.o.some(x => x.kind === kind && !isTyped(x));
   B.findSpans = function (still) {
     if (this.c.fn.program || this.c.fn.async || this.c.fn.generator || isWrapper(this.c)) return;
     const at = i => { const k = constOf(this.av(i.a[1]))?.v; return Number.isInteger(k) && k >= 0 && k < SPAN ? k : -1; };
-    const listed = i => { const { f, o } = this.av(i.a[0]); return !(f & ARGS) && i.a.every(x => !isBot(this.av(x))) && (f & O || o.length > 0) && !o.some(isTyped) && at(i) !== -1 && !this.c.appends?.get(i) && (i.op === 'setelem' || this.used.has(i) && !this.known(i)); };
+    const listed = i => { const { f, o } = this.av(i.a[0]); return !(f & ARGS) && i.a.every(x => !isBot(this.av(x))) && loosely(this.av(i.a[0]), 'array') && o.every(x => !isTyped(x) || x.kind === 'array' && isBot(x.extra.av)) && at(i) !== -1 && !this.c.appends?.get(i) && (i.op === 'setelem' || this.used.has(i) && !this.known(i)); };
     const leaves = i => this.fast && this.v.checks.has(i);
     // in a version that assumes nothing, what is only stored again or counted with is most likely a number
     const counted = i => this.fast ? leaves(i) : i.uses.some(u => u.op === 'setelem' && u.a[2] === i && this.spans.has(u) || u.op === 'bin' && /^([-/%]|\*\*?)$/.test(u.x));
@@ -283,7 +287,7 @@ export default (Body, Emitter) => {
     const asks = i => {
       if (i.op === 'callm' ? !this.link.definesKey(i.x.key) || i.x.key in Object.prototype : i.op === 'getprop' ? !this.used.has(i) || this.known(i) : i.op !== 'setprop') return false;
       const o = this.av(i.a[0]), k = i.op === 'callm' ? i.x.key : i.x, added = this.c.appends?.get(i), grows = added?.general ? this.appendOf(i) : added;
-      return o instanceof AV && (o.f & O || i.op !== 'callm' && o.o.length > 0) && !o.o.some(isTyped) && typeof k === 'string' && k !== 'length' && k !== '__proto__' && k !== 'constructor' && !isPrivate(k) && !isSymbolName(k) &&
+      return o instanceof AV && (i.op === 'callm' ? o.f & O : loosely(o, 'object')) && !(grows && mixed(o)) && typeof k === 'string' && k !== 'length' && k !== '__proto__' && k !== 'constructor' && !isPrivate(k) && !isSymbolName(k) &&
         String(Number(k)) !== k && hashOf(k) !== null && (!grows || grows.general && !isText(grows.sum.a[1])) && !(i.op === 'setprop' && fn.constructs && rootOf(i.a[0]).op === 'this');
     };
     const all = new Map(), at = new Map();
@@ -386,9 +390,19 @@ export default (Body, Emitter) => {
   B.lookAgain = function (looks) {
     for (const { n } of looks) this.line(`{ const porf_looked now = porf_look_still(le${n}, lo${n}, lk${n}); le${n} = now.e; lv${n} = now.v; }`);
   };
-  B.looked = function (i, { l, state, keep }, usual) {
-    const { n } = l, read = i.op === 'getprop', k = l.keys.indexOf((read ? 'r' : 'w') + i.x), grown = read ? null : this.appendOf(i)?.sum;
-    const v = read ? null : this.hold(grown ? { av: this.av(grown), rep: 'box', code: 'v' + grown.id } : this.val(i.a[1]));
+  B.notLooked = function ({ n }) { this.line(`lo${n} = 0u; le${n} = porf_looks; lv${n} = MEM;`); };
+  B.looked = function (i, look, usual) {
+    const o = this.val(i.a[0]), grown = i.op === 'getprop' ? null : this.appendOf(i)?.sum;
+    const v = i.op === 'getprop' ? null : this.hold(grown ? { av: this.av(grown), rep: 'box', code: 'v' + grown.id } : this.val(i.a[1]));
+    if (!mixed(o.av)) return this.lookedIn(i, look, v, grown, usual);
+    if (look.state === 0) this.notLooked(look.l);
+    this.split(o, o => {
+      usual(v ?? undefined, o);
+      if (this.accessible(o.av, i.x)) this.lookAgain(look.keep);
+    }, o => this.lookedIn(i, look, v, grown, v => usual(v, this.receiver(i, o))));
+  };
+  B.lookedIn = function (i, { l, state, keep }, v, grown, usual) {
+    const { n } = l, read = i.op === 'getprop', k = l.keys.indexOf((read ? 'r' : 'w') + i.x);
     if (state < 2) this.lookUp(l, state === 0 ? i.a[0] : null);
     const at = this.temp('u32', `*(const u16*)(le${n} + ${12 + k * 4})`), type = `lv${n}[*(const u16*)(le${n} + ${14 + k * 4})]`;
     const leave = read && this.fast && this.v.checks.has(i);
@@ -431,8 +445,17 @@ export default (Body, Emitter) => {
   const paired = at => { const l = []; for (const k of at) { const p = l.at(-1); if (p?.length === 1 && p[0] === k - 1) p.push(k); else l.push([ k ]); } return l; };
   const together = l => { while (l.length > 1) l.push(`span_both(${l.shift()}, ${l.shift()})`); return `span_ok(${l[0]})`; };
   B.spanGet = function (i, s) {
-    const at = indexAt(this, i) * 8, vars = this.moreVars ??= new Map(), leave = this.fast && this.v.checks.has(i), counted = s.numbers?.of.has(i);
     this.openSpan(i, s);
+    const v = this.val(i.a[0]);
+    if (!mixed(v.av)) return this.spanRead(i, s, () => this.elementOf(i, null));
+    this.split(v, o => {
+      this.anyelem(i, o);
+      if (this.restored(i)) { this.moreVars.set('w' + i.id, 'u64'); this.line(`w${i.id} = ${this.em.conv(this.val(i), 'box')};`); }
+    }, o => this.spanRead(i, s, () => this.anyelem(i, this.receiver(i, o))));
+  };
+  B.restored = function (i) { return !(this.fast && this.v.checks.has(i)) && i.uses.some(u => u.op === 'setelem' && u.a[2] === i && this.spans.has(u)); };
+  B.spanRead = function (i, s, usual) {
+    const at = indexAt(this, i) * 8, vars = this.moreVars ??= new Map(), leave = this.fast && this.v.checks.has(i), counted = s.numbers?.of.has(i);
     if (s.numbers?.first === i) {
       const l = paired(s.numbers.at), not = `${s.p} == 0 || !${together(l.map((_, n) => 'q' + n))}`;
       this.line(l.map((x, n) => `const span2 q${n} = span_${x.length > 1 ? 'two' : 'one'}(${s.p} + ${x[0] * 8});`).join(' '));
@@ -454,12 +477,12 @@ export default (Body, Emitter) => {
       this.line(`if (UNLIKELY(x == 0 || !ISNUM(x))) ${this.exit(i)}`.replaceAll(/\bx\b/g, x));
       return this.assign(i, { av: NUMBER, rep: 'f64', code: `UD(${x})` });
     }
-    const moved = i.uses.some(u => u.op === 'setelem' && u.a[2] === i && this.spans.has(u)), x = this.temp('u64', counted ? `span_get(${s.p}, ${at})` : `span_any(${s.p}, ${at})`);
+    const moved = this.restored(i), x = this.temp('u64', counted ? `span_get(${s.p}, ${at})` : `span_any(${s.p}, ${at})`);
     if (moved) { vars.set('w' + i.id, 'u64'); this.line(`w${i.id} = ${x};`); }
     this.line(`if (LIKELY(${counted ? s.p : x} != 0)) {`);
     this.assign(i, counted ? { av: NUMBER, rep: 'f64', code: `UD(${x})` } : { av: this.full(i), rep: 'box', code: x });
     this.line('} else {');
-    this.seldom(() => this.elementOf(i, null));
+    this.seldom(usual);
     if (moved) this.line(`w${i.id} = ${this.em.conv(this.val(i), 'box')};`);
     this.shutSpans(i, s);
     this.line('}');
@@ -467,10 +490,16 @@ export default (Body, Emitter) => {
   };
   B.spanSet = function (i, s) {
     this.openSpan(i, s);
-    const group = this.puts?.get(i), l = group ?? [ i ];
+    const group = this.puts?.get(i), l = group ?? [ i ], v = this.val(i.a[0]);
     if (i !== l.at(-1)) return;
+    if (!mixed(v.av)) return this.spanStore(i, s, group, l, x => this.anysetelem(x));
+    // each store's own classes: the same list can be told apart further between them
+    const of = (x, o, typed) => { const av = this.av(x.a[0]); return { ...o, av: withFlags(av, typed ? 0 : -1, av.o.filter(c => isTyped(c) === typed)) }; };
+    this.split(v, o => { for (const x of l) this.anysetelem(x, of(x, o, true)); }, o => this.spanStore(i, s, group, l, x => this.anysetelem(x, this.receiver(x, of(x, o, false)))));
+  };
+  B.spanStore = function (i, s, group, l, usual) {
     // read as a number while this list was open too
-    const moved = v => this.moreVars?.has('w' + v.id), counted = v => moved(v) && this.spans.get(v).numbers?.of.has(v) && s.all.indexOf(v) > s.all.indexOf(s.of[0]);
+    const moved = v => this.moreVars?.has('w' + v.id), counted = v => moved(v) && !mixed(this.av(v.a[0])) && this.spans.get(v).numbers?.of.has(v) && s.all.indexOf(v) > s.all.indexOf(s.of[0]);
     if (group) {
       // of several to one place the last
       const numbers = l.every(x => isNumber(this.av(x.a[2]))), of = new Map(l.map(x => [ indexAt(this, x), x.a[2] ]));
@@ -494,7 +523,7 @@ export default (Body, Emitter) => {
       this.line(known ? `*(u64*)(MEM + ${at}) = ${x};` : `span_put((u32)${this.em.conv(this.val(i.a[0]), 'box')}, ${s.p}, ${at}, ${x});`);
     }
     this.line('} else {');
-    this.seldom(() => { for (const x of l) this.anysetelem(x); });
+    this.seldom(() => { for (const x of l) usual(x); });
     this.shutSpans(i, s);
     this.line('}');
     for (const x of s.run.values()) x.sure = false;
