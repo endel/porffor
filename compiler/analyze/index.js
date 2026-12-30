@@ -1,7 +1,7 @@
 // whole-program type analysis: runs all reachable code on abstract values until nothing changes
 // loose: any code may do anything with it, so it keeps the general format
 import { HObj, HOLE, FLAGS } from './interp.js';
-import build, { TDZ as UNSET, reaching, tries } from './build.js';
+import build, { TDZ as UNSET, reaching, tries, ownReads } from './build.js';
 import * as V from './value.js';
 import { AV, BOT, U, N, T, F, S, I, D, NAN, NZ, ARGS, O, BIG, SYM, TDZ, BOOL, NUM, NIL, ANY, OBJECT, PRIMITIVE, UNDEF, NULL, STRING, BOOLEAN, LENGTH, join, objOf, constAV, constOf, isBot, isPrivate, isSymbolName, symbolName } from './value.js';
 import { PRINTS, nativeCall, generalCall, namingOfAny, SPREADS } from './natives.js';
@@ -267,6 +267,8 @@ export class Analysis {
     this.heldBy = new Map();
     this.names = new Map(); // written to each name of loose objects
     this.accessNames = new Set(); // of accessors defined on unknown objects, null for any
+    this.mingled = false; // see getElem
+    this.unmingled = new Set();
     this.accessUsers = new Map(); // and what depends on there being none
     this.lengths = new Slot('lengths'); // of arrays of the runtime
     this.lengths.av = LENGTH;
@@ -1875,7 +1877,7 @@ export class Analysis {
           this.setProp(c, i, o, k, val(2));
           return;
         }
-        if (i.op === 'getelem') return this.getElem(c, i, this.recv(val(0), i, val(1)), val(1), i.x === 'sure');
+        if (i.op === 'getelem') return this.getElem(c, i, this.recv(val(0), i, val(1)), val(1), i.x === 'sure', c.fn.strict && ownReads(c.ssa).has(i));
         {
           const o = this.recv(val(0), i, val(1)), from = this.sameKey(c, i);
           // text that is appended to only grows in general arrays
@@ -2774,12 +2776,18 @@ export class Analysis {
     for (const o of k.o) r = join(r, this.toPrim(c, i, o, 'string'));
     return r;
   }
-  getElem(c, i, o, k, sure = false) {
+  getElem(c, i, o, k, sure = false, own = false) {
     if (isBot(k) || isBot(o)) return BOT;
+    // turned into text again it can be another, and a setter all objects have can have taken it
+    if (own && (k.f & O || k.o.length || this.sharedAccess() || this.mingles())) own = false;
     k = this.keyOf(c, i, k);
     if (isBot(k)) return BOT;
     this.anySymbol(o, k);
     if (!constOf(k)) for (const x of o.o) if (x.kind !== 'array') this.anyKey(x);
+    if (!this.mingled && o.o.length > 1 && k.f & S && !k.s && new Set(o.o.filter(x => x.kind === 'object' && x.ctor === true && isTyped(x)).map(x => x.proto)).size > 1) {
+      this.mingled = true;
+      for (const n of this.unmingled) this.push(n);
+    }
     let r = BOT;
     if (o.f & O) {
       for (const s of this.keyStrings(k) ?? EMPTY) this.readsGiver(s);
@@ -2814,7 +2822,7 @@ export class Analysis {
       if (x.kind === 'host' && x.type in V.ELEMENTS && !(k.f & ~(NUM | NZ | U)) && !k.o.length) { r = join(r, join(V.ELEMENTS[x.type].av, UNDEF)); continue; }
       if (x.loose && !x.realm && !known(x)) { this.escape(k); this.unknown(); r = join(r, ANY); continue; }
       const numbered = this.indexes(x, k), names = numbered === null && this.keyStrings(k);
-      if (names === null) { this.escape(k); r = join(r, this.anyProp(x, k)); continue; }
+      if (names === null) { this.escape(k); r = join(r, this.anyProp(x, k, own)); continue; }
       // beside names made at run time, general code finds a getter
       if (isTyped(x) && this.namesOf(x, k) === null && [ ...numbered ?? EMPTY, ...this.keyStrings(V.without(k, NUM | NZ)) ?? EMPTY, ...names || EMPTY ].some(s => this.gotten(x, s))) this.expose(x);
       if (numbered) {
@@ -2839,8 +2847,18 @@ export class Analysis {
       if (p.symbols) this.expose(p);
     }
   }
-  anyProp(x, k) {
-    let r = UNDEF;
+  // objects of several classes are read under any name, which gives all their methods: what such an object can hold is
+  // better given away early than followed everywhere
+  mingles() { if (!this.mingled && this.now) this.unmingled.add(this.now); return this.mingled; }
+  // whether every object has an accessor beside __proto__, with which only objects come back as they were stored
+  sharedAccess() {
+    const p = this.clsOf(this.realm.ObjectPrototype);
+    this.asking(p);
+    return !!p.anyAccess || [ ...p.single.props ].some(([ k, q ]) => k !== '__proto__' && (q.get || q.set)) || [ ...p.fields.values() ].some(f => f.accessor && f.name !== '__proto__');
+  }
+  // own: it surely has it itself
+  anyProp(x, k, own = false) {
+    let r = own ? BOT : UNDEF;
     const numbered = k !== null && (k.f & S) !== 0 && V.numberedKey(k);
     const seen = new Set(), visit = p => {
       if (seen.has(p) || r.f & O) return;
@@ -2873,7 +2891,7 @@ export class Analysis {
           r = join(r, isBot(g) ? UNDEF : this.callBack(g, objOf(x, x.single), []));
         }
       }
-      const list = this.protosOf(p);
+      const list = own ? EMPTY : this.protosOf(p);
       if (list === null) r = ANY; else for (const q of list) visit(q);
     };
     visit(x);

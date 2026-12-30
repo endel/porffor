@@ -1501,6 +1501,27 @@ const finish = blocks => {
   return { blocks: order, instrs, ops, edges, makes: undefined, scopes: undefined, looped: undefined, checked: undefined, sees: undefined, calls: undefined, tries: undefined };
 };
 
+// reads under a key an object was just stored to, on a literal nothing else has yet: neither inherited nor missing
+const FRESH = new Set([ 'object', 'array', 'new' ]), PLAIN_USE = new Set([ 'getelem', 'setelem', 'getprop', 'setprop' ]);
+export const ownReads = ssa => {
+  if (ssa.ownReads) return ssa.ownReads;
+  const out = ssa.ownReads = new Set(), { blocks } = ssa;
+  if (!ssa.ops.has('object') || !ssa.ops.has('getelem')) return out;
+  const root = v => { while (v.op === 'refine' || v.op === 'tdz') v = v.a[0]; return v; };
+  const alone = v => v.uses.every(u => u.op === 'ret' || (u.op === 'refine' || u.op === 'tdz' ? alone(u) : PLAIN_USE.has(u.op) && u.a[0] === v && u.a.indexOf(v, 1) === -1 && u.x !== '__proto__'));
+  const stores = ssa.instrs.filter(i => i.op === 'setelem' && root(i.a[0]).op === 'object' && FRESH.has(root(i.a[2]).op) && alone(root(i.a[0])));
+  if (!stores.length) return out;
+  const before = (s, l) => {
+    if (s.b === l.b) return s.b.ins.indexOf(s) < l.b.ins.indexOf(l);
+    if (s.b === blocks[0]) return true;
+    const seen = new Set([ s.b, blocks[0] ]), work = [ blocks[0] ];
+    while (work.length) for (const t of work.pop().succs) if (!seen.has(t)) { if (t === l.b) return false; seen.add(t); work.push(t); }
+    return true;
+  };
+  for (const l of ssa.instrs) if (l.op === 'getelem' && stores.some(s => root(s.a[0]) === root(l.a[0]) && root(s.a[1]) === root(l.a[1]) && before(s, l))) out.add(l);
+  return out;
+};
+
 // enclosing try blocks per instruction, outermost first
 export const tries = ssa => {
   if (ssa.tries) return ssa.tries;
