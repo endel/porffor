@@ -3661,8 +3661,9 @@ export class Analysis {
     const into = new Map(), root = x => { while (into.has(x)) x = into.get(x); return x; };
     // what made them isn't looked at again
     const wrote = (to, from) => { if (from.writers) { to.writers ??= new Set(); for (const w of from.writers) to.writers.add(w); } };
-    // some can have become general or left our hands since they were met
-    for (const l of this.crowds.splice(0)) for (const m of [ l.filter(isTyped), l.filter(x => x.loose && known(x)), l.filter(x => !known(x)) ]) for (const x of m) {
+    // some can have become general, left our hands or gone since they were met
+    const there = new Set(this.classes);
+    for (const l of this.crowds.splice(0).map(l => l.filter(x => there.has(x)))) for (const m of [ l.filter(isTyped), l.filter(x => x.loose && known(x)), l.filter(x => !known(x)) ]) for (const x of m) {
       x.met = 0;
       if (!known(x)) continue;
       const p = root(m[0]), q = root(x);
@@ -3697,6 +3698,8 @@ export class Analysis {
       if (x.extra && !isBot(x.extra.av)) { this.write(y.extra ??= Object.assign(new Slot(y.name + '[?]'), { cls: y }), x.extra.av); wrote(y.extra, x.extra); }
     }
     if (!same.size) return;
+    // met while they were merged
+    this.crowds = this.crowds.map(l => [ ...new Set(l.map(x => same.get(x) ?? x)) ]);
     for (const [ k, x ] of this.byKey) if (same.has(x)) this.byKey.set(k, same.get(x));
     for (const c of new Set(this.clones.values())) {
       if (same.has(c.custom)) { c.dropped = true; for (const n of c.callers) if (!n.c.dropped) this.push(n); }
