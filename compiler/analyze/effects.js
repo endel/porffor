@@ -17,6 +17,8 @@ export const list = (a, i, e, name = 'made') => {
   return objOf(c);
 };
 export const arr = (a, i, depth = 0) => { const c = a.siteCls('array', i.x.node, a.realm.ArrayPrototype, 'made' + (depth || '')); a.loosen(c); return objOf(c); };
+// what a value gives beside its known objects when arrays are taken apart: one from elsewhere can hold anything
+const within = v => v.f & O ? ANY : withFlags(v, -1, []);
 const elements = (a, v) => v.o.reduce((r, x) => join(r, a.read(x.elem)), a.gapOf());
 export const pairs = (a, node, key, value) => {
   const c = a.arrayAt(node, 'entry');
@@ -156,7 +158,7 @@ const ARRAY = {
     if ([ t, ...args ].some(x => a.spreads(x)) || args.some(x => x.f & O) && a.customizes(ANY, 'isConcatSpreadable')) return null;
     let e = elements(a, t);
     for (const x of args) {
-      e = join(e, withFlags(x, -1, x.o.filter(y => y.kind !== 'array')));
+      e = join(join(e, within(x)), withFlags(x, 0, x.o.filter(y => y.kind !== 'array')));
       for (const y of x.o) if (y.kind === 'array') { a.expose(y); e = join(e, a.read(y.elem)); }
     }
     return list(a, i, e);
@@ -166,8 +168,8 @@ const ARRAY = {
   fill: (a, c, i, t, args) => { plain(a, args.slice(1)); stores(a, t, args.slice(0, 1)); return withFlags(t, 0); },
   map: goes((a, i, r) => list(a, i, r)), filter: goes((a, i, r, e) => list(a, i, e)), forEach: goes(() => UNDEF), some: goes(() => BOOLEAN), every: goes(() => BOOLEAN),
   find: goes((a, i, r, e) => e), findLast: goes((a, i, r, e) => e), findIndex: goes(() => INDEX), findLastIndex: goes(() => INDEX),
-  flatMap: goes((a, i, r) => expose(a, r) ?? list(a, i, r.o.reduce((s, x) => join(s, x.kind === 'array' ? a.read(x.elem) : objOf(x)), withFlags(r, -1, [])))),
-  flat: (a, c, i, t, args) => { if (args.length) return null; const e = elements(a, t); expose(a, e); return list(a, i, e.o.reduce((s, x) => join(s, x.kind === 'array' ? a.read(x.elem) : objOf(x)), withFlags(e, -1, []))); },
+  flatMap: goes((a, i, r) => expose(a, r) ?? list(a, i, r.o.reduce((s, x) => join(s, x.kind === 'array' ? a.read(x.elem) : objOf(x)), within(r)))),
+  flat: (a, c, i, t, args) => { if (args.length) return null; const e = elements(a, t); expose(a, e); return list(a, i, e.o.reduce((s, x) => join(s, x.kind === 'array' ? a.read(x.elem) : objOf(x)), within(e))); },
   reduce, reduceRight: reduce,
   sort: (a, c, i, t, args) => { const e = elements(a, t); converts(a, args.length && (args[0].f !== U || args[0].o.length) ? calls(a, args[0], UNDEF, [ e, e ]) : e); return withFlags(t, 0); },
   toSorted: (a, c, i, t, args) => { if (!args.length) return null; const e = elements(a, t); converts(a, calls(a, args[0], UNDEF, [ e, e ])); return list(a, i, e); }

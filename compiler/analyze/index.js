@@ -1639,6 +1639,13 @@ export class Analysis {
           return V.withFlags(v, i.x === 'instanceof' ? O : -1, keep.length === v.o.length ? v.o : keep);
         }
         if (i.a.length > 1 && isBot(val(1))) return BOT;
+        if (i.x.endsWith('isarray')) {
+          const of = val(1), is = of.f || of.o.length !== 1 || of.o[0].native !== 'Array' ? null : this.lookup(of.o[0], 'isArray');
+          if (is && isBot(is)) return BOT;
+          if (!is || is.f || is.o.length !== 1 || is.o[0].native !== 'Array.isArray') return v;
+          return i.x[0] === '!' ? V.withFlags(v, -1, v.o.filter(x => x.kind !== 'array')) : V.withFlags(v, O | ARGS, v.o.filter(x => this.canBeArray(x)));
+        }
+        if (i.x[0] === '?') return this.guarded(c, i, v, i.x.slice(1), i.a[1].x, i.a.length > 2 ? val(2) : null);
         return V.refine(i.x, v, i.a.length > 1 ? val(1) : null);
       }
 
@@ -2136,6 +2143,19 @@ export class Analysis {
     return out;
   }
 
+  // what a value can be after a test of one of its properties
+  guarded(c, i, v, test, key, to) {
+    const can = r => {
+      const k = to && test[0] === '!' ? constOf(r) : null;
+      return !isBot(r) && !(k && k.v === constOf(to).v) && !isBot(V.refine(test, r, to));
+    };
+    const has = x => can(this.lookup(x, key, c, i));
+    // x?.key of these is undefined
+    let f = can(UNDEF) ? v.f : v.f & ~NIL;
+    for (const k of [ S, NUM | NZ, BOOL, BIG, SYM ]) if (f & k && !this.primitiveProto(f & k).some(has)) f &= ~k;
+    const o = v.o.filter(has);
+    return V.withFlags(v, f, o.length === v.o.length ? v.o : o);
+  }
   primitiveProto(f) {
     const out = [];
     if (f & S) out.push(this.clsOf(this.realm.StringPrototype));
@@ -2188,6 +2208,15 @@ export class Analysis {
     if (o.kind === 'native' && (key === 'name' || key === 'length')) { const f = this.field(o, key); this.read(f); if (!f.exists) return key === 'name' ? STRING : V.NUMBER; }
     if (o.bound && !o.leaked && (key === 'name' || key === 'length') && !this.field(o, key).exists) return key === 'name' ? STRING : V.NUMBER;
     return this.find(o, o, key, c, i, recv);
+  }
+  // only what surely isn't an array is false
+  canBeArray(x) {
+    if (x.kind !== 'object' || !known(x) || x.protoSlot) return x.kind !== 'func' && x.kind !== 'native' && x.kind !== 'regexp';
+    for (let p = x.proto; p; p = p.proto) {
+      this.asking(p);
+      if (p === this.clsOf(this.realm.ArrayPrototype) || p.protoSlot || !p.realm && !known(p)) return true;
+    }
+    return false;
   }
   // a prototype in the general form whose property is one thing, or not there: objects with a layout need not look at it
   stays(p, f, r) {

@@ -23,7 +23,7 @@ export class Binding {
     this.sets = null; // null for something not known
     this.at = -1; // where a lexical one is declared
     this.early = false; // may be used before that
-    this.init = this.set = this.type = this.from = undefined;
+    this.init = this.set = this.type = this.from = this.body = undefined; // body: the one function declared
   }
 }
 
@@ -225,7 +225,7 @@ export default (program, { module = false, outside = null, shared = null } = {})
           const b = lexical(id, x.kind === 'let' ? 'let' : 'const', scope);
           if (x.kind === 'const' && id === d.id && x._init === undefined) b.init = d.init;
         }
-      } else if (x.type === 'FunctionDeclaration') { if (!x._var && !isProperty(scope, x.id.name)) scope.declare(x.id.name, 'function'); }
+      } else if (x.type === 'FunctionDeclaration') { if (!x._var && !isProperty(scope, x.id.name)) { const b = scope.declare(x.id.name, 'function'); b.body = b.body === undefined ? x : null; } }
         else if (x.type === 'ClassDeclaration') lexical(x.id, 'class', scope);
     }
   };

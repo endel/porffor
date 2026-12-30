@@ -900,11 +900,11 @@ export default (fn, body, rootScope) => {
     cur = null;
   };
 
-  const refineVar = (node, how, other = null) => {
+  const refineVar = (node, how, other = null, to = null) => {
     const b = node._b;
     if (!b || inEnv(b) || b.inTry) return;
     if (lib && isInt(read(b).t)) return;
-    write(b, emit('refine', other ? [ read(b), other ] : [ read(b) ], how));
+    write(b, emit('refine', [ read(b), other, to ].filter(Boolean), how));
   };
   const narrow = (is, type) => {
     const v = is.of, strip = x => { while (x.op === 'refine') x = x.a[0]; return x; };
@@ -921,8 +921,40 @@ export default (fn, body, rootScope) => {
   const NEG = { '==': '!=', '!=': '==', '===': '!==', '!==': '===', '<': '!<', '>': '!>', '<=': '!<=', '>=': '!>=', 'instanceof': '!instanceof' };
   const FLIP = { '==': '==', '!=': '!=', '===': '===', '!==': '!==', '<': '>', '>': '<', '<=': '>=', '>=': '<=' };
 
+  // a function that only tests what it is given, as that test of a variable: isMesh(x)
+  const asTest = node => {
+    const [ arg ] = node.arguments, b = node.callee.type === 'Identifier' ? node.callee._b : null;
+    // nothing else can change it, as a getter could between two reads
+    if (lib || node.optional || node.arguments.length !== 1 || arg.type !== 'Identifier' || !arg._b || inEnv(arg._b) || arg._b.inTry || !b) return null;
+    const f = b.kind === 'function' && !b.writes ? b.body : b.kind === 'const' && /^(Arrow)?FunctionExpression$/.test(b.init?.type) ? b.init : null;
+    if (!f || f.async || f.generator || f.params.length !== 1 || f.params[0].type !== 'Identifier') return null;
+    const e = f.body.type !== 'BlockStatement' ? f.body : f.body.body.length === 1 && f.body.body[0].type === 'ReturnStatement' ? f.body.body[0].argument : null, p = f._f?.params[0];
+    if (!e || !p || p.writes) return null;
+    let size = 0;
+    const copy = x => {
+      if (size++ > 80) return null;
+      const own = x.type === 'Identifier' && x._b === p;
+      if (own) return arg;
+      if (x.type === 'Literal' && !x.regex || x.type === 'Identifier' && x.name === 'undefined' && !x._b) return x;
+      const parts = { MemberExpression: [ 'object' ], ChainExpression: [ 'expression' ], UnaryExpression: [ 'argument' ], LogicalExpression: [ 'left', 'right' ], BinaryExpression: [ 'left', 'right' ] }[x.type];
+      if (!parts || x.computed || x.type === 'UnaryExpression' && x.operator !== '!' && x.operator !== 'typeof' || x.type === 'BinaryExpression' && !/^[=!]==?$/.test(x.operator)) return null;
+      if (x.type === 'MemberExpression' && (x.object._b !== p || x.property.type !== 'Identifier')) return null;
+      const r = { ...x, _site: undefined };
+      for (const k of parts) if (!(r[k] = copy(x[k]))) return null;
+      return r;
+    };
+    return copy(e);
+  };
+
+  const asksArray = ({ type, optional, callee, arguments: args }) => type === 'CallExpression' && !optional && args.length === 1 && args[0].type === 'Identifier' &&
+    callee.type === 'MemberExpression' && !callee.optional && !callee.computed && callee.property.name === 'isArray' && callee.object.type === 'Identifier' && callee.object.name === 'Array' && !callee.object._b;
   // branches on a condition, telling each side what it now knows
   const cond = (node, T, F) => {
+    if (node.type === 'CallExpression') {
+      const test = asTest(node);
+      // it still has to be there
+      if (test) { expr(node.callee); return cond(test, T, F); }
+    }
     if (node.type === 'UnaryExpression' && node.operator === '!') return cond(node.argument, F, T);
     if (node.type === 'LogicalExpression' && node.operator !== '??') {
       const mid = block();
@@ -957,8 +989,10 @@ export default (fn, body, rootScope) => {
       const lv = operandVar(node.left), rv = operandVar(node.right);
       const ty = node.left.type === 'UnaryExpression' && node.left.operator === 'typeof' ? [ node.left.argument, r ] :
         node.right.type === 'UnaryExpression' && node.right.operator === 'typeof' ? [ node.right.argument, l ] : null;
+      const on = /^[!=]==?$/.test(op) && (nullish(node.right) || op.length === 3 && node.right.type === 'Literal' && /^(boolean|number|string)$/.test(typeof node.right.value)) ? tests(node.left) : null;
       for (const [ side, neg ] of [ [ t, false ], [ f, true ] ]) {
         start(side);
+          if (on) refineVar(on.object, '?' + (neg ? NEG[op] : op), constant(on.property.name), r);
         if (ty && op[1] === '=') {
           if (ty[0].type === 'Identifier') refineVar(ty[0], (op[0] === '=') !== neg ? 'typeof' : '!typeof', ty[1]);
         } else {
@@ -971,12 +1005,26 @@ export default (fn, body, rootScope) => {
     }
     const v = expr(node);
     branch(v, t, f);
-    const vv = operandVar(node);
+    const vv = operandVar(node), on = tests(node), listed = !lib && v.op === 'callm' && asksArray(node) ? node.arguments[0] : null;
     for (const [ side, how ] of [ [ t, 'truthy' ], [ f, 'falsy' ] ]) {
       start(side);
       if (vv && read1(vv, v)) refineVar(vv, how);
+      if (on) refineVar(on.object, '?' + how, constant(on.property.name));
+      if (listed) refineVar(listed, how === 'truthy' ? 'isarray' : '!isarray', v.a[0]);
       jump(side === t ? T : F);
     }
+  };
+  const nullish = node => node.type === 'Literal' && node.value === null && !node.regex && !node.bigint || node.type === 'Identifier' && node.name === 'undefined' && !node._b;
+  // a property of a variable: which objects have it tells what the variable can be
+  const tests = node => {
+    if (node.type === 'Identifier') {
+      // const x = v.x, of a v that stays what it is
+      const b = node._b, of = b?.kind === 'const' && !b.writes ? b.init : null, m = of?.type === 'ChainExpression' ? of.expression : of;
+      if (m?.type !== 'MemberExpression' || m.object.type !== 'Identifier' || !m.object._b || m.object._b.writes) return null;
+      node = m;
+    }
+    if (node.type === 'ChainExpression') node = node.expression;
+    return !lib && node.type === 'MemberExpression' && !node.computed && node.object.type === 'Identifier' && node.property.type === 'Identifier' && node.property.name !== 'length' ? node : null;
   };
   const read1 = (node, v) => {
     const b = node._b;
