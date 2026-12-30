@@ -1867,11 +1867,12 @@ export class Body {
       return em.conv(args[p.n] ?? em.constV(undefined), p.rep, p.slot?.av ?? null);
     });
     const code = `${sig.call}(${list.map((x, n) => sig.params[n].jsval ? unpacked(x, sig.params[n].slot?.av) : x).join(', ')})`;
-    if (sig.ret) { done({ av: t.ret.av, rep: sig.ret, code: sig.wide ? `${packer(t.ret.av)}(${code})` : code, effect: true }); return; }
+    const { out } = t;
+    if (sig.ret) { done({ av: out, rep: sig.ret, code: sig.wide ? `${packer(out)}(${code})` : code, effect: true }); return; }
     this.line(code + ';');
-    if (isBot(t.ret.av)) { this.line('__builtin_unreachable();'); return; }
-    const rep = valueRep(t.ret.av);
-    done({ av: t.ret.av, rep, code: em.literal(t.ret.av, rep) });
+    if (isBot(out)) { this.line('__builtin_unreachable();'); return; }
+    const rep = valueRep(out);
+    done({ av: out, rep, code: em.literal(out, rep) });
   }
   callValue(i, f, thisv, args, done, opts = {}) {
     if (this.a.callsAny(f.av)) return this.callAny(i, f, thisv, args, done, opts);

@@ -309,7 +309,8 @@ export const namingOfAny = (a, key, recv, args) => {
 const LENGTHS = /\.prototype\.(push|unshift|\w*[iI]ndex(Of)?|search)$/;
 // these ignore their receiver
 const STATIC = /^(Object|Reflect|JSON|Math|Number|String|Symbol)\.\w+$/;
-export const generalCall = (a, c, i, name, thisv, args, isNew) => {
+export const generalCall = (...list) => { const r = callGeneral(...list), [ a ] = list; if (r.o.length) a.fore = join(a.fore, V.withFlags(r, 0)); return r; };
+const callGeneral = (a, c, i, name, thisv, args, isNew) => {
   moved(a, name, thisv);
   // classes extending these make their own
   if (!isNew && /^(\w*Array\.(from|of)|Promise\.\w+)$/.test(name) && thisv.o.some(x => x.kind === 'func')) { a.callUnknown([ thisv, ...args ]); return OBJECT; }
@@ -357,7 +358,9 @@ const turned = (a, c, i, name, thisv, args) => args.map((x, k) => {
   try { return typed.reduce((r, o) => join(r, a.toPrim(c, i, o, hint)), V.withFlags(x, -1, x.o.filter(o => !V.isTyped(o)))); }
   finally { if (node) node.general = was || node.general; }
 });
-export const nativeCall = (a, c, i, name, thisv, args, isNew) => {
+// objects these give are none a caller gets back
+export const nativeCall = (...list) => { const r = callNative(...list), [ a ] = list; if (r.o.length) a.fore = join(a.fore, V.withFlags(r, 0)); return r; };
+const callNative = (a, c, i, name, thisv, args, isNew) => {
   moved(a, name, thisv);
   // once general it stays so
   const node = a.now, general = () => generalCall(a, c, i, name, thisv, isNew ? args : turned(a, c, i, name, thisv, args), isNew);

@@ -107,7 +107,7 @@ const specialize = (a, c) => {
   if (c.fn.unit === 'temporal') return null;
   if (c.ssa.instrs.length > (repeated(c) ? 3 * LARGE : LARGE) && !inLoop(c.ssa).size) return null;
   const f = new Clone(c.id, c.cls, c.fn, c.ssa);
-  f.thisv = c.thisv; f.args = c.args; f.argc = c.argc; f.ret = c.ret; f.env = c.env; f.custom = c.custom;
+  f.thisv = c.thisv; f.args = c.args; f.argc = c.argc; f.ret = c.ret; f.same = c.same; f.mine = c.mine; f.own = c.own; f.passes = c.passes; f.env = c.env; f.custom = c.custom;
   f.mem = c.mem; f.sloppy = c.sloppy; f.wraps = c.wraps; f.nz = c.nz; f.self = c.self; f.newt = c.newt;
   f.rest = c.rest; f.all = c.all; f.argcs = c.argcs; f.generic = c.generic; f.merged = c.merged; f.within = c.within;
   for (const n of c.nodes) if (n?.general) f.nodes[n.i.id] = { c: f, i: n.i, queued: false, general: true, last: null };

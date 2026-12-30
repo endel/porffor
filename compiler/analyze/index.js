@@ -131,6 +131,10 @@ const takers = ({ quasis }) => {
 // functions and macros of porth
 const READS_NUMBER = /^(NUM|PG_H|PG_SIZE|pw_flat|pw_flag)$/, READS_BYTES = /^(pw_cstr|pw_whole|PW_(VIEW|LENGTH|ARRAYBUFFER|DATA)|PG_DATA)$/;
 export const COPIES = new Set([ 'refine', 'toprim', 'tdz' ]);
+// functions that can return what their caller gave them, unknown callers learn of nothing new by that
+const givesBack = fn => fn.strict && !fn.async && !fn.generator && fn.kind !== 'constructor' && fn.kind !== 'derived';
+const holds = (c, i, x) => { const v = c.vals[i.id]; return v instanceof AV && v.o.includes(x); };
+const NOBODY = new Set();
 const numeric = x => x.op === 'const' ? typeof x.x === 'number' : x.op === 'bin' && /^([-*/%&|^]|\*\*|<<|>>>?)$/.test(x.x);
 export const addsTo = i => {
   if (i.adds !== undefined) return i.adds;
@@ -179,6 +183,9 @@ export class Clone {
     this.args = [];
     this.argc = null;
     this.ret = new Slot('ret');
+    this.same = null; // objects given back to who gave them, see givesBack
+    this.mine = this.own = BOT; // where one slot has both: these and the others
+    this.passes = NOBODY; // which of this and the parameters they are
     this.thrown = new Slot('thrown');
     this.caught = null; // what its try blocks throw
     this.callers = new Set(); // instructions that can call it
@@ -193,9 +200,11 @@ export class Clone {
     this.mem = new Map(); // binding -> slot, for variables kept in memory
     // all are set here so objects have one shape
     this.sees = null; // see signedZeros
-    this.nz = this.fast = this.sig = this.custom = this.generic = this.slowFunc = this.sums = this.restCls = this.appends = this.wraps = this.general = this.checks = undefined;
+    this.nz = this.fast = this.sig = this.custom = this.generic = this.slowFunc = this.sums = this.restCls = this.appends = this.wraps = this.general = this.dense = this.checks = undefined;
     this.open = this.awake = this.all = this.sloppy = this.argcs = this.large = false;
   }
+  // all it can return
+  get out() { return this.same === null ? this.ret.av : join(this.ret.av, this.same.av); }
 }
 
 const LIBRARY = new Set([ 'cast', 'rawbin', 'rawlen', 'setrawlen', 'rawelem', 'anyelem', 'setrawelem', 'rawdyn', 'libget', 'libset', 'libcall', 'intrinsic', 'flag' ]);
@@ -277,6 +286,9 @@ export class Analysis {
     this.loosening = false;
     this.ownLibrary = false;
     this.loosenings = 0; // how often a class became one of the general form
+    // of the call looked at, see gaveBack
+    this.back = this.fore = BOT;
+    this.passed = new Set();
     this.exposed = [];
     this.slots = []; // once it is done, see release
     this.crowds = []; // objects to make one kind of
@@ -577,7 +589,7 @@ export class Analysis {
       if (of) this.expose(of);
       if (c.kind === 'func') {
         const g = this.cloneFor(c, ANY, 0, null, true);
-        for (const s of [ ...g.args, g.rest, g.thisv, g.newt, g.ret ]) if (s) this.exposeSlot(s);
+        for (const s of [ ...g.args, g.rest, g.thisv, g.newt, g.ret, g.same ]) if (s) this.exposeSlot(s);
       }
     }
     this.exposing = false;
@@ -1141,7 +1153,7 @@ export class Analysis {
   }
   argsObject(fn) {
     fn.argsObject = true;
-    for (const c of this.perFn.get(fn)?.list ?? []) for (const r of c.ret.readers) this.push(r);
+    for (const c of this.perFn.get(fn)?.list ?? []) for (const s of [ c.ret, c.same ]) for (const r of s?.readers ?? EMPTY) this.push(r);
   }
   make(key, cls, ssa, custom, argc, generic, given = false) {
     const { fn } = cls, c = this.newClone(key, cls, fn, ssa);
@@ -1307,7 +1319,10 @@ export class Analysis {
       this.now = n;
       c.suspects = null;
       const old = c.vals[i.id];
+      const call = i.op === 'callm' || i.op === 'call';
+      if (call) { this.back = this.fore = BOT; this.passed.clear(); }
       let av = i.op === 'const' ? this.constant(i) : this.eval(c, i);
+      if (call && this.passed.size && !this.frozen) this.gaveBack(c);
       if (av === undefined || av === null) continue;
       if (this.assume && av instanceof AV) av = this.assume(c, i, av);
       if (!(av instanceof AV)) {
@@ -1339,6 +1354,7 @@ export class Analysis {
       this.run();
       const n = this.loosenings;
       this.checkLayouts();
+      this.checkGiven();
       if (!this.work.length && n === this.loosenings) return;
     }
   }
@@ -1496,7 +1512,27 @@ export class Analysis {
         for (const s of i.b.succs) this.edge(c, i.b, s);
         return;
       case 'trypop': return;
-      case 'ret': this.write(c.ret, val(0)); return;
+      case 'ret': {
+        const v = val(0);
+        if (!v.o.length || !givesBack(c.fn)) { this.write(c.ret, v); return; }
+        const back = v.o.filter(x => this.isGiven(c, i.a[0], x, new Set())), other = v.o.filter(x => !back.includes(x)), from = new Set(c.passes);
+        if (back.length) this.rootsOf(c, i.a[0], from, new Set());
+        let more = from.size > c.passes.size;
+        if (more) c.passes = from;
+        if (c.generic) {
+          if (back.length) {
+            if (c.same === null) { c.same = new Slot('same'); more = true; if (c.cls.loose) this.exposeSlot(c.same); }
+            this.write(c.same, V.withFlags(v, 0, back));
+          }
+          this.write(c.ret, V.withFlags(v, -1, other));
+        } else {
+          const p = join(c.mine, V.withFlags(v, 0, back)), q = join(c.own, V.withFlags(v, 0, other));
+          if (p !== c.mine || q !== c.own) { c.mine = p; c.own = q; more = true; }
+          this.write(c.ret, v);
+        }
+        if (more) for (const s of [ c.ret, c.same ]) for (const r of s?.readers ?? EMPTY) this.push(r);
+        return;
+      }
       case 'throw':
         // printed when nobody catches it
         for (const x of val(0).o) if (isTyped(x)) {
@@ -3240,6 +3276,54 @@ export class Analysis {
       return x.bound ? join(r, this.callBound(x, args)) : r;
     }, this.callKnown(own, thisv, args));
   }
+  // whether what a value has of a class is what the caller gave
+  isGiven(c, i, x, seen) {
+    if (seen.has(i)) return true;
+    seen.add(i);
+    switch (i.op) {
+      case 'this': case 'param': return true;
+      case 'refine': case 'tdz': return this.isGiven(c, i.a[0], x, seen);
+      case 'phi': return i.a.every(y => !holds(c, y, x) || this.isGiven(c, y, x, seen));
+      case 'call': case 'callm': {
+        const n = c.nodes[i.id], from = i.op === 'callm' ? 0 : 1;
+        return !!n?.back && n.back.o.includes(x) && !n.fore.o.includes(x) && [ ...n.passed ].every(k => { const y = i.a[k === 'this' ? from : from + 1 + k]; return !y || !holds(c, y, x) || this.isGiven(c, y, x, seen); });
+      }
+    }
+    return false;
+  }
+  // what a value had from the caller can come to it by another way too, which leaves it as it was
+  checkGiven() {
+    for (const c of new Set(this.clones.values())) {
+      const had = c.generic ? c.same?.av : c.mine, own = c.generic ? c.ret.av : c.own;
+      if (had?.o.length) for (const i of this.returnsOf(c))
+        if (c.reach[i.b.id] && c.vals[i.a[0].id].o.some(x => !x.leaked && had.o.includes(x) && !own.o.includes(x) && !this.isGiven(c, i.a[0], x, new Set()))) this.push(this.node(c, i));
+    }
+  }
+  returnsOf(c) { return c.rets ??= c.ssa.instrs.filter(x => x.op === 'ret'); }
+  rootsOf(c, i, out, seen) {
+    if (seen.has(i)) return;
+    seen.add(i);
+    switch (i.op) {
+      case 'this': out.add('this'); break;
+      case 'param': out.add(+i.x); break;
+      case 'refine': case 'tdz': this.rootsOf(c, i.a[0], out, seen); break;
+      case 'phi': for (const y of i.a) this.rootsOf(c, y, out, seen); break;
+      case 'call': case 'callm': {
+        const from = i.op === 'callm' ? 0 : 1;
+        for (const k of c.nodes[i.id]?.passed ?? EMPTY) { const y = i.a[k === 'this' ? from : from + 1 + k]; if (y) this.rootsOf(c, y, out, seen); }
+      }
+    }
+  }
+  // notes what a call gave back
+  gaveBack(c) {
+    const n = this.now, back = join(n.back ?? BOT, this.back), fore = join(n.fore ?? BOT, this.fore), old = n.passed?.size ?? 0;
+    n.passed ??= new Set();
+    for (const x of this.passed) n.passed.add(x);
+    if (back === n.back && fore === n.fore && n.passed.size === old) return;
+    n.back = back;
+    n.fore = fore;
+    if (!isBot(back)) for (const x of this.returnsOf(c)) this.push(this.node(c, x));
+  }
   callBound(x, args) {
     this.asking(x);
     // one that binds itself again calls the same
@@ -3247,6 +3331,7 @@ export class Analysis {
     x.calling = true;
     try {
       const r = this.callBack(this.read(x.bound.f), this.read(x.bound.self), [ ...x.bound.args.map(s => this.read(s)), ...args ]);
+      this.fore = join(this.fore, V.withFlags(r, 0));
       return r;
     }
     finally { x.calling = false; }
@@ -3259,7 +3344,7 @@ export class Analysis {
       if (y.kind === 'object' || y.kind === 'array' || y.kind === 'regexp' || y.kind === 'error') { this.throws('TypeError'); continue; }
       // only what has this method gets here
       const on = recv.o.length > 1 ? V.withFlags(recv, y.kind === 'native' ? 0 : recv.f, recv.o.filter(x => (m => m.o.includes(y) || m.f & O)(this.lookup(x, key)))) : recv;
-      r = join(r, y.kind === 'func' || y.bound && !y.leaked ? this.callBack(objOf(y), on, args) : y.kind === 'native' && y.native !== '*' ? generalCall(this, c, i, y.native, on, args, false) : this.callUnknown([ on, objOf(y), ...args ]));
+      r = join(r, y.kind === 'func' || y.bound && !y.leaked ? this.callBack(objOf(y), on, args) : y.kind === 'native' && y.native !== '*' ? this.foreign(generalCall(this, c, i, y.native, on, args, false)) : this.callUnknown([ on, objOf(y), ...args ]));
     }
     return r;
   }
@@ -3472,7 +3557,13 @@ export class Analysis {
   result(t) {
     const { fn } = t;
     if (fn.generator) return fn.async ? OBJECT : objOf(this.generated(t));
-    if (!fn.async) return this.read(t.ret);
+    if (!fn.async) {
+      const r = this.read(t.ret), same = t.same === null ? BOT : this.read(t.same);
+      this.back = join(this.back, t.generic ? same : t.mine);
+      this.fore = join(this.fore, t.generic ? V.withFlags(r, 0) : givesBack(fn) ? t.own : V.withFlags(r, 0));
+      if (t.passes.size) for (const x of t.passes) this.passed.add(x);
+      return join(r, same);
+    }
     const p = this.keyed('host promise ' + t.id, () => {
       const p = this.newCls('host', this.clsOf(this.realm.PromisePrototype), 'Promise');
       p.type = 'Promise';
@@ -3488,13 +3579,21 @@ export class Analysis {
     args = taken(name, args);
     if (/^(RegExp|JSON\.parse|BigInt|String\.prototype\.(match|matchAll|search))$/.test(name)) this.throws('SyntaxError');
       else if (/^(en|de)codeURI/.test(name)) this.throws('URIError');
-    if (name === 'Function.prototype.call') return this.invoke(c, i, thisv, args[0] ?? UNDEF, args.slice(1), lits?.slice(1));
-    if (name === 'Function.prototype.apply') {
-      return this.appliedTo(c, i, thisv, args[0] ?? UNDEF, args[1] ?? UNDEF);
+    if (name === 'Function.prototype.call') {
+      // what it gives back is one further on here
+      const { passed } = this;
+      this.passed = new Set();
+      const r = this.invoke(c, i, thisv, args[0] ?? UNDEF, args.slice(1), lits?.slice(1));
+      for (const k of this.passed) passed.add(k === 'this' ? 0 : k + 1);
+      this.passed = passed;
+      return r;
     }
+    if (name === 'Function.prototype.apply') return this.foreign(this.appliedTo(c, i, thisv, args[0] ?? UNDEF, args[1] ?? UNDEF));
     const own = this.library(c, i, name, thisv, args, isNew);
-    return own ? this.invoke(c, i, objOf(own), thisv, args, lits) : nativeCall(this, c, i, name, thisv, args, isNew);
+    return own ? this.invoke(c, i, objOf(own), thisv, args, lits) : this.foreign(nativeCall(this, c, i, name, thisv, args, isNew));
   }
+  // of a function that calls others with what it has: none of it is what the instruction was given
+  foreign(r) { this.fore = join(this.fore, V.withFlags(r, 0)); return r; }
   // a builtin written out for one call, null when left to the runtime
   library(c, i, name, thisv, args, isNew = false) {
     if (!c.fn || !i || isNew !== COLLECTIONS.has(name)) return null;
