@@ -3352,13 +3352,14 @@ static u32 porf_gc_weakmap_hash(f64 key) {
   return hash;
 }
 
-static void porf_gc_weakmap_insert_bucket(i32 buckets, u32 capacity, f64 key, u32 index) {
+static void porf_gc_weakmap_insert_bucket(i32 buckets, u32 capacity, f64 key, u32 tag, u32 index) {
   if (buckets == 0 || capacity == 0) return;
   u32 slot = porf_gc_weakmap_hash(key) & (capacity - 1u);
   while (1) {
-    const i32 bucket_ptr = buckets + (i32)(slot * 4u);
-    if (*(u32*)(MEM + bucket_ptr) == 0u) {
-      *(u32*)(MEM + bucket_ptr) = index + 1u;
+    u32* const bucket = (u32*)(MEM + buckets + (i32)(slot * 8u));
+    if (bucket[0] == 0u) {
+      bucket[0] = index + 1u;
+      bucket[1] = tag;
       return;
     }
     slot = (slot + 1u) & (capacity - 1u);
@@ -3444,14 +3445,14 @@ static void porf_gc_sweep_weakmaps(void) {
     const u32 len = vals == 0 || keys_len < vals_len ? keys_len : vals_len;
     // a minor gc only tombstones dead young keys: keys never move, and lookups skip a bucket whose key is a tombstone
     const int rebuild = !porf_gc_minor_mode && buckets != 0 && capacity != 0;
-    if (rebuild) memset(MEM + buckets, 0, (size_t)capacity * 4u);
+    if (rebuild) memset(MEM + buckets, 0, (size_t)capacity * 8u);
     for (u32 i = porf_gc_weakmap_from(body, len); i < len; i++) {
       const i32 key_ptr = keys_entries + (i32)((u64)i << 3);
       const jsbits key_bits = *(jsbits*)(MEM + key_ptr);
       if (key_bits == 0xffffffffffffffffull) continue;
       const jsval key = porf_unpack(key_bits);
       if (porf_gc_weak_alive(key)) {
-        if (rebuild) porf_gc_weakmap_insert_bucket(buckets, capacity, key.val, i);
+        if (rebuild) porf_gc_weakmap_insert_bucket(buckets, capacity, key.val, (u32)key_bits, i);
         continue;
       }
       *(jsbits*)(MEM + key_ptr) = 0xffffffffffffffffull;
@@ -5129,14 +5130,35 @@ ${st}i32 porf_hash_scan(u32 table, jsval key) {
   }
   return -1;
 }
+// an object, a symbol or a boolean is where its bits are: the place of its entry, -1 without one
+static inline int porf_hash_plain(jsval key) { return (key.type | 128) != ${TYPES.bytestring} && key.type != ${TYPES.number} && key.type != ${TYPES.bigint}; }
+typedef struct { i32 at; u32 tag; } porf_bucket;
+static PORF_ALWAYS_INLINE i32 porf_hash_id(u32 table, jsval key) {
+  const jsbits* keys = (const jsbits*)(MEM + PORF_ARR_ENT(*(u32*)(MEM + table)));
+  const porf_bucket* buckets = (const porf_bucket*)(MEM + *(u32*)(MEM + table + 8));
+  const u32 mask = *(u32*)(MEM + table + 12) - 1u, p = porf_jv_ptr(key) >> 3;
+  const jsbits bits = porf_arr_pack(key);
+  u32 h = (p ^ (p >> 16)) * 0x7feb352du;
+  h ^= h >> 15;
+  // which of the first two it is would be guessed wrong too often for a jump
+  const porf_bucket a = buckets[h & mask], b = buckets[(h + 1u) & mask];
+  const i32 near = a.tag == (u32)bits ? a.at : b.at;
+  if (__builtin_expect(((a.tag == (u32)bits) | (b.tag == (u32)bits)) && near > 0 && keys[near - 1] == bits, 1)) return near - 1;
+  if (a.at == 0 || b.at == 0) return -1;
+  for (u32 slot = h & mask;; slot = (slot + 1) & mask) {
+    const i32 entry = buckets[slot].at;
+    if (entry == 0) return -1;
+    if (entry > 0 && keys[entry - 1] == bits) return entry - 1;
+  }
+}
 ${st}i32 porf_hash_find(u32 table, jsval key, u32 hash) {
   const jsbits* keys = (const jsbits*)(MEM + PORF_ARR_ENT(*(u32*)(MEM + table)));
-  const i32* buckets = (const i32*)(MEM + *(u32*)(MEM + table + 8));
+  const porf_bucket* buckets = (const porf_bucket*)(MEM + *(u32*)(MEM + table + 8));
   const u32 mask = *(u32*)(MEM + table + 12) - 1u;
   const int deep = porf_hash_deep(key);
   const jsbits bits = porf_arr_pack(key);
   for (u32 slot = hash & mask;; slot = (slot + 1) & mask) {
-    const i32 entry = buckets[slot];
+    const i32 entry = buckets[slot].at;
     if (entry == 0) return -1;
     if (entry == -1) continue;
     const jsbits at = keys[entry - 1];
