@@ -4777,6 +4777,7 @@ ${iterClose ? `static void porf_iter_unwind(void);
 ${toStr ? `PORF_CC jsval ${toStr}(jsval);
 ` : ''}\
 ${st}u64 (PORF_CC *porf_typed_text)(u64) = NULL;
+${st}u64 (PORF_CC *porf_typed_copy)(u64) = NULL;
 ${fatal ? `PORF_CC jsval ${fatal}(jsval);
 ` : ''}\
 // an array in itself is empty there

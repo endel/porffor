@@ -236,6 +236,8 @@ export class Analysis {
     this.wildOn = new Set(); // objects those can be on
     this.programSize = 0;
     this.converted = new Set(); // classes made primitives
+    this.printing = new Set(); // classes console.log prints
+    this.printers = new Set(); // and the calls that do
     this.cloned = 0; // instructions in all clones
     this.perFn = new Map();
     V.hooks.lost = list => { if (!this.frozen) for (const c of list) this.loosen(c); };

@@ -358,16 +358,31 @@ export const PRINTS = /^console\.(log|error|warn|info|debug)$/;
 const KEYS = /^Object\.(hasOwn|prototype\.(hasOwnProperty|propertyIsEnumerable))$/;
 const modelled = (a, c, i, name, thisv, args, isNew) => {
   if (PRINTS.test(name)) {
+    // the constructor's name is printed, by the runtime for the ones without a layout
+    const named = (y, general, depth = 0) => {
+      for (const p of a.protosOf(y) ?? []) if (!p.realm && depth < 64) {
+        const k = a.read(a.field(p, 'constructor'));
+        if (general) for (const f of k.o) if (f.kind === 'func') a.expose(f);
+        if (general || !k.o.length) named(p, general, depth + 1);
+      }
+    };
+    if (a.now) a.printers.add(a.now);
     const seen = new Set(), look = v => {
       for (const y of v.o) if (!y.realm && !seen.has(y)) {
         seen.add(y);
-        if (!V.isTyped(y)) { a.open(y); continue; }
+        a.printing.add(y);
+        if (y.kind === 'host' && !y.leaked) for (const s of [ y.held, y.kept ]) if (s) look(a.read(s));
+        if (y.leaked || !V.isTyped(y) && y.kind !== 'object' && y.kind !== 'array') { a.open(y); continue; }
         if (y.match) y.asked = true;
-        if (y.accessors) { a.loosen(y); continue; }
+        if (y.accessors) a.expose(y);
+        if (y.kind === 'object') named(y, !V.isTyped(y));
         if (a.now && !a.frozen) (y.enumerated ??= new Set()).add(a.now);
         a.ownFields(y);
         for (const f of y.fields.values()) look(a.read(f));
         for (const s of [ y.elem, y.extra ]) if (s) look(a.read(s));
+        // the copy that is printed has no names given at runtime or to a list, nor can it tell what is inherited or undefined from what isn't there
+        const inherits = name => { const v = y.proto ? a.find(y, y.proto, name) : UNDEF; return v.f !== U || v.o.length > 0; };
+        if (V.isTyped(y) && (y.extra && !V.isBot(y.extra.av) || [ ...y.fields.values() ].some(f => f.exists && !V.isPrivate(f.name) && (y.kind === 'array' ? !y.match : f.absent && (f.av.f & U || inherits(f.name)))))) a.expose(y);
       }
     };
     args.forEach(look);

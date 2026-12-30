@@ -8,7 +8,8 @@ import { single } from '../library/annotations.js';
 import { cnum, KIND, FUNC_B, ARRAY_B, unpacked, packer } from './index.js';
 import { libraryName } from '../library/names.js';
 import ops, { ident, literal, memberAt } from './ops.js';
-import general from './general.js';
+import general, { hashOf } from './general.js';
+import { PRINTS, regexOf } from '../analyze/natives.js';
 
 const IDENT = /^[A-Za-z_$][\w$]*$/;
 const slotOf = at => +/^M\(Raw8, IMG \+ (\d+), 0\)$/.exec(at)[1];
@@ -291,6 +292,7 @@ export default (Body, Emitter) => {
       if (native && f.av.o.length === 1) {
         const to = thisv?.av, push = native.native === 'Array.prototype.push';
         if (/^(Math\.(max|min)|String\.fromCharCode)$/.test(native.native) || push && to && !(to.f & ~NIL) && to.o.length && to.o.every(x => x.kind === 'array' && isTyped(x))) return this.nativeList(native.native, thisv, list, done);
+        if (PRINTS.test(native.native) && list.av.o.length) return this.finishCall(i, callOf(value(), this.spreadOf(this.copied(list)), this.operand(thisv ?? this.em.constV(undefined))), done);
         return this.finishCall(i, callOf(value(), this.spreadOf(list), this.operand(thisv ?? this.em.constV(undefined))), done);
       }
       return this.callValue(i, f, thisv ?? this.em.constV(undefined), [], done, { ...opts, list });
@@ -765,7 +767,7 @@ export default (Body, Emitter) => {
       for (const c of layout.types) if (c.printed) {
         b.line(`case ${c.cid}: {`);
         if (c.kind === 'func') { b.line(`return ${FUNC_B} | \x01R${this.stand(c.fn).index}\x01; }`); continue; }
-        const made = b.gen(c.kind === 'array' ? { type: 'ArrayExpression', elements: [] } : c.kind === 'regexp' ? { type: 'NewExpression', callee: ident('RegExp'), arguments: [ literal(c.source), literal(c.flags) ] } : { type: 'ObjectExpression', properties: [] });
+        const made = b.gen(c.kind === 'array' ? { type: 'ArrayExpression', elements: [] } : c.kind === 'regexp' ? { type: 'NewExpression', callee: ident('RegExp'), arguments: [ literal(regexOf(c).source), literal(regexOf(c).flags) ] } : { type: 'ObjectExpression', properties: [] });
         if (c.kind === 'regexp') { b.line(`return ${made.code}; }`); continue; }
         b.line(`r = copy_to[copy_depth++] = ${made.code};`);
         const maker = c.kind === 'object' && c.ctor ? layout.a.byProto?.get(c.proto) ?? c.proto?.fields.get('constructor')?.av.o[0] : null;
@@ -781,7 +783,7 @@ export default (Body, Emitter) => {
           b.line('}');
           if (c.match) for (const [ key, v ] of [ [ 'index', b.source(c, 'index', 'o').v ], [ 'input', b.source(c, 'input', 'o').v ], [ 'groups', this.constV(undefined) ] ])
             b.genVoid({ type: 'AssignmentExpression', operator: '=', left: member(b.operand(r), key), right: b.operand(v) });
-        } else for (const f of new Set([ ...[ ...c.insts ].sort((x, y) => y.props.size - x.props.size).flatMap(x => [ ...x.props.keys() ].map(k => c.fields.get(k)).filter(Boolean)), ...c.fields.values() ])) if (f.exists && f.e && f.stored) {
+        } else for (const f of new Set([ ...[ ...c.insts ].sort((x, y) => y.props.size - x.props.size).flatMap(x => [ ...x.props.keys() ].map(k => c.fields.get(k)).filter(Boolean)), ...c.fields.values() ])) if (f.exists && f.e && f.stored && !isPrivate(f.name)) {
           b.line('{');
           b.line(`const u64 x = ${self}(${this.conv(b.source(c, f.name, 'o').v, 'box')});`);
           if (f.absent) b.line('if (x != JV_UNDEFINED_BITS) {'); // may never have been set
@@ -1002,6 +1004,7 @@ export default (Body, Emitter) => {
     for (const [ at, x ] of st.wides ?? []) st.link.line(`((struct { jsval v; }*)P(IMG + ${at}, 0))->v = ${unpacked(this.conv(x, 'box'))};`);
     let s = '';
     if (this.uncaught) s = `porf_typed_text = ${this.uncaught};\n`;
+    if (this.prints) s += `porf_typed_copy = ${this.prints};\n`;
     for (const b of [ st.make, st.link, st.fill ]) if (b) { b.end(''); s += `\x01F${b.f.index}\x01();\n`; }
     this.entry.text = this.entry.text.replace(/goto Lb0;$/, () => `${s}goto Lb0;`);
   };

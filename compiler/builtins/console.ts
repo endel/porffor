@@ -235,6 +235,9 @@ export const __Porffor_print = (arg: any, colors: boolean = __Porffor_consoleCol
     }
   };
 
+  // met in a general object, only the program knows its layout
+  if (Porffor.type(arg) == Porffor.TYPES.__porffor_typed) Porffor.c`if (porf_typed_copy) ${arg} = porf_unpack(porf_typed_copy(porf_pack(${arg})));`;
+
   // todo: Symbol.toStringTag could reduce duplication here
   switch (Porffor.type(arg)) {
     case Porffor.TYPES.number:

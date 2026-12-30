@@ -177,7 +177,7 @@ export class Emitter {
     this.helpers = main?.helpers ?? new Map();
     this.queue = [];
     // all are set here so objects have one shape
-    this.staticSlots = this.realmRefs = this.realmPaths = this.names = this.records = this.start = this.finished = this.inits = this.uncaught = undefined;
+    this.staticSlots = this.realmRefs = this.realmPaths = this.names = this.records = this.start = this.finished = this.inits = this.uncaught = this.prints = this.bare = undefined;
     this.symbolNodes();
   }
   later(o, at) {
@@ -431,6 +431,7 @@ export class Emitter {
     this.replacements();
     this.signature(a.main);
     if ([ ...a.uncaught ?? [] ].some(isTyped)) this.uncaught = this.typedStr();
+    if (this.layout.copies) { this.link.uses(TYPES.__porffor_typed); this.prints = this.copier(); }
     for (;;) {
       while (this.queue.length) this.emitClone(this.queue.pop());
       this.image.finish();

@@ -1,7 +1,6 @@
 // how values are kept in C variables and in memory
 import { Field } from '../analyze/index.js';
 import { U, N, T, F, S, I, D, NAN, NZ, ARGS, O, BIG, SYM, TDZ, BOOL, NUM, BOT, UNDEF, OBJECT, MAX_INT, join, objOf, isStatic, isTyped, isBot, symbolName, constOf } from '../analyze/value.js';
-import { PRINTS } from '../analyze/natives.js';
 
 const OTHER = U | N | T | F | S | ARGS | O | BIG | SYM | TDZ;
 // b: 0 or 1. ref: null 0, undefined 1 or the address of a typed object. box: any value, NaN-boxed
@@ -26,6 +25,13 @@ export const slotRep = (av, nz = true) => {
 export const SIZE = { __proto__: null, b: 4, ref: 4, i32: 4, i64: 8, f64: 8, ti: 8, box: 8, jv: 16 };
 export const CTYPE = { __proto__: null, b: 'int', ref: 'u32', i32: 'int', i64: 'i64', f64: 'double', ti: 'u64', box: 'u64', jv: 'jsval' };
 
+const holds = x => [ ...[ ...x.fields.values() ].filter(f => f.exists), x.elem, x.extra, x.held, x.kept ].filter(Boolean);
+// what console.log prints, with the lists its arguments come from
+const printed = a => {
+  const prints = x => isTyped(x) || !x.realm && !x.leaked && (x.kind === 'object' || x.kind === 'array' || x.held), all = new Set([ ...a.printing ].filter(prints));
+  for (const { c, i } of a.printers) for (const x of i.a) for (const y of c.vals[x.id]?.o ?? []) if (y.kind === 'array' && prints(y)) all.add(y);
+  return all;
+};
 // whether the sign of a zero can be seen
 const PUTS = new Set([ 'setprop', 'setelem', 'defprop', 'defmethod' ]), CALLS = new Set([ 'call', 'callm', 'new' ]), LEAVES = new Set([ 'throw', 'await', 'yield', 'yieldstar' ]);
 export const signedZeros = a => {
@@ -50,19 +56,11 @@ export const signedZeros = a => {
     c.sees[i.id] = 1;
     for (const x of i.a) if (c.vals[x.id].f !== undefined) instr(c, x);
   };
-  const seen = new Set(), printed = av => {
-    for (const x of av.o ?? []) {
-      if (!isTyped(x) || seen.has(x)) continue;
-      seen.add(x);
-      for (const f of x.fields.values()) if (f.exists) { slot(f); printed(f.av); }
-      for (const s of [ x.elem, x.extra ]) if (s) { slot(s); printed(s.av); }
-    }
-  };
   const general = v => v?.f !== undefined && ((v.f & O) !== 0 || v.o.some(x => !isTyped(x) && x.kind !== 'native'));
   // give the same for both zeros, or keep the sign
   const EVEN = /^Math\.(abs|imul|clz32|cos|cosh|exp|hypot|log|log2|log10|floor|ceil|round|trunc|max|min)$/;
   const even = (c, i) => i.op === 'callm' && a.methods(c, c.vals[i.a[0].id], i.x.key).every(([ , f ]) => !f.f && f.o.length > 0 && f.o.every(x => EVEN.test(x.native)));
-  const SINKS = new Set([ 'Math.pow', 'Math.atan2', 'console.log', 'Math.sign', 'Object.is' ]);
+  const SINKS = new Set([ 'Math.pow', 'Math.atan2', 'Math.sign', 'Object.is' ]);
   for (const c of a.clones.values()) if (c.fn.usesArguments) for (const s of c.args) slot(s);
   for (const c of a.clones.values()) for (const i of c.ssa.instrs) {
     if (!c.reach[i.b.id]) continue;
@@ -72,9 +70,12 @@ export const signedZeros = a => {
     if (CALLS.has(i.op) && general(c.vals[i.a[0].id]) && !even(c, i) || i.op === 'ret' && (c.generic || c.cls?.loose || c.fn.async || c.fn.generator) || LEAVES.has(i.op)) from(c, i);
     if (i.op === 'rt' && i.a.some(x => general(c.vals[x.id]))) from(c, i);
     if (c.nodes[i.id]?.general) from(c, i);
-    if (i.op === 'callm') for (const [ , f ] of a.methods(c, c.vals[i.a[0].id], i.x.key)) if (f.o?.some(x => SINKS.has(x.native) || PRINTS.test(x.native))) { from(c, i); if (f.o.some(x => PRINTS.test(x.native))) for (const y of i.a.slice(1)) printed(c.vals[y.id]); }
+    if (i.op === 'callm') for (const [ , f ] of a.methods(c, c.vals[i.a[0].id], i.x.key)) if (f.o?.some(x => SINKS.has(x.native))) from(c, i);
     if (i.op === 'call' && c.vals[i.a[0].id].o?.some(x => SINKS.has(x.native))) from(c, i);
   }
+  const live = new Set(a.clones.values());
+  for (const { c, i } of a.printers) if (live.has(c) && c.reach[i.b.id]) from(c, i);
+  for (const x of printed(a)) for (const s of holds(x)) slot(s);
   for (let more = true; more;) {
     while (work.length) from(where.pop(), work.pop());
     more = false;
@@ -147,15 +148,6 @@ export class Layout {
       if (c.elem && c.printed) this.whole(c.elem.av);
     }
   }
-  printed(av) {
-    for (const c of av.o) {
-      if (!isTyped(c) || c.printed) continue;
-      c.printed = c.whole = true;
-      for (const f of c.fields.values()) if (f.exists) { f.stored = true; this.printed(f.av); }
-      if (c.elem) this.printed(c.elem.av);
-      if (c.extra) this.printed(c.extra.av);
-    }
-  }
   holder(c, key) {
     for (let p = c; p; p = p.proto) {
       const f = this.a.field(p, key);
@@ -166,6 +158,11 @@ export class Layout {
 
   collect() {
     const { a } = this;
+    for (const c of printed(a)) {
+      c.printed = true;
+      for (const f of c.fields.values()) if (f.exists) f.stored = true;
+      if (isTyped(c)) c.whole = true; else if (holds(c).some(s => s.av.o.some(isTyped))) this.copies = true;
+    }
     const readField = (classes, key, av) => {
       if (this.isConst(av)) return;
       let own = null;
@@ -214,7 +211,6 @@ export class Layout {
           for (const [ recv, f ] of a.methods(c, v(0), i.x.key)) {
             if (!this.isConst(f)) readField(recv.o.length ? recv.o : a.primitiveProto(recv.f), i.x.key, f);
             for (const x of f.o) {
-              if (x.kind === 'native' && PRINTS.test(x.native)) for (const y of i.a.slice(1)) this.printed(c.vals[y.id]);
               if (x.kind === 'native' && x.native.startsWith('Array.prototype.')) {
                 const e = elems(v(0));
                 const res = r.o.filter(y => y.kind === 'array' && isTyped(y));

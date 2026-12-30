@@ -11,6 +11,8 @@ export const __ecma262_SameValueZero = (x: any, y: any): boolean => {
 // 7.1.1 ToPrimitive (input [, preferredType])
 // https://tc39.es/ecma262/#sec-toprimitive
 export const __ecma262_ToPrimitive = (input: any, hint: any): any => {
+  // only those that become what most objects do get here
+  if (Porffor.type(input) == Porffor.TYPES.__porffor_typed) return '[object Object]';
   if (!Porffor.object.isObject(input)) return input;
 
   const exoticToPrim: any = input[Symbol.toPrimitive];
