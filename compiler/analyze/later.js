@@ -162,10 +162,15 @@ export class Later {
     if (base.type === 'MemberExpression' && !base.computed && base.property.name === 'prototype') base = base.object;
     const key = !node.computed ? node.property.name : node.property.type === 'Literal' ? String(node.property.value) : '*';
     if (global) this.globals.add(key);
-      else if (o instanceof HObj && o.id < this.it.language || base.type === 'Identifier' && !base._b) { this.language.add(key); this.changes.add(o); }
+      else if (o instanceof HObj && o.id < this.it.language || base.type === 'Identifier' && !base._b && this.lends(base.name)) { this.language.add(key); this.changes.add(o); }
       else if (base.type === 'MemberExpression' && base.property.name === 'constructor') this.changes.add(undefined);
     if (!global || node.computed || this.cell(node.object, env)) this.scan(node.object, env, true);
     if (node.computed) this.scan(node.property, env);
+  }
+  // whether a name nothing declares is of something of the language, others are the program's
+  lends(name) {
+    const v = this.it.realm.global.props.get(name)?.v;
+    return this.it.realm.holds(name) || v instanceof HObj && v.id < this.it.language;
   }
   // the language object a node refers to
   own(node, env) {
@@ -259,7 +264,7 @@ export class Later {
           if (REDEFINES.has(c.property.name)) {
             const [ o, k ] = node.arguments;
             const base = o?.type === 'MemberExpression' && !o.computed && o.property.name === 'prototype' ? o.object : o;
-            if (base?.type === 'Identifier' && !base._b) {
+            if (base?.type === 'Identifier' && !base._b && this.lends(base.name)) {
               const global = base === o && base.name === 'globalThis';
               (global ? this.globals : this.language).add(k?.type === 'Literal' ? String(k.value) : '*');
               if (!global) this.changes.add(this.own(o, env));
@@ -327,6 +332,9 @@ export class Later {
   // most of what uses a regular expression changes lastIndex
   moves(o, key) { return key === 'lastIndex' && o.kind === 'regexp' && /[gy]/.test(o.flags) && this.objects.has(o); }
   readsProp(o, key) {
+    // a class's prototype, Math.PI and the like: nothing can change them
+    const p = o.props.get(key);
+    if (p?.ro && p.fixed) return false;
     if (this.moves(o, key)) return true;
     // a name only known at runtime replaces nothing of the language
     if (o === this.it.realm.global) return this.globals.has(String(key)) || this.writes.has(String(key)) || this.globals.has('*') && !this.it.realm.globals.has(key);
