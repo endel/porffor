@@ -99,16 +99,28 @@ export default B => {
 
   // kinds: 0 typed array, 1 array, 2 string, 3 anything else through its iterator
   const kinds = v => {
-    const typed = v.av.o.some(isTyped), rest = v.av.o.filter(x => !isTyped(x));
-    return { typed, array: (v.av.f & O) !== 0 || rest.some(x => x.kind === 'array'), str: (v.av.f & (S | O)) !== 0, other: (v.av.f & O) !== 0 || rest.some(x => x.kind !== 'array'), bad: v.av.f & ~(S | O) };
+    const laid = v.av.o.some(x => isTyped(x) && x.kind !== 'array'), rest = v.av.o.filter(x => !isTyped(x));
+    return { typed: v.av.o.some(x => isTyped(x) && x.kind === 'array'), laid, array: (v.av.f & O) !== 0 || rest.some(x => x.kind === 'array'), str: (v.av.f & (S | O)) !== 0, other: laid || (v.av.f & O) !== 0 || rest.some(x => x.kind !== 'array'), bad: v.av.f & ~(S | O) };
   };
-  B.iterStart = function (id, v) {
-    const it = { v, k: kinds(v), kind: this.variableOf('int', `ik${id}`), of: this.variableOf('u64', `io${id}`), at: this.variableOf('u32', `ii${id}`), val: this.variableOf('u64', `iv${id}`), av: v.av };
+  B.iterStart = function (i, v) {
+    const { id } = i, it = { v, k: kinds(v), kind: this.variableOf('int', `ik${id}`), of: this.variableOf('u64', `io${id}`), at: this.variableOf('u32', `ii${id}`), val: this.variableOf('u64', `iv${id}`), av: v.av };
     this.line(`${it.at} = 0; ${it.of} = ${this.em.conv(v, 'box')};`);
     const { typed, array, str, other } = it.k, b = it.of;
     if (typed && !array && !str && !other && !it.k.bad) { this.line(`${it.kind} = 0;`); return it; }
     const tests = [];
-    if (typed) tests.push([ `ISTYPED(${b})`, 0 ]);
+    if (it.k.laid) {
+      // the runtime can't ask these for their iterator
+      this.line(`if (ISTYPED(${b})) {`);
+      const own = x => { const f = this.a.lookup(x, this.a.ITERATOR); return !f.f && f.o.length === 1 && f.o[0].kind === 'func'; };
+      this.dispatch(v.av.o.filter(isTyped), `(u32)${b}`, x => x.kind === 'array' ? { text: 'list', v: null } : own(x) ? { text: String(x.id), v: x } : { text: 'none', v: undefined }, x => {
+        if (x === null) return this.line(`${it.kind} = 0;`);
+        if (!x) return this.line(this.throwText('TypeError', 'value is not iterable'));
+        this.callValue(i, this.source(x, this.a.ITERATOR, `(u32)${b}`).v, { av: objOf(x, x.single), rep: 'ref', code: `(u32)${b}` }, [], r => this.line(`${b} = ${this.em.conv(r, 'box')};`));
+        this.line(`${it.kind} = 3; ${b} = ${this.em.iterOpen()}(${b});`);
+        this.link.include('__Porffor_iterator_close');
+      });
+      this.line('} else');
+    } else if (typed) tests.push([ `ISTYPED(${b})`, 0 ]);
     if (array && !this.link.ownArrayIterator()) tests.push([ `(${b} >> 43 & 0xFF) == ${TYPES.array}`, 1 ]);
     if (str) tests.push([ `ISSTR(${b})`, 2 ]);
     this.line(tests.map(([ t, k ]) => `if (${t}) ${it.kind} = ${k}; else`).join(' ') + ' {');
@@ -156,8 +168,8 @@ export default B => {
     if (!it.k.other && !it.k.array) return;
     this.line(`if (${it.kind} == 3) ${this.em.iterShut()}(${it.of});`);
   };
-  B.eachOf = function (id, v, fn) {
-    const it = this.iterStart(id, v);
+  B.eachOf = function (i, v, fn) {
+    const it = this.iterStart(i, v);
     this.line('for (;;) {');
     this.line(`if (${this.iterStep(it)}) break;`);
     this.iterValue(it, fn);
@@ -176,7 +188,7 @@ export default B => {
     const v = n => this.val(i.a[n]), done = r => this.assign(i, r), { em } = this;
     const skip = !this.used.has(i) || this.known(i);
     switch (name) {
-      case 'getiter': this.iterStart(i.id, v(0)); return;
+      case 'getiter': this.iterStart(i, v(0)); return;
       case 'iterstep': return done({ av: BOOLEAN, rep: 'b', code: this.iterStep(this.iterOf(i)) });
       case 'itervalue': return skip ? undefined : this.iterValue(this.iterOf(i), done);
       case 'iternext': {
@@ -270,7 +282,7 @@ export default B => {
         this.append(o, em.constV(undefined));
         this.line(`*(u64*)(MEM + *(u32*)(MEM + (u32)${o.code} + 4) + (SLEN(${o.code}) - 1) * 8) = 0;`);
       });
-      case 'pushall': { const to = v(0); this.eachOf(i.id, v(1), x => this.append(to, x)); return; }
+      case 'pushall': { const to = v(0); this.eachOf(i, v(1), x => this.append(to, x)); return; }
       case 'restargs': {
         if (skip) return;
         const c = this.av(i).o[0], p = this.c.sig.params.find(p => p.kind === 'rest');

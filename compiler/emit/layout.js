@@ -1,5 +1,5 @@
 // how values are kept in C variables and in memory
-import { Field } from '../analyze/index.js';
+import { Field, goesOver } from '../analyze/index.js';
 import { U, N, T, F, S, I, D, NAN, NZ, ARGS, O, BIG, SYM, TDZ, BOOL, NUM, BOT, UNDEF, OBJECT, MAX_INT, join, objOf, isStatic, isTyped, isBot, symbolName, constOf } from '../analyze/value.js';
 
 const OTHER = U | N | T | F | S | ARGS | O | BIG | SYM | TDZ;
@@ -223,6 +223,7 @@ export class Layout {
         }
         case 'rt':
           if (i.x.name === 'superget' && constOf(v(2))) readField(v(0).o.flatMap(x => a.protosOf(x) ?? []), String(constOf(v(2)).v), r);
+          if (goesOver(i)) readField(c.vals[goesOver(i).id].o.filter(x => x.kind !== 'array'), a.ITERATOR, BOT);
           break;
         case 'toprim': case 'forinkeys': break;
       }

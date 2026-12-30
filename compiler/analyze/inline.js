@@ -100,7 +100,7 @@ const IN_CONTEXT = '__Porffor_AsyncLocalStorage.prototype.';
 export const COLLECTIONS = new Set(Object.keys(NEW));
 
 // without the program seeing it
-const goneOver = v => !v.f && v.o.length > 0 && v.o.every(x => x.kind === 'array' ? known(x) : x.kind === 'host' && !x.leaked && (x.gives || (x.type === 'Set' || x.type === 'Map') && !x.loose));
+const goneOver = v => !v.f && v.o.length > 0 && v.o.every(x => x.kind === 'array' ? known(x) : x.kind === 'host' && !x.leaked && (x.gives && !x.body || (x.type === 'Set' || x.type === 'Map') && !x.loose));
 const justLength = (a, x) => isTyped(x) && x.kind === 'object' && a.listing(x) && !x.extra && !x.accessors && !x.insts.some(o => o.props.size > 1) && [ ...x.fields.values() ].every(f => !f.exists || f.name === 'length') && !a.has(x, a.ITERATOR) && !a.finds(x, a.ITERATOR) &&
   (l => (l.f & NUM) !== 0 && !(l.f & ~(NUM | NZ)) && !l.o.length)(a.lookup(x, 'length'));
 const typed = (v, kinds) => v.o.every(x => isTyped(x) && kinds.includes(x.kind));

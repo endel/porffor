@@ -215,6 +215,8 @@ const named = key => key !== null && !/^\d|^__proto__$/.test(key);
 // primitives with an object for them
 export const WRAPPED = S | NUM | NZ | BOOL | BIG | SYM;
 export const SOME = 'some';
+// what an instruction goes over
+export const goesOver = i => i.op !== 'rt' ? null : i.x.name === 'getiter' ? i.a[0] : i.x.name === 'pushall' ? i.a[1] : null;
 const CHECKED = new Set([ 'delete', 'bin', 'getprop', 'callm', 'getelem', 'setelem', 'setprop', 'new', 'instanceof', 'toprim', 'call', 'object', 'array' ]);
 export class Analysis {
   constructor(it, root, rest, split) {
@@ -733,6 +735,7 @@ export class Analysis {
     for (const s of c.args) this.write(s, ANY);
     if (c.rest) this.write(c.rest, ANY);
     this.looseSlot(c.ret, true);
+    if (cls.fn.generator && !cls.fn.async) this.loosen(this.generated(c));
     this.looseSlot(c.thrown, true);
   }
   nameSlot(key) {
@@ -1341,12 +1344,12 @@ export class Analysis {
     // what is below a prototype of the general form that can be many objects
     for (const c of this.classes) if (isTyped(c) && c.proto && !c.proto.realm && !c.proto.single && !isTyped(c.proto)) this.expose(c);
     for (const c of new Set(this.clones.values())) {
-      for (const i of c.suspects ??= (c.ssa.checked ??= c.ssa.instrs.filter(i => CHECKED.has(i.op) || i.op === 'rt' && i.x.name === 'superget')).filter(i => {
+      for (const i of c.suspects ??= (c.ssa.checked ??= c.ssa.instrs.filter(i => CHECKED.has(i.op) || i.op === 'rt' && (i.x.name === 'superget' || goesOver(i)))).filter(i => {
         if (!c.reach[i.b.id]) return false;
-        const v = i.a.length ? c.vals[i.a[0].id] : null;
+        const v = i.a.length ? c.vals[(goesOver(i) ?? i.a[0]).id] : null;
         return c.nodes[i.id]?.makes || i.op === 'bin' && (i.x === '==' || i.x === '!=') || v instanceof AV && v.o.some(isTyped);
       })) {
-        const v = i.a.length ? c.vals[i.a[0].id] : null, n = c.nodes[i.id];
+        const over = goesOver(i), v = i.a.length ? c.vals[(over ?? i.a[0]).id] : null, n = c.nodes[i.id];
         if (n?.makes && !n.general && n.makes.some(x => x.loose && !x.realm)) { n.general = true; this.push(n); }
         if (i.op === 'bin') {
           if (i.x !== '==' && i.x !== '!=') continue;
@@ -1361,6 +1364,7 @@ export class Analysis {
           case 'getprop': for (const x of v.o) reach(x, i.x); break;
           case 'callm': for (const x of v.o) reach(x, i.x.key); break;
           case 'rt': {
+            if (over) { for (const x of v.o) if (x.kind !== 'array') reach(x, this.ITERATOR); break; }
             const k = constOf(c.vals[i.a[2].id]);
             for (const x of v.o) if (isTyped(x) && x.proto) {
               if (!x.proto.single && !this.link(x, x.proto)) this.expose(x);
@@ -1812,7 +1816,14 @@ export class Analysis {
         for (const o of v.o) r = join(r, this.awaited(o));
         return r;
       }
-      case 'yield': case 'yieldstar': this.escape(val(0)); this.unknown(); return isBot(val(0)) ? BOT : ANY;
+      case 'yield': case 'yieldstar': {
+        if (isBot(val(0))) return BOT;
+        if (c.fn.async) this.escape(val(0));
+          else if (i.op === 'yield') this.write(this.generated(c).gives, val(0));
+          else { this.escape(val(0)); this.write(this.generated(c).gives, ANY); }
+        this.unknown();
+        return ANY;
+      }
       case 'genstart': return;
 
       case 'call': {
@@ -1832,7 +1843,8 @@ export class Analysis {
           this.node(c, i).outside = true;
           const x = this.siteCls('object', i.x.node, this.realm.ObjectPrototype, 'step');
           this.expose(x);
-          this.writeField(this.field(x, 'value'), o.o.reduce((r, y) => join(r, this.read(y.gives)), UNDEF), true);
+          this.writeField(this.field(x, 'value'), o.o.reduce((r, y) => join(join(r, this.read(y.gives)), y.body ? this.read(y.body.ret) : BOT), UNDEF), true);
+          if (o.o.some(y => y.body)) this.unknown();
           this.writeField(this.field(x, 'done'), BOOLEAN, true);
           for (const y of o.o) this.asking(y);
           return objOf(x);
@@ -2818,7 +2830,8 @@ export class Analysis {
     return r;
   }
 
-  iterated(v, at) {
+  // c, i: where it is iterated, objects with a layout are asked for their iterator there
+  iterated(v, at, c = null, i = null) {
     let r = BOT;
     if (at !== undefined && !(v.f & ~NIL) && v.o.length && v.o.every(x => x.at && !this.goneOver(x))) {
       if (v.f) this.throws('TypeError');
@@ -2833,10 +2846,25 @@ export class Analysis {
         else if (o.kind === 'host' && o.type === 'Set' && !o.loose) { this.asking(o); r = join(r, this.read(o.held)); }
         else if (o.kind === 'host' && o.type === 'Map' && !o.loose) { this.asking(o); r = join(r, pairs(this, o.pairsAt ??= { _site: undefined }, this.read(o.held), this.read(o.kept))); }
         else if (o.gives && !o.leaked) { this.asking(o); this.unknown(); r = join(r, this.read(o.gives)); }
-        else if (known(o) && !this.has(o, this.ITERATOR) && !this.finds(o, this.ITERATOR)) { this.expose(o); this.throws('TypeError'); }
-        else { this.loosen(o); this.unknown(); r = join(r, ANY); }
+        else if (known(o) && !this.has(o, this.ITERATOR) && !this.finds(o, this.ITERATOR)) { if (c) this.asking(o); else this.expose(o); this.throws('TypeError'); }
+        else {
+          const own = this.generatedBy(o, c, i);
+          if (own) r = join(r, own); else { this.loosen(o); this.unknown(); r = join(r, ANY); }
+        }
     }
     return r;
+  }
+  // what an object's own generator gives, null when that isn't known
+  generatedBy(o, c = null, i = null) {
+    if (o.kind !== 'object' || !known(o)) return null;
+    const f = this.lookup(o, this.ITERATOR);
+    if (f.f || !f.o.length || !f.o.every(x => x.kind === 'func' && x.fn.generator && !x.fn.async)) return null;
+    this.asking(o);
+    const there = c && isTyped(o) && f.o.length === 1;
+    if (!there) this.expose(o);
+    this.unknown();
+    const all = there ? this.invoke(c, i, f, objOf(o, o.single), []) : this.callBack(f, objOf(o, o.single), []);
+    return all.f || !all.o.every(x => x.gives && !x.leaked) ? null : all.o.reduce((r, x) => { this.asking(x); return join(r, this.read(x.gives)); }, BOT);
   }
   goneOver(o) {
     const all = this.field(this.clsOf(this.realm.ArrayPrototype), this.ITERATOR);
@@ -2858,15 +2886,15 @@ export class Analysis {
           x.owner = c;
           return x;
         });
-        if (name === 'asynciter') { this.escape(v[0]); this.write(cls.over, OBJECT); } else { this.write(cls.over, v[0]); this.iterated(v[0]); }
+        if (name === 'asynciter') { this.escape(v[0]); this.write(cls.over, OBJECT); } else { this.write(cls.over, v[0]); this.iterated(v[0], undefined, c, i); }
         return objOf(cls);
       }
-      case 'iterstep': this.iterated(this.read(v[0].o[0].over)); return BOOLEAN;
-      case 'itervalue': return this.iterated(this.read(v[0].o[0].over));
-      case 'iternext': return join(this.iterated(this.read(v[0].o[0].over), i.x.at), UNDEF);
+      case 'iterstep': this.iterated(this.read(v[0].o[0].over), undefined, c, i); return BOOLEAN;
+      case 'itervalue': return this.iterated(this.read(v[0].o[0].over), undefined, c, i);
+      case 'iternext': return join(this.iterated(this.read(v[0].o[0].over), i.x.at, c, i), UNDEF);
       case 'iterrest': {
         const cls = this.arrayAt(this.nodeOf(i));
-        this.write(cls.elem, this.iterated(this.read(v[0].o[0].over)));
+        this.write(cls.elem, this.iterated(this.read(v[0].o[0].over), undefined, c, i));
         return objOf(cls);
       }
       case 'iterclose': return;
@@ -2934,7 +2962,7 @@ export class Analysis {
       case 'setname': return v[0];
       case 'push': for (const x of v[0].o) this.write(x.elem, v[1]); return;
       case 'pushhole': for (const x of v[0].o) this.loosen(x); return; // elements written as missing stay missing
-      case 'pushall': { const e = this.iterated(v[1]); for (const x of v[0].o) this.write(x.elem, e); return; }
+      case 'pushall': { const e = this.iterated(v[1], undefined, c, i); for (const x of v[0].o) this.write(x.elem, e); return; }
       case 'restargs': {
         const cls = this.arrayAt(i.x.node);
         this.write(cls.elem, this.read(c.rest));
@@ -3354,9 +3382,20 @@ export class Analysis {
     this.classes = this.classes.filter(c => !dead.has(c));
     for (const c of dead) this.converted.delete(c);
   }
+  // the object a generator gives, `body` runs when something goes over it
+  generated(t) {
+    return this.keyed('host generator ' + t.id, () => {
+      const p = this.newCls('host', null, 'Generator');
+      p.type = 'Generator';
+      p.alloc = true;
+      p.gives = new Slot('yielded');
+      p.body = t;
+      return p;
+    });
+  }
   result(t) {
     const { fn } = t;
-    if (fn.generator) return OBJECT;
+    if (fn.generator) return fn.async ? OBJECT : objOf(this.generated(t));
     if (!fn.async) return this.read(t.ret);
     const p = this.keyed('host promise ' + t.id, () => {
       const p = this.newCls('host', this.clsOf(this.realm.PromisePrototype), 'Promise');
