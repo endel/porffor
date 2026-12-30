@@ -1024,7 +1024,6 @@ export class Analysis {
     let key = String(cls.id), custom = null;
     if (generic) {
       key += 'g';
-      if (counted) { this.argsObject(fn); return this.cloneFor(cls, thisv, argc, lits, true); }
     } else {
       if ((fn.usesThis || fn.kind === 'derived') && !fn.arrow && thisv.o.length === 1 && thisv.f === 0) { custom = thisv.o[0]; key += 't' + custom.id; }
       if (counted) key += 'a' + argc;
@@ -1092,7 +1091,8 @@ export class Analysis {
     const n = Math.max(fn.params.length, fn.node.params.length, counted ? argc : 0);
     for (let i = 0; i < n; i++) { const s = new Slot('arg' + i); s.given = true; c.args.push(s); }
     if (fn.rest !== null) c.rest = c.args[+fn.rest];
-    if (fn.usesArguments && fn.argsObject) {
+    // how many a general version gets isn't known, others can go by number
+    if (fn.usesArguments && (fn.argsObject || generic)) {
       c.all = true;
       for (const s of c.args) this.looseSlot(s, true);
     }
@@ -3280,7 +3280,8 @@ export class Analysis {
   }
   manyArgs(f, e) {
     let n = 0;
-    for (const x of f.o) if (x.fn) n = Math.max(n, +x.fn.node.params.length);
+    const takes = f => { for (const x of f.o) if (x.fn) n = Math.max(n, +x.fn.node.params.length); else if (x.bound && !x.calling) { x.calling = true; takes(this.read(x.bound.f)); x.calling = false; } else if (x.kind === 'native') n = Math.max(n, 4); };
+    takes(f);
     const r = [];
     while (n-- > 0) r.push(e);
     return r;
@@ -3306,6 +3307,7 @@ export class Analysis {
     const any = this.callsAny(f) || !f.o.some(isTyped) && ((list.f & ~ARGS) !== 0 || !list.o.every(isTyped)), rest = f.o.filter(x => !isTyped(x));
     if (any) if (!(f.f & O) && rest.every(x => x.kind === 'func')) {
       for (const x of list.o) this.expose(x);
+      this.countless(f, e);
       r = this.callKnown(rest, thisv, this.manyArgs(f, join(e, UNDEF)));
     } else { this.escape(f); this.escape(list); r = this.callUnknown([ thisv, e ]); }
     if (f.f & ~O) this.throws('TypeError');
@@ -3325,6 +3327,10 @@ export class Analysis {
     for (const x of f.o) if (x.fn?.usesArguments) {
       if (!x.fn.argsObject) this.argsObject(x.fn);
       this.escape(e);
+    } else if (x.bound && !x.calling) {
+      x.calling = true;
+      this.countless(this.read(x.bound.f), e);
+      x.calling = false;
     }
   }
 }
