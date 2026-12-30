@@ -2545,6 +2545,13 @@ export const __Porffor_object_set_icMiss = (_obj: any, key: any, value: any, has
           Porffor.IR.gcBarrierValue(_obj, Porffor.TYPES.object, value);
           return value;
         }
+      } else if (Porffor.fastAnd(Porffor.IR.loadI32(p, 0) == (shape | 0x80000), Porffor.IR.loadI32(p, 16) == Porffor.IR.ptr(key), Porffor.IR.loadI32(p, 12) == icEpoch)) {
+        const proto: i32 = Porffor.IR.loadI32(_obj, 8);
+        if (Porffor.fastOr(proto == 0, (Porffor.IR.loadU8(proto, 4) & 0b10000) != 0)) {
+          const set: Function = __Porffor_object_slotSetter(Porffor.as(Porffor.IR.loadI32(p, 4), Porffor.TYPES.object), Porffor.IR.loadI32(p, 8));
+          Porffor.callThis(set, _obj, value);
+          return value;
+        }
       }
     }
   }
@@ -2574,11 +2581,35 @@ export const __Porffor_object_set_icMiss = (_obj: any, key: any, value: any, has
           Porffor.IR.storeI32(slot + (after & 7) * 4, 0, (after << 16) | (found - 1));
           __Porffor_object_icStoreMegaSet(after, hash, Porffor.IR.ptr(key), 0, found - 1);
         }
-      }
+      } else __Porffor_object_icStoreSetter(_obj, after, key, hash);
     }
   }
 
   return out;
+};
+
+// where a prototype has the setter a missed store ran, in the place of what else is known of storing this key
+export const __Porffor_object_icStoreSetter = (obj: any, shape: i32, key: any, hash: i32): void => {
+  if (!__Porffor_object_icFlagChain(obj)) return;
+  let proto: any = Porffor.IR.loadU8(obj, 5) == Porffor.TYPES.undefined ? __Object_prototype : Porffor.as(Porffor.IR.loadI32(obj, 8), Porffor.TYPES.object);
+  let last: any = proto;
+  while (true) {
+    if (Porffor.IR.ptr(proto) == 0) return;
+    const at: i32 = __Porffor_object_find(proto, key, hash);
+    if (at != 0) {
+      if ((__Porffor_object_slotFlags(proto, at - 1) & 0b0001) == 0) return;
+      const set: Function = __Porffor_object_slotSetter(proto, at - 1);
+      if (Porffor.IR.ptr(set) == 0) return;
+      __Porffor_object_icStoreMegaSet(shape, hash, Porffor.IR.ptr(key), Porffor.IR.ptr(proto), at - 1);
+      const p: i32 = icMega + (__Porffor_object_hashAvalanche(hash ^ (shape << 15) ^ 0x5bd1e995) & 4095) * 20;
+      Porffor.IR.storeI32(p, 0, shape | 0x80000);
+      return;
+    }
+    proto = __Porffor_object_getPrototype(proto);
+    if (Porffor.type(proto) == Porffor.TYPES.undefined) proto = __Object_prototype;
+    if (Porffor.IR.ptr(proto) == Porffor.IR.ptr(last)) return;
+    last = proto;
+  }
 };
 
 export const __Porffor_object_define = (obj: any, key: any, value: any, flags: i32): void => {
