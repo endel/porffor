@@ -194,7 +194,7 @@ export default (Body, Emitter) => {
     });
   };
   B.otherElem = function (i, o, k) {
-    const number = !(k.av.f & ~(NUM | NZ)) && !k.av.o.length && k.rep !== 'box', node = number ? { type: 'Value', v: { av: this.full(i), rep: 'box', code: `${this.em.elemAt()}(${this.em.conv(o, 'box')}, ${this.f64(k)})`, effect: true } } : memberAt(this.operand(o), this.operand(k)), hidden = this.a.unasked().filter(c => !this.full(i).o.includes(c));
+    const number = !(k.av.f & ~(NUM | NZ)) && !k.av.o.length && k.rep !== 'box', node = number ? { type: 'Value', v: { av: this.full(i), rep: 'box', code: `${this.em.elemAt()}(${this.em.conv(o, 'box')}, ${this.f64(k)})`, effect: true, done: true } } : memberAt(this.operand(o), this.operand(k)), hidden = this.a.unasked().filter(c => !this.full(i).o.includes(c));
     if (!hidden.length || !this.used.has(i) || this.known(i)) return number && (!this.used.has(i) || this.known(i)) ? this.line(`(void)${node.v.code};`) : this.give(i, node);
     // nothing says the program makes such a name, calling the result says so
     const r = this.gen(node, this.full(i)), b = this.temp('u64', this.em.conv(r, 'box')), text = 'Function on a builtin object was looked up by a name made at runtime';

@@ -1289,7 +1289,8 @@ export class Body {
   found(i, v, classes, o, done) {
     if (!v.getter) return done(v);
     if (isBot(v.getter)) return done(this.em.constV(undefined));
-    this.callValue(i, this.constSource(v.getter).v, { av: withFlags(o.av, 0, classes), rep: 'ref', code: o.code }, [], done);
+    // a fast copy that expected something else can't run it again
+    this.callValue(i, this.constSource(v.getter).v, { av: withFlags(o.av, 0, classes), rep: 'ref', code: o.code }, [], r => done({ ...r, done: true }));
   }
   source(cls, key, obj, raw = false) {
     const { a, layout, em } = this;
@@ -1335,7 +1336,10 @@ export class Body {
     for (const c of classes) {
       const { text, v } = key(c);
       const e = cases.get(text);
-      if (e) e.classes.push(c); else cases.set(text, { classes: [ c ], v });
+      if (!e) { cases.set(text, { classes: [ c ], v }); continue; }
+      e.classes.push(c);
+      // one read, of what any of them has there
+      if (v?.code !== undefined && v.av instanceof AV && v.av !== e.v.av) e.v = { ...e.v, av: join(e.v.av, v.av) };
     }
     if (cases.size === 1) { const [ e ] = cases.values(); fn(e.v, e.classes); return; }
     const list = [ ...cases.values() ].sort((x, y) => x.classes.length - y.classes.length);
@@ -1592,7 +1596,7 @@ export class Body {
         for (const s of all) {
           const n = String(Number(s)) === s && numeric, lit = n ? this.em.constV(Number(s)) : this.keyV(s, k.av);
           this.line(`if (${this.compare('===', { ...k, rep: 'box', code: b }, lit)}) {`);
-          this.dispatch(o.av.o, o.code, c => this.source(c, s, o.code), v => this.assign(i, v));
+          this.dispatch(o.av.o, o.code, c => this.source(c, s, o.code), (v, l) => this.found(i, v, l, o, v => this.assign(i, v)));
           this.line('} else');
         }
         this.line('{');

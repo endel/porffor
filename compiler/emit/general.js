@@ -159,7 +159,7 @@ export default (Body, Emitter, typeOfAV) => {
         if (n) this.line(`if (${n} >= 0) ${out} = porf_box_num((double)${n}); else {`);
         this.line(`${out} = ${this.jv(this.lib(this.getter(k, gets), [ r ]))};`);
         this.line(n ? '} }' : '}');
-        return jv(out, av);
+        return { ...jv(out, av), done: true };
       }
     }
     return this.getNamed(o, k, t, av);
@@ -190,7 +190,7 @@ export default (Body, Emitter, typeOfAV) => {
     this.asked('length', o, t);
     this.line(`${out} = ${this.jv(this.lib('__Porffor_get_length', [ r ]))};`);
     this.line('}');
-    return jv(out, av);
+    return { ...jv(out, av), done: true };
   };
   B.setAny = function (o, k, v) {
     k = named(k);
