@@ -4982,10 +4982,11 @@ ${st}PORF_NOINLINE u32 porf_arr_grow(u32 a, u32 need) {
 
 // frozen, sealed, not extensible, or with setters or read-only elements
 ${sti}i32 porf_arr_fixed(u32 a) { const u32 u = PORF_ARR_UNDERLYING(a); return __builtin_expect(u != 0, 0) && (MEM[u + 4] & 4) != 0; }
+${st}void porf_arr_set_far(u32 a, u32 i, jsval v);
 ${sti}void porf_arr_set(u32 a, u32 i, jsval v) {
-  const i32 len = PORF_ARR_LEN(a);
-  if (__builtin_expect(i >= (u32)PORF_ARR_CAP(a), 0)) porf_arr_grow(a, i + 1u);
-  if (i >= (u32)len) PORF_ARR_LEN(a) = (i32)i + 1;
+  // apart, so the usual way needs no frame
+  if (__builtin_expect(i >= (u32)PORF_ARR_CAP(a), 0)) { porf_arr_set_far(a, i, v); return; }
+  if (i >= (u32)PORF_ARR_LEN(a)) PORF_ARR_LEN(a) = (i32)i + 1;
   const u32 ent = PORF_ARR_ENT(a);
   *(jsbits*)(MEM + ent + ((u64)i << 3)) = porf_arr_pack(v);
   // separate entries take the slot's card, the header's would rescan every element
@@ -4994,6 +4995,7 @@ ${sti}void porf_arr_set(u32 a, u32 i, jsval v) {
       else porf_gc_card_fast(a);
   }
 }
+${st}PORF_NOINLINE void porf_arr_set_far(u32 a, u32 i, jsval v) { porf_arr_grow(a, i + 1u); porf_arr_set(a, i, v); }
 
 // a function value: [fnIdx u32][env u32]
 ${st}PORF_NOINLINE u32 porf_fn_new(u32 idx, u32 env) {
