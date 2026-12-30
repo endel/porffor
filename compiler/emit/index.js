@@ -432,6 +432,7 @@ export class Emitter {
     this.signature(a.main);
     if ([ ...a.uncaught ?? [] ].some(isTyped)) this.uncaught = this.typedStr();
     if (this.layout.copies) { this.link.uses(TYPES.__porffor_typed); this.prints = this.copier(); }
+    if (this.a.counted) this.link.uses(TYPES.__porffor_typed);
     for (;;) {
       while (this.queue.length) this.emitClone(this.queue.pop());
       this.image.finish();

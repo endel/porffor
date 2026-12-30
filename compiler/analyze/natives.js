@@ -243,7 +243,7 @@ for (const type of [ 'Map', 'Set', 'WeakMap', 'WeakSet' ]) {
     [ type + '.prototype.has', (a, c, i, t) => { held(t); return BOOLEAN; } ],
     [ type + '.prototype.delete', (a, c, i, t) => { held(t); return BOOLEAN; } ],
     [ type + (map ? '.prototype.set' : '.prototype.add'), (a, c, i, t, args) => {
-      if (type.startsWith('Weak') && args[0]) for (const x of args[0].o) a.expose(x); // checked to be objects
+      if (type.startsWith('Weak') && (args[0] ?? UNDEF).f & ~(O | V.SYM)) a.throws('TypeError');
       for (const x of held(t)) { a.write(x.held, args[0] ?? UNDEF); a.write(x.kept, args[map ? 1 : 0] ?? UNDEF); }
       return t;
     } ]

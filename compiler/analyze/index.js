@@ -2624,7 +2624,7 @@ export class Analysis {
   }
   long(k) { if (k.f & NUM && k.lo > V.MAX_LENGTH && k.hi < 2 ** 32) this.write(this.lengths, V.int(0, 2 ** 32 - 1)); }
   inExtra(x, key) {
-    return x.kind === 'array' && isTyped(x) && !this.field(x, key).exists && !isBot(this.read(x.extra)) && (x.anyText || /^(true|false|null|undefined|NaN|-|Infinity)/.test(key)) &&
+    return x.kind === 'array' && known(x) && !this.field(x, key).exists && !isBot(this.read(x.extra)) && (x.anyText || /^(true|false|null|undefined|NaN|-|Infinity)/.test(key)) &&
       !isSymbolName(key) && ![ this.realm.ArrayPrototype, this.realm.ObjectPrototype ].some(x => x.props.has(key));
   }
   // null for any
@@ -3181,7 +3181,14 @@ export class Analysis {
   }
   callBound(x, args) {
     this.asking(x);
-    return this.callBack(this.read(x.bound.f), this.read(x.bound.self), [ ...x.bound.args.map(s => this.read(s)), ...args ]);
+    // one that binds itself again calls the same
+    if (x.calling) return BOT;
+    x.calling = true;
+    try {
+      const r = this.callBack(this.read(x.bound.f), this.read(x.bound.self), [ ...x.bound.args.map(s => this.read(s)), ...args ]);
+      return r;
+    }
+    finally { x.calling = false; }
   }
   methodOf(c, i, f, recv, args, key) {
     if (f.f & O) return this.callUnknown([ recv, f, ...args ]);

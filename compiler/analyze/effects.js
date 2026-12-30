@@ -4,7 +4,7 @@ import { Slot, known } from './index.js';
 import { ERRORS } from './realm.js';
 import { CALLING } from '../library/names.js';
 import * as V from './value.js';
-import { OBJECT, symbolName, constAV, SYMBOL, AV, BOT, U, S, I, NAN, O, TDZ, NIL, N, ANY, UNDEF, NULL, STRING, NUMBER, BOOLEAN, LENGTH, join, objOf, constOf, int, withFlags } from './value.js';
+import { OBJECT, isPrivate, symbolName, constAV, SYMBOL, AV, BOT, U, S, I, NAN, O, TDZ, NIL, N, ANY, UNDEF, NULL, STRING, NUMBER, BOOLEAN, LENGTH, join, objOf, constOf, int, withFlags } from './value.js';
 
 const MAYBE_STRING = join(STRING, UNDEF), INDEX = int(-1, 2 ** 30);
 const expose = (a, ...list) => { for (const v of list) if (v) for (const x of v.o) if (!x.realm) a.expose(x); };
@@ -69,6 +69,36 @@ export const converts = (a, v, seen = new Set(), good = new Set()) => {
     for (const x of all) good.add(x);
     a.expose(y);
     if (y.kind === 'array' && known(y)) converts(a, a.read(y.elem), seen, good);
+  }
+};
+// an object with what all objects are made text and number by
+const usual = (a, x) => x.kind === 'object' && V.isTyped(x) && quiet(a, x) && [ 'toString', 'valueOf' ].every(k => (f => !f.f && f.o.length === 1 && f.o[0].native === 'Object.prototype.' + k)(a.lookup(x, k)));
+// made numbers by the runtime, which knows what such an object with a layout gives
+const countsAs = (a, v) => {
+  const kept = v.o.filter(x => usual(a, x));
+  if (kept.length) { a.counted = true; a.unknown(); v = withFlags(v, -1, v.o.filter(x => !kept.includes(x))); }
+  converts(a, v);
+};
+// all that is made text as JSON, what only we know stays known
+const written = (a, v, seen = new Set()) => {
+  if (v.f & V.BIG && !seen.has(null)) for (const f of [ a.lookup(a.clsOf(a.realm.BigIntPrototype), 'toJSON') ]) if (!V.isBot(f) && f !== UNDEF) { seen.add(null); written(a, a.callBack(f, V.BIGINT, [ STRING ]), seen); }
+  for (const x of v.o) {
+    if (seen.has(x) || x.realm || x.leaked) continue;
+    seen.add(x);
+    const f = a.lookup(x, 'toJSON');
+    // the language's own asks what isn't a date for more
+    if (!known(x) || f.f & O || a.gotten(x, 'toJSON') || x.kind !== 'host' && f.o.some(y => y.kind === 'native')) { a.loosen(x); continue; }
+    a.expose(x);
+    if (x.kind === 'func') continue;
+    const own = f.o.filter(y => y.kind === 'func' || y.bound);
+    if (own.length) written(a, a.callBack(withFlags(f, 0, own), objOf(x, x.single), [ STRING ]), seen);
+    if (x.kind === 'host') continue;
+    if (x.elem) written(a, a.read(x.elem), seen);
+    if (a.now) (x.enumerated ??= new Set()).add(a.now);
+    a.ownFields(x);
+    if (x.extra) written(a, a.read(x.extra), seen);
+    written(a, a.gotAny(x), seen);
+    for (const g of [ ...x.fields.values() ]) if (g.exists && !isPrivate(g.name)) written(a, join(a.read(g), g.accessor ? (s => V.isBot(s) ? UNDEF : a.callBack(s, objOf(x, x.single), []))(a.read(g.getter)) : BOT), seen);
   }
 };
 const plain = (a, args, but = -1) => args.forEach((x, k) => {
@@ -273,6 +303,15 @@ const OTHERS = {
     const e = a.iterated(args[0]);
     return list(a, i, args.length > 1 ? calls(a, args[1], args[2], [ e, LENGTH ]) : e);
   },
+  // a function called with a list of the program's
+  'Reflect.apply': (a, c, i, t, [ f, self, l ]) => {
+    if (!l || l.f & ~O || !(l.f & O) && !l.o.length || !l.o.every(x => x.kind === 'array' && known(x) && !x.accessors) || !f || !(f.f & O) && f.o.some(x => x.kind !== 'func' && !(x.bound && !x.leaked))) return null;
+    if (f.f & ~O) a.throws('TypeError');
+    expose(a, l);
+    const e = l.o.length ? join(elements(a, l), l.f & O ? ANY : UNDEF) : ANY;
+    a.countless(f, e);
+    return calls(a, f, self, f.f & O ? [ e ] : a.manyArgs(f, e));
+  },
   'Promise.resolve': (a, c, i, t, [ v ]) => {
     if (t.f || !t.o.length || t.o.some(x => x.native !== 'Promise')) return null;
     if (v?.o.length || v?.f & O) a.unknown();
@@ -424,9 +463,13 @@ const OTHERS = {
     for (const y of [ 'writable', 'enumerable', 'configurable' ]) a.writeField(a.field(x, y), BOOLEAN, true);
     return join(objOf(x), UNDEF);
   },
+  // an object is given back as it is
+  Object: (a, c, i, t, args) => { const x = args[0] ?? UNDEF; return x.f ? join(OBJECT, withFlags(x, 0)) : x; },
   Boolean: asks, String: text(STRING), Number: text(NUMBER), parseInt: text(NUMBER), parseFloat: text(NUMBER), isNaN: text(BOOLEAN), isFinite: text(BOOLEAN),
   'Function.prototype.bind': (a, c, i, t, args) => {
-    if (t.f || !t.o.length || t.o.some(x => x.kind !== 'func' && x.kind !== 'native' || x.native === '*' || x.accessors)) return null;
+    // `this.f = this.f.bind(this)` reads what an earlier object got too
+    const rebinds = args.length < 2;
+    if (t.f || !t.o.length || t.o.some(x => x.kind !== 'func' && x.kind !== 'native' && !(x.bound && !x.leaked && rebinds) || x.native === '*' || x.accessors)) return null;
     const x = a.keyed(`bound ${i.id} ${c.fn.id}${a.within(c)}`, () => a.newCls('host', a.clsOf(a.realm.FunctionPrototype), 'bound'));
     x.type = 'bound';
     x.callable = x.alloc = true;
@@ -455,7 +498,26 @@ const OTHERS = {
     moves(a, x);
     return isNew || !args.length || args.length > 1 && !(args[1].f & U) ? objOf(x) : join(objOf(x), withFlags(args[0], 0, args[0].o.filter(y => y.kind === 'regexp')));
   },
-  'JSON.parse': (a, c, i, t, args) => { if (args.length > 1) return null; plain(a, args); a.unknown(); return ANY; }
+  // only data comes out of a text
+  'JSON.parse': (a, c, i, t, args) => {
+    if (args.length > 1) return null;
+    plain(a, args);
+    a.unknown();
+    const o = a.siteCls('object', i.x.node, a.realm.ObjectPrototype, 'json'), l = a.siteCls('array', i.x.node, a.realm.ArrayPrototype, 'json');
+    const v = join(join(withFlags(ANY, S | N | BOOLEAN.f | I | V.D | V.NZ), objOf(o)), objOf(l)); // given away, both are anything
+    a.expose(o);
+    a.expose(l);
+    a.setAny(o, v, STRING);
+    a.write(l.elem, v);
+    return v;
+  },
+  'JSON.stringify': (a, c, i, t, args) => {
+    if (args[1] && (args[1].f & ~NIL || args[1].o.length)) return null;
+    if (args[2]) plain(a, [ args[2] ]);
+    if (args[0]) written(a, args[0]);
+    a.unknown();
+    return MAYBE_STRING;
+  }
 };
 OTHERS['Object.prototype.valueOf'] = (a, c, i, t) => { if (t.f) return null; expose(a, t); return t; };
 // a tag can be found by running something
@@ -490,6 +552,13 @@ export const effects = (a, c, i, name, thisv, args, isNew = false) => {
   for (const x of [ thisv, ...args ]) for (const o of x?.o ?? []) if (known(o)) a.asking(o);
   args = args.map(x => withFlags(x, ~TDZ)); // checked before
   const m = /^(String|Array|RegExp)\.prototype\.(\w+)$/.exec(name);
+  // they make numbers of all they get
+  if (!m && name.startsWith('Math.') && name !== 'Math.sumPrecise') {
+    if (args.some(x => x.f & (V.BIG | V.SYM))) a.throws('TypeError');
+    if (args.some(x => x.f & O)) a.unknown();
+    for (const x of args) countsAs(a, x);
+    return NUMBER;
+  }
   if (!m || OTHERS[name]) return OTHERS[name]?.(a, c, i, thisv, args, isNew) ?? null;
   const [ , kind, key ] = m;
   if (CUSTOM[key] && args.length && a.customizes(args[0], CUSTOM[key]) || args.length && refuses(a, name, 0, args[0])) return null;
