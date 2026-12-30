@@ -355,9 +355,30 @@ export class Analysis {
     } else if (kind === 'native') c.native = o.native;
       // only general arrays tell holes from undefined
       else if (kind === 'array' && o.elems.includes(HOLE) && (o.holed || o.elems.includes(undefined))) { this.expose(c); for (const x of o.elems) this.write(c.elem, x === HOLE ? UNDEF : this.avOf(x)); }
-      else if (kind === 'array') for (const x of o.elems) this.start(c.elem, x === HOLE ? UNDEF : this.avOf(x));
+      else if (kind === 'array') { this.together(o.elems); for (const x of o.elems) this.start(c.elem, x === HOLE ? UNDEF : this.avOf(x)); }
     if (this.ownLibrary && !c.realm && kind !== 'func') this.loosen(c);
     return c;
+  }
+  // lists and plain objects one list holds many of, all from one place, are one kind: with a class each they'd be too many to know
+  together(l) {
+    if (l.length <= CONTEXTS) return;
+    const by = new Map();
+    for (const x of new Set(l)) {
+      if (!(x instanceof HObj) || !x.site || x.made || x.under || x.unknown || x.ownSymbols || this.byObj.has(x) || this.protos.has(x) || !this.own.has(x)) continue;
+      if (x.kind === 'array' ? x.props.size || x.holed || x.elems.includes(HOLE) : x.kind !== 'object' || [ ...x.props.values() ].some(p => p.get || p.set || p.ro || p.fixed || !p.e)) continue;
+      const k = `${x.site._site ??= nextSite++} ${x.proto?.id} ${x.kind === 'array' ? '' : [ ...x.props.keys() ].join()}`, g = by.get(k);
+      if (g) g.push(x); else by.set(k, [ x ]);
+    }
+    for (const g of by.values()) if (g.length > CONTEXTS) {
+      const [ o ] = g, c = this.newCls(o.kind, null, o.kind);
+      c.insts = g;
+      for (const x of g) this.byObj.set(x, c);
+      c.proto = o.proto ? this.clsOf(o.proto) : null;
+      const inside = o.kind === 'array' ? [ g.flatMap(x => x.elems) ] : [ ...o.props.keys() ].map(k => g.map(x => x.props.get(k).v));
+      for (const l of inside) this.together(l);
+      if (o.kind === 'array') for (const x of inside[0]) this.start(c.elem, this.avOf(x));
+      if (this.ownLibrary) this.loosen(c);
+    }
   }
   instanceOf(proto) {
     return this.keyed('new ' + proto.id, () => {
