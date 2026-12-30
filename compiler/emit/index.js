@@ -832,7 +832,7 @@ export class Body {
       return t.sums = r;
     };
     const only = (x, c, i) => {
-      try { return sums(this.a.cloneFor(x, c.vals[i.a[1].id], i.a.length - 2, i.a.slice(2).map(litOf), false, i.a.slice(2).map(y => c.vals[y.id]))); } catch (e) {
+      try { return sums(this.a.cloneFor(x, c.vals[i.a[1].id], i.a.length - 2, i.a.slice(2).map(litOf), false, i.a.slice(2).map(y => c.vals[y.id]), this.a.noted(c, i))); } catch (e) {
         if (!(e instanceof NoClone)) throw e; // never called that way
         return 'no';
       }
@@ -1732,7 +1732,8 @@ export class Body {
       }, any);
       const object = list => {
         const to = { ...o, av: withFlags(o.av, 0, list) }, names = this.a.keyStrings(k.av);
-        if (!names) return any();
+        // a fast copy can know the name where the analysis didn't, and made no field of it
+        if (!names || this.slow && !this.a.keyStrings(this.slow.av(i.a[1]))) return any();
         if (names.length === 1) return this.setprop(i, names[0], v, to);
         const b = this.em.conv(k, 'box');
         for (const s of names) {
@@ -1829,7 +1830,7 @@ export class Body {
     if (x.kind !== 'func') { this.line(this.throwText('TypeError', 'value is not a function')); return; }
     if (opts.list) args = this.spread(opts.list, objOf(x));
     if (!opts.isNew && !opts.isSuper && x.fn.cls && (x.fn.kind === 'constructor' || x.fn.kind === 'derived')) { this.line(this.throwText('TypeError', `Class constructor ${x.fn.jsName} cannot be invoked without 'new'`)); return; }
-    const t = a.cloneFor(x, thisv.av, args.length, args.map(y => y.lit ?? null), false, args.map(y => y.av));
+    const t = a.cloneFor(x, thisv.av, args.length, args.map(y => y.lit ?? null), false, args.map(y => y.av), this.node(i));
     if (t.fn.async || t.fn.generator) return this.callCoroutine(t, fv, thisv, args, done, opts);
     const sig = em.signature(t);
     const env = () => `M(Env, (u32)${fv.code}, 4)`;
@@ -1940,13 +1941,15 @@ export class Body {
     });
     this.line('}');
   }
+  // a call the language makes itself, as of toString, is the current instruction's
+  node(i) { return this.a.noted(this.c, i ?? this.at); }
   callMethod(i, o, key, args, done) {
     this.dispatch(o.av.o, o.code, c => {
       const src = this.source(c, key, o.code), f = src.v.av;
       if (src.v.getter) return { text: src.text, v: { get: src.v, thisAv: objOf(c, o.av.inst) } };
       const thisAv = objOf(c, o.av.inst);
       const fixed = this.layout.isConst(f) && f.o.length === 1 && f.o[0].kind === 'func' && !(f.o[0].fn.cls && f.o[0].fn.constructs);
-      const t = fixed ? this.a.cloneFor(f.o[0], thisAv, args.length, args.map(y => y.lit ?? null), false, args.map(y => y.av)) : null;
+      const t = fixed ? this.a.cloneFor(f.o[0], thisAv, args.length, args.map(y => y.lit ?? null), false, args.map(y => y.av), this.node(i)) : null;
       // one version can be of several closures
       const own = t && this.em.signature(t).params.some(p => p.kind === 'env' || p.kind === 'self');
       return { text: !t ? `${src.text} ${c.id}` : own ? `c${t.id} ${f.o[0].id}` : `c${t.id}`, v: { f: src.v, thisAv } };

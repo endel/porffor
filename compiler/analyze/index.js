@@ -105,6 +105,15 @@ export class EnvD {
   }
 }
 
+// callers that don't know what they pass get a version of their own, away from those that do, and so do those that leave out the last ones
+const unknowns = (fn, thisv, args) => {
+  if (!args || fn.usesArguments) return '';
+  let r = fn.usesThis && !fn.arrow && thisv.f & O ? 'ut' : '';
+  for (let n = Math.min(args.length, fn.params.length) - 1; n >= 0; n--) if (args[n].f & O) r += 'u' + n;
+  let k = Math.min(args.length, fn.params.length);
+  while (k > 0 && args[k - 1].f === U && !args[k - 1].o.length) k--;
+  return k < fn.params.length ? `${r}n${k}` : r;
+};
 export const COPIES = new Set([ 'refine', 'toprim', 'tdz' ]);
 const numeric = x => x.op === 'const' ? typeof x.x === 'number' : x.op === 'bin' && /^([-*/%&|^]|\*\*|<<|>>>?)$/.test(x.x);
 export const addsTo = i => {
@@ -180,7 +189,7 @@ export const known = x => !x.leaked && !x.realm && (x.kind === 'object' || x.kin
 const general = o => (o.f & O) !== 0 || o.o.some(x => !isTyped(x) && !x.realm);
 
 // what kind of thing arrays hold, roughly
-const sortOf = av => av.o.length ? av.o.reduce((r, x) => { const k = x.ctor ? x.name : x.kind; return r === '' || k < r ? k : r; }, '') : av.f & S ? 'text' : av.f & NUM ? 'number' : '';
+const sortOf = av => av.f & O ? '?' : av.o.length ? av.o.reduce((r, x) => { const k = x.ctor ? x.name : x.kind; return r === '' || k < r ? k : r; }, '') : av.f & S ? 'text' : av.f & NUM ? 'number' : '';
 // the parameters a function calls, or a function in it can
 const callsOf = ssa => {
   const out = [];
@@ -988,8 +997,9 @@ export class Analysis {
     }
     return own ? key : '';
   }
-  cloneFor(cls, thisv, argc, lits, generic = false, args = null) {
-    const c = this.versionFor(cls, thisv, argc, lits, generic, args);
+  // at: the node calling, while emitting
+  cloneFor(cls, thisv, argc, lits, generic = false, args = null, at = null) {
+    const c = this.versionFor(cls, thisv, argc, lits, generic, args, at);
     if (this.frozen) return c;
     if (this.now) {
       c.callers.add(this.now);
@@ -997,7 +1007,7 @@ export class Analysis {
     } else c.rooted = true;
     return c;
   }
-  versionFor(cls, thisv, argc, lits, generic, args) {
+  versionFor(cls, thisv, argc, lits, generic, args, at) {
     const fn = cls.fn, mode = generic ? null : this.modes.get(fn);
     if (mode === 'general') {
       const g = this.clones.get(cls.id + 'g');
@@ -1019,7 +1029,14 @@ export class Analysis {
       if ((fn.usesThis || fn.kind === 'derived') && !fn.arrow && thisv.o.length === 1 && thisv.f === 0) { custom = thisv.o[0]; key += 't' + custom.id; }
       if (counted) key += 'a' + argc;
     }
-    const given = generic ? '' : this.callbacks(cls, args), lit = generic ? '' : this.literals(cls, lits) + given;
+    const given = generic ? '' : this.callbacks(cls, args);
+    let lit = generic ? '' : this.literals(cls, lits) + given;
+    if (!generic) {
+      // the emitter may know more of a value than was passed here
+      const same = key + lit, apart = (this.frozen ? at?.apart?.get(same) : null) ?? unknowns(fn, thisv, args);
+      if (!this.frozen && this.now) (this.now.apart ??= new Map()).set(same, apart);
+      lit += apart;
+    }
     key += lit;
     let c = this.clones.get(key);
     const shared = c || generic ? null : this.perFn.get(fn)?.shared;
@@ -1131,6 +1148,8 @@ export class Analysis {
 
   // last: the slot it read last
   node(c, i) { return c.nodes[i.id] ??= { c, i, queued: false, general: false, last: null }; }
+  // the node a call was analyzed at, once done: it knows which versions were chosen there
+  noted(c, i) { return this.frozen && i ? (c.general ?? c).nodes[i.id] : null; }
   push(n) {
     // the others are done and must not see what is assumed here
     if (this.only && n.c !== this.only) return;
@@ -2946,7 +2965,7 @@ export class Analysis {
       if (x.kind !== 'func') { this.throws('TypeError'); continue; }
       if (any && !isTyped(x)) continue;
       if (newt === UNDEF && x.fn.cls && (x.fn.kind === 'constructor' || x.fn.kind === 'derived')) { this.throws('TypeError'); continue; }
-      const t = this.cloneFor(x, thisv, args.length, lits, false, args);
+      const t = this.cloneFor(x, thisv, args.length, lits, false, args, this.noted(c, i));
       r = join(r, this.calledWith(t, thisv, args, newt, +(x.fn.rest ?? t.args.length)));
     }
     return r;
@@ -3368,7 +3387,7 @@ const checkInit = a => {
             const parent = c.vals[x.a[0].id], made = c.vals[x.id], list = x.op === 'superspread' ? c.vals[x.a[2].id] : null;
             if (parent.f || made.f || made.o.length !== 1 || made.o[0] !== cls || !parent.o.every(f => f.kind === 'func' && f.fn.constructs) || list && !list.o.every(isTyped)) { escape(cls, s); continue; }
             const args = list ? a.manyArgs(parent, list.o.reduce((r, y) => join(r, a.read(y.elem)), UNDEF)) : x.a.slice(2).map(y => c.vals[y.id]);
-            s = construct(parent.o.map(f => a.cloneFor(f, made, args.length, null, false, args)), cls, s);
+            s = construct(parent.o.map(f => a.cloneFor(f, made, args.length, null, false, args, a.noted(c, x))), cls, s);
             continue;
           }
           if (x.op === 'ret') { after = meet(after, s); if (uses) continue; }
@@ -3407,7 +3426,7 @@ const checkInit = a => {
                   if (passed.includes(true)) ok = false;
                   if (own) {
                     if (thisv.o.length !== 1 || thisv.f || t.fn.thisBinding) ok = false;
-                      else targets.push(a.cloneFor(t, thisv, args.length, lits, false, args));
+                      else targets.push(a.cloneFor(t, thisv, args.length, lits, false, args, a.noted(c, x)));
                   }
                 }
               };
@@ -3444,7 +3463,7 @@ const checkInit = a => {
         if (f.kind !== 'func' || !f.fn.constructs) continue;
         const cls = a.constructed(f, c, x);
         if (cls.leaked) continue;
-        const t = a.cloneFor(f, objOf(cls), x.a.length - 1, x.a.slice(1).map(litOf), false, x.a.slice(1).map(y => c.vals[y.id]));
+        const t = a.cloneFor(f, objOf(cls), x.a.length - 1, x.a.slice(1).map(litOf), false, x.a.slice(1).map(y => c.vals[y.id]), a.noted(c, x));
         const after = construct([ t ], cls, new Set());
         if (after !== all) escape(cls, after);
       }
