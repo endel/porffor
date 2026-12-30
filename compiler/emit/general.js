@@ -353,7 +353,9 @@ ${cases}  }
     return this.lib(name, list, av);
   };
   B.invoke = function (o, k, args, av = ANY) {
-    const { link } = this, t = typeOf(o);
+    const { link, looking } = this, t = typeOf(o);
+    this.looking = null;
+    if (typeof k !== 'string' || args.list || t != null) looking?.lookUp();
     if (typeof k !== 'string') return this.callValueAny(this.getAny(o, k), o, args, av);
     if (args.list) {
       const r = this.hold(o);
@@ -372,12 +374,28 @@ ${cases}  }
     if (!this.em.main) link.demandIterator(k);
     if (!f) {
       const r = this.hold(o);
+      if (looking && t == null) { looking.lookUp(); return this.callFound(this.lookedMethod(looking.l, k, r), k, r, args, av, looking.on); }
       return this.callFound(this.getAny(r, k, ANY, true), k, r, args, av);
     }
     this.asked(k, o, t);
     const r = this.hold(o), vals = args.map(x => this.hold(x));
+    if (looking && t == null) {
+      const out = this.temp('jsval', 'JV_UNDEFINED'), other = () => this.line(`${out} = ${this.jv(this.seldom(() => this.invokeOther(f, r, k, vals, t)))};`);
+      this.line(`if (porf_jv_type(${r.code}) == ${TYPES.object}) {`);
+      looking.lookUp();
+      const m = this.lookedMethod(looking.l, k);
+      this.line(`if (LIKELY(${m.code}.type == ${TYPES.function})) {`);
+      this.line(`${out} = ${this.jv(this.callFound(m, k, r, vals, ANY, looking.on))};`);
+      this.line('} else {');
+      other();
+      // what isn't an object has nothing to look up
+      this.line(`} } else { lo${looking.l.n} = 0u; le${looking.l.n} = porf_looks;`);
+      other();
+      this.line('}');
+      return jv(out, av);
+    }
     // all others share the site in the helper, where objects of many classes meet
-    if (t == null && link.definesKey(k) && !(k in Object.prototype) && (this.near() && vals.length <= REGISTERS || !this.once() && !this.slowly && !this.rare && this.likely(k, null).length)) {
+    if (t == null && link.definesKey(k) && !(k in Object.prototype) && (this.near() && vals.length <= REGISTERS || !this.once() && !this.slowly && !this.rare && this.likely(k, null, 'method').length)) {
       const out = this.temp('jsval', 'JV_UNDEFINED');
       this.line(`if (porf_jv_type(${r.code}) == ${TYPES.object}) {`);
       this.line(`${out} = ${this.jv(this.callFound(this.getNamed(r, k, TYPES.object, ANY, true), k, r, vals))};`);
@@ -410,17 +428,17 @@ ${cases}  }
     const c = this.classOf(v.a[0]), f = c && this.methodIn(c, v.x.key);
     return f && a.givesThis(f) ? c : null;
   };
-  B.methodIn = function (c, k) {
-    const { a } = this, of = a.heldAny(k).o.filter(x => x.kind === 'func' && x.fn.cls && !x.fn.isStatic && x.fn.kind === 'method');
+  B.methodIn = function (c, k, kind = 'method') {
+    const { a } = this, of = kind === 'method' ? a.heldAny(k).o.filter(x => x.kind === 'func' && x.fn.cls && !x.fn.isStatic && x.fn.kind === 'method') : a.accessorsNamed(kind, k);
     for (const seen = new Set(); c && !seen.has(c); c = a.parentOf(c)) { seen.add(c); const f = of.filter(x => x.fn.cls === c.fn.cls); if (f.length) return f.length === 1 ? f[0] : null; }
     return null;
   };
   // the functions of the program a method of that name is most likely, where they can be called directly
   const LIKELY = 2;
-  B.likely = function (k, on) {
+  B.likely = function (k, on, kind) {
     const { a } = this;
-    let of = a.heldAny(k).o.filter(x => x.kind === 'func' && !isTyped(x));
-    if (of.length > LIKELY) { const c = this.classOf(on), f = c && this.methodIn(c, k); of = f && of.includes(f) ? [ f ] : []; }
+    let of = (kind === 'method' ? a.heldAny(k).o : a.accessorsNamed(kind, k)).filter(x => x.kind === 'func' && !isTyped(x));
+    if (of.length > LIKELY) { const c = this.classOf(on), f = c && this.methodIn(c, k, kind); of = f && of.includes(f) ? [ f ] : []; }
     return of.map(x => {
       if (x.fn.async || x.fn.generator || x.fn.cls && x.fn.constructs) return null;
       if (!a.genericClone(x)) return null;
@@ -428,8 +446,8 @@ ${cases}  }
       return sig.params.some(p => p.kind === 'rest' || p.kind === 'all') ? null : { f, sig };
     }).filter(Boolean);
   };
-  B.callFound = function (f, k, self, args, av = ANY, from = null) {
-    const likely = !this.slowly && !this.rare && !args.list ? this.likely(k, from) : [];
+  B.callFound = function (f, k, self, args, av = ANY, from = null, kind = 'method') {
+    const likely = !this.slowly && !this.rare && !args.list ? this.likely(k, from, kind) : [];
     if (!likely.length) return this.callValueAny(f, self, args, av);
     const { code } = this.hold(f), on = this.hold(self), vals = args.map(x => this.hold(x)), out = this.temp('jsval', 'JV_UNDEFINED');
     const at = this.temp('u32', `JISFUNC(${code}) ? *(const u32*)(MEM + (u32)${code}.val) : ~0u`);

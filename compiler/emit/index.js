@@ -534,7 +534,7 @@ export class Body {
     this.fast = slow !== null;
     // all are set here so objects have one shape
     this.f = this.first = this.used = this.at = this.out = this.liveIn = this.tracked = this.folded = this.loops = this.depths = this.views = this.extended = this.growing = this.clean = this.cuts = this.range = this.falls = this.proofs = this.tries = undefined;
-    this.entries = this.results = this.moreVars = this.points = this.iters = this.reads = this.dom = this.sums = this.shown = this.on = this.spans = this.puts = undefined;
+    this.entries = this.results = this.moreVars = this.points = this.iters = this.reads = this.dom = this.sums = this.shown = this.on = this.spans = this.puts = this.looks = this.relooks = undefined;
     this.mark();
     this.findFolds();
   }
@@ -547,7 +547,7 @@ export class Body {
     b.tracked = this.tracked; b.folded = this.folded; b.loops = this.loops; b.depths = this.depths; b.views = this.views; b.extended = this.extended;
     b.growing = this.growing; b.clean = this.clean; b.cuts = this.cuts; b.range = this.range; b.falls = this.falls; b.proofs = this.proofs;
     b.tries = this.tries; b.entries = this.entries; b.results = this.results; b.moreVars = this.moreVars; b.points = this.points;
-    b.iters = this.iters; b.reads = this.reads; b.dom = this.dom; b.sums = this.sums; b.on = this.on; b.spans = this.spans; b.puts = this.puts;
+    b.iters = this.iters; b.reads = this.reads; b.dom = this.dom; b.sums = this.sums; b.on = this.on; b.spans = this.spans; b.puts = this.puts; b.looks = this.looks; b.relooks = this.relooks;
     b.shown = null;
     return b;
   }
@@ -915,6 +915,7 @@ export class Body {
     }
     const still = i => !this.v.vals[i.id] || quiet(i, null);
     this.findSpans(still);
+    this.findLooks(still);
   }
   dominates(x, y) {
     if (x === y) return true;
@@ -965,7 +966,11 @@ export class Body {
     return [ ...list.values() ].map(({ n, p, m, code, base, kind, hope, bytes, w }) => bytes ? this.bytesAt(base, n, p, w) : (code ??= kind ? null : this.baseVal(base).code, kind) ? `{ const u64 b = ${this.em.conv(this.baseVal(base), 'box')}; ${n} = 0; ${p} = 0; if ((b >> 43) == (${hex(boxBits(this.em.hostType(kind)))} >> 43)) { const i32 l = BUFLEN(b); if (l > 0) { ${n} = (u32)l; ${p} = P(BUFELS(b), 0); } } }` : `if (${code} > 1) { ${n} = LEN(${code}); ${p} = P(ELS(${code}), 8);${m ? ` ${m} = arr_ints(ELS(${code}), ${n});` : ''} } else { ${n} = 0; ${p} = 0;${m ? ` ${m} = 0;` : ''} }`).join(' ');
   }
 
-  refresh(i) { const r = i && this.views?.get(i.b); if (r) this.line(this.setViews(r)); }
+  refresh(i) {
+    const r = i && this.views?.get(i.b);
+    if (r) this.line(this.setViews(r));
+    if (this.relooks?.has(i)) this.lookAgain(this.relooks.get(i));
+  }
 
   bytesOf(i) {
     const o = this.av(i.a[0]), m = /^[gs]et((?:Ui|I)nt(?:8|16|32)|Float(?:32|64))$/.exec(i.x.key), num = x => x && !(this.av(x).f & ~(NUM | NZ)) && this.av(x).f !== 0 && !this.av(x).o.length;
@@ -2216,8 +2221,8 @@ export class Body {
       }
       case 'instanceof': return this.instanceOf(i);
       case 'refine': return this.ropeCopy(i) ? undefined : this.assign(i, this.val(i.a[0]));
-      case 'getprop': return this.getprop(i);
-      case 'setprop': return this.setprop(i);
+      case 'getprop': return this.looks?.has(i) ? this.looked(i, this.looks.get(i), () => this.getprop(i)) : this.getprop(i);
+      case 'setprop': return this.looks?.has(i) ? this.looked(i, this.looks.get(i), v => this.setprop(i, i.x, v)) : this.setprop(i);
       case 'getelem': return this.getelem(i);
       case 'setelem': return this.setelem(i);
       case 'object': {
@@ -2476,6 +2481,7 @@ export class Body {
     for (let n = 0; n < this.tries; n++) out.push(`i32 tf${n};`);
     for (const [ i, rep ] of this.results ?? []) out.push(`${CTYPE[rep]} r${i.id};`);
     for (const [ i, x ] of this.c.appends ?? []) if (x.get === i && !x.general) out.push(`u64 g${i.id} = 0;`);
+    for (const l of new Set([ ...this.looks?.values() ?? [] ].map(x => x.l))) out.push(l.table);
     for (const [ n, t ] of this.moreVars ?? []) out.push(`${t} ${n} = ${t === 'jsval' ? 'JV_UNDEFINED' : 0};`);
     return out.join(' ');
   }

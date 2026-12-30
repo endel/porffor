@@ -128,6 +128,9 @@ export class Linker {
     return piece(C.u32, at === 0 ? `\x01D${s.segment}\x01` : `(\x01D${s.segment}\x01 + ${at * SITE}u)`);
   }
 
+  // for what porf_look finds: eight of its entries by shape & 7, the list of all and how many, the one to try first and how
+  // often it was another
+  look(f) { return piece(C.u32, `\x01D${this.segment(this.unitOf(f), null, { zero: true, length: 48 })}\x01`); }
   variable(name, type) {
     let id = this.variableIds.get(name);
     if (id === undefined) this.variableIds.set(name, id = this.variables.push({ name, type }) - 1);

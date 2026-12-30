@@ -266,6 +266,156 @@ export default (Body, Emitter) => {
       close();
     }
   };
+  // fields and methods of an object of an unknown kind: where its shape has those a function uses is looked up once, and
+  // again after what could have changed it
+  const LOOK = 96;
+  B.findLooks = function (still) {
+    const { fn, ssa } = this.c;
+    if (fn.program || fn.async || fn.generator || isWrapper(this.c) || this.once() || !this.link.site(this.f)) return;
+    // what gets text added is a text, which isn't kept where a lookup finds it
+    const isText = i => !this.av(i).o.length && this.av(i).f === S;
+    const same = new Map(), sameAs = (key, v) => { if (!same.has(key)) same.set(key, { op: v.op, all: true }); return same.get(key); };
+    // read again, this and a constant are the same object
+    const rootOf = v => {
+      while (v.op === 'refine' || v.op === 'tdz') v = v.a[0];
+      return v.op === 'this' ? sameAs('this', v) : v.op === 'getvar' && v.x.kind === 'const' && v.a[0].b === ssa.blocks[0] ? sameAs(`${v.x.id} ${v.a[0].id}`, v) : v;
+    };
+    const asks = i => {
+      if (i.op === 'callm' ? !this.link.definesKey(i.x.key) || i.x.key in Object.prototype : i.op === 'getprop' ? !this.used.has(i) || this.known(i) : i.op !== 'setprop') return false;
+      const o = this.av(i.a[0]), k = i.op === 'callm' ? i.x.key : i.x, added = this.c.appends?.get(i), grows = added?.general ? this.appendOf(i) : added;
+      return o instanceof AV && (o.f & O || i.op !== 'callm' && o.o.length > 0) && !o.o.some(isTyped) && typeof k === 'string' && k !== 'length' && k !== '__proto__' && k !== 'constructor' && !isPrivate(k) && !isSymbolName(k) &&
+        String(Number(k)) !== k && hashOf(k) !== null && (!grows || grows.general && !isText(grows.sum.a[1])) && !(i.op === 'setprop' && fn.constructs && rootOf(i.a[0]).op === 'this');
+    };
+    const all = new Map(), at = new Map();
+    for (const i of ssa.instrs) if (this.v.reach[i.b.id] && asks(i)) {
+      const base = rootOf(i.a[0]);
+      if (this.isConst(i.a[0])) continue;
+      let l = all.get(base);
+      if (!l) all.set(base, l = { base, of: [], reads: new Set(), writes: new Set(), methods: new Set(), accessors: new Set() });
+      l.of.push(i);
+      if (i.op === 'callm') l.methods.add(i.x.key); else {
+        (i.op === 'getprop' ? l.reads : l.writes).add(i.x);
+        if (this.a.accessorsNamed(i.op === 'getprop' ? 'get' : 'set', i.x).length) l.accessors.add(i.x);
+      }
+    }
+    const looks = [ ...all.values() ].filter(l => (l.of.length > 1 || l.methods.size && (this.near() || this.repeats(l.of[0]))) && l.reads.size + l.writes.size + l.methods.size + l.accessors.size <= LOOK);
+    if (!looks.length) return;
+    looks.forEach((l, n) => { l.n = n; for (const i of l.of) at.set(i, l); });
+    const bases = new Map(looks.map(l => [ l.base, l ])), { blocks } = ssa, live = b => this.v.reach[b.id];
+    // 0: not looked up, 1: can have changed since, 2: as it was
+    const none = new Set([ blocks[0] ]), quiet = new Map(), before = new Map();
+    // what a conversion runs is followed by another look, see relooks
+    const calm = i => { let r = quiet.get(i); if (r === undefined) quiet.set(i, r = i.op === 'toprim' || still(i)); return r; };
+    for (const b of blocks) if (b.last()?.op === 'trypush') none.add(b.succs[1]);
+    const into = new Map(blocks.map(b => [ b, looks.map(() => none.has(b) ? 0 : 2) ])), out = new Map();
+    const through = (b, s, note) => {
+      s = [ ...s ];
+      for (const i of b.ins) {
+        const own = bases.get(i), l = at.get(i);
+        if (l) { if (note) before.set(i, [ ...s ]); s[l.n] = 2; }
+        if (l ? i.op === 'callm' : !calm(i)) s = s.map(x => Math.min(x, 1));
+        if (own) s[own.n] = 0;
+      }
+      return s;
+    };
+    for (let again = true; again;) {
+      again = false;
+      for (const b of blocks) if (live(b)) {
+        const s = into.get(b);
+        if (!none.has(b)) for (const p of b.preds) if (live(p) && out.has(p)) out.get(p).forEach((x, n) => { if (x < s[n]) s[n] = x; });
+        const o = through(b, s);
+        if (!out.has(b) || o.some((x, n) => x !== out.get(b)[n])) { out.set(b, o); again = true; }
+      }
+    }
+    for (const b of blocks) if (live(b)) through(b, into.get(b), true);
+    // where what is known is used later without looking again
+    const need = new Map(blocks.map(b => [ b, looks.map(() => false) ]));
+    this.looks = new Map();
+    this.relooks = new Map();
+    const back = (b, note) => {
+      let w = looks.map((_, n) => b.succs.some(s => live(s) && need.get(s)[n]));
+      for (let k = b.ins.length - 1; k >= 0; k--) {
+        const i = b.ins[k], l = at.get(i), own = bases.get(i);
+        if (own) w[own.n] = false;
+        if (l) {
+          if (i.op === 'callm') w = w.map(() => false);
+          if (note) this.looks.set(i, { l, state: before.get(i)[l.n], keep: looks.filter((_, n) => w[n]) });
+          w[l.n] = before.get(i)[l.n] === 2;
+        } else if (!calm(i)) w = w.map(() => false);
+          else if (note && i.op === 'toprim' && !plain(this.av(i.a[0]))) this.relooks.set(i, looks.filter((_, n) => w[n]));
+      }
+      return w;
+    };
+    for (let again = true; again;) {
+      again = false;
+      for (const b of blocks.toReversed()) if (live(b)) { const w = back(b); if (w.some((x, n) => x !== need.get(b)[n])) { need.set(b, w); again = true; } }
+    }
+    for (const b of blocks) if (live(b)) back(b, true);
+    this.link.include('__Porffor_object_dataSlot');
+    this.link.include('__Porffor_object_holder');
+    const vars = this.moreVars ??= new Map();
+    for (const l of looks) {
+      l.keys = [ ...[ ...l.reads ].map(k => 'r' + k), ...[ ...l.writes ].map(k => 'w' + k), ...[ ...l.methods ].map(k => 'm' + k), ...[ ...l.accessors ].map(k => 'a' + k) ];
+      l.fields = l.reads.size + l.writes.size;
+      l.site = this.link.look(this.f).text;
+      l.table = `static const u32 lk${l.n}[] = { ${[ l.site, l.fields, l.reads.size, l.methods.size, l.accessors.size, ...l.keys.flatMap(k => [ `(u32)${this.pointerOf(this.em.constV(k.slice(1)))}`, `${hashOf(k.slice(1))}u` ]) ].join(', ')} };`;
+      vars.set(`lo${l.n}`, 'u32').set(`le${l.n}`, 'const u8 *').set(`lv${l.n}`, 'u8 *');
+    }
+  };
+  B.lookUp = function (l, of = null) {
+    const { n, site } = l, shape = `*(const u16*)(MEM + lo${n} + 6u)`;
+    if (of) {
+      const o = this.jv(this.val(of)), x = /^\w+$/.test(o) ? o : this.temp('jsval', o);
+      this.line(`lo${n} = ${x}.type == ${TYPES.object} ? (u32)${x}.val : 0u;`);
+      this.line(`le${n} = porf_looks + *(const u32*)(MEM + ${site} + 40u);`);
+    }
+    this.line(`if (UNLIKELY(*(const u32*)le${n} != ${shape}${l.methods.size ? ` || !porf_look_good(le${n}, lo${n})` : ''})) { le${n} = porf_look_other(lo${n}, lk${n}); if (le${n} == porf_looks) lo${n} = 0u; }`);
+    if (l.fields) this.line(`lv${n} = MEM + *(const u32*)(MEM + lo${n} + 12u);`);
+  };
+  // of: also what the lookup doesn't have
+  const placeOf = (l, k) => 12 + l.fields * 4 + (l.keys.indexOf(k) - l.fields) * 8;
+  B.lookedMethod = function (l, k, of = null) {
+    const f = this.temp('jsval', `porf_look_method(le${l.n} + ${placeOf(l, 'm' + k)}, lo${l.n})`);
+    if (of) {
+      this.line(`if (UNLIKELY(${f}.type != ${TYPES.function})) {`);
+      this.line(`${f} = ${this.jv(this.seldom(() => this.getAny(of, k)))};`);
+      this.line('}');
+    }
+    return { av: ANY, rep: 'jv', code: f };
+  };
+  B.lookAgain = function (looks) {
+    for (const { n } of looks) this.line(`{ const porf_looked now = porf_look_still(le${n}, lo${n}, lk${n}); le${n} = now.e; lv${n} = now.v; }`);
+  };
+  B.looked = function (i, { l, state, keep }, usual) {
+    const { n } = l, read = i.op === 'getprop', k = l.keys.indexOf((read ? 'r' : 'w') + i.x), grown = read ? null : this.appendOf(i)?.sum;
+    const v = read ? null : this.hold(grown ? { av: this.av(grown), rep: 'box', code: 'v' + grown.id } : this.val(i.a[1]));
+    if (state < 2) this.lookUp(l, state === 0 ? i.a[0] : null);
+    const at = this.temp('u32', `*(const u16*)(le${n} + ${12 + k * 4})`), type = `lv${n}[*(const u16*)(le${n} + ${14 + k * 4})]`;
+    const leave = read && this.fast && this.v.checks.has(i);
+    this.line(leave ? `if (UNLIKELY(${at} < 2)) ${this.exit(i)}` : `if (LIKELY(${at} > 1${grown ? ` && !ISROPE(v${grown.id})` : ''})) {`);
+    if (read) this.assign(i, { av: this.full(i), rep: 'jv', code: `porf_box(*(const f64*)(lv${n} + ${at}), ${type})` });
+    else {
+      this.line(`*(f64*)(lv${n} + ${at}) = ${v.code}.val; ${type} = (u8)${v.code}.type;`);
+      this.line(`if (porf_gc_type_can_reference((i32)${v.code}.type)) porf_gc_card_inline(lo${n});`);
+    }
+    if (leave) return;
+    if (read) {
+      this.line(`} else if (${l.methods.size ? `${at} == 1` : `porf_look_lacks(le${n}, ${at}, lo${n})`}) {`);
+      this.assign(i, this.em.constV(undefined));
+    }
+    this.line('} else {');
+    if (l.accessors.has(i.x)) {
+      const f = this.temp('u32', `${grown ? `ISROPE(v${grown.id}) ? 0u : ` : ''}porf_look_accessor(le${n}, ${placeOf(l, 'a' + i.x)}, lo${n}, ${read ? 0 : 4})`), o = this.hold(this.val(i.a[0]));
+      this.line(`if (${f} != 0u) {`);
+      const r = this.callFound({ av: ANY, rep: 'jv', code: `porf_box((double)${f}, ${TYPES.function})` }, i.x, o, read ? [] : [ v ], ANY, i.a[0], read ? 'get' : 'set');
+      if (read) this.assign(i, { ...r, av: this.full(i) }); else this.line(`(void)${this.jv(r)};`);
+      this.line('} else {');
+    }
+    this.seldom(() => usual(v));
+    if (l.accessors.has(i.x)) this.line('}');
+    this.lookAgain(keep);
+    this.line('}');
+  };
   B.openSpan = function (i, s) {
     if (s.of[0] !== i) return;
     const l = this.jv(this.val(i.a[0])), at = /^\w+$/.test(l) ? l : this.temp('jsval', l);
@@ -380,9 +530,18 @@ export default (Body, Emitter) => {
   };
   B.methodOf = function (o, key, av) { return this.gen(member(this.operand(o), key), av); };
   B.genericMethod = function (i, o, key, args, done) {
-    const of = this.a.expected(this.c, i, args.map(x => x.av));
-    if (!of) return this.finishCall(i, callOf(member(this.operand(o), key), this.operands(args)), done);
-    const self = this.hold(o), f = this.expect(this.getAny(self, key), of, key);
+    const of = this.a.expected(this.c, i, args.map(x => x.av)), look = this.looks?.get(i);
+    const lookUp = () => { if (look && look.state < 2) this.lookUp(look.l, look.state === 0 ? i.a[0] : null); };
+    if (!of) {
+      this.looking = look ? { l: look.l, on: i.a[0], lookUp } : null;
+      this.finishCall(i, callOf(member(this.operand(o), key), this.operands(args)), done);
+      if (this.looking) { lookUp(); this.looking = null; }
+      return;
+    }
+    lookUp();
+    const self = this.hold(o);
+    let f = look ? this.lookedMethod(look.l, key, self) : this.getAny(self, key);
+    f = this.expect(f, of, key);
     this.finishCall(i, callOf(this.operand(f), this.operands(args), this.operand(self)), done);
   };
   // others were not told what kind of objects they get

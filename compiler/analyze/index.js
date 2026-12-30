@@ -891,6 +891,16 @@ export class Analysis {
     const of = (c.protoSlot ? c.protoSlot.av.o : c.proto ? [ c.proto ] : EMPTY).filter(x => x.kind === 'func' && x.fn.cls);
     return of.length === 1 ? of[0] : null;
   }
+  accessorsNamed(kind, key) {
+    if (!this.namedAccessors) {
+      this.namedAccessors = new Map();
+      for (const c of this.classes) if (c.kind === 'func' && (c.fn.kind === 'get' || c.fn.kind === 'set') && !c.fn.isStatic) {
+        const name = c.fn.name.replace(/#m[0-9a-z]+$/, ''), l = this.namedAccessors.get(name);
+        if (l) l.push(c); else this.namedAccessors.set(name, [ c ]);
+      }
+    }
+    return this.namedAccessors.get(`${kind} ${key}`) ?? EMPTY;
+  }
   givesThis(f) {
     const known = (this.thisGivers ??= new Map());
     if (!known.has(f)) {

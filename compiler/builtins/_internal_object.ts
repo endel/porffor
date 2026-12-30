@@ -522,6 +522,18 @@ export const __Porffor_object_slotFlags = (obj: any, i: i32): i32 => {
   return Porffor.IR.loadU8(__Porffor_object_shapeDescriptors(shape) + 8 + i * 12, 8);
 };
 
+// where an object has plain data itself, + 1. set: 1 only if it can be written, 2 an accessor instead
+export const __Porffor_object_dataSlot = (obj: i32, key: i32, hash: i32, set: i32): i32 => {
+  const o: any = Porffor.as(obj, Porffor.TYPES.object);
+  const found: i32 = __Porffor_object_find(o, Porffor.as(key, Porffor.TYPES.bytestring), hash);
+  if (found == 0) return 0;
+  const flags: i32 = __Porffor_object_slotFlags(o, found - 1);
+  if (set == 2) return (flags & 0b0001) != 0 ? found : 0;
+  if ((flags & 0b0001) != 0) return 0;
+  if (set != 0) if ((flags & 0b1000) == 0) return 0;
+  return found;
+};
+
 export const __Porffor_object_slotHash = (obj: any, i: i32): i32 => {
   const shape: i32 = Porffor.IR.loadU16(obj, 6);
   if (shape == 0) return Porffor.IR.loadI32(Porffor.IR.loadI32(obj, 12) + i * 20, 0);
@@ -2277,6 +2289,37 @@ export const __Porffor_object_get_icMiss = (_obj: any, key: any, hash: i32, slot
       return undefined;
     }
     lastProto = obj;
+  }
+};
+
+// the prototype of an object that has a key it doesn't have itself, as plain data (kind 0) or as an accessor (1). -1: none
+// has it, 0: it's something else. good for as long as the object's shape and icEpoch stay
+export const __Porffor_object_holder = (obj: i32, key: i32, hash: i32, kind: i32): i32 => {
+  const k: any = Porffor.as(key, Porffor.TYPES.bytestring);
+  if (__Porffor_object_find(Porffor.as(obj, Porffor.TYPES.object), k, hash) != 0) return 0;
+
+  let o: any = undefined;
+  const protoType: i32 = Porffor.IR.loadU8(obj, 5);
+  if (protoType == Porffor.TYPES.undefined) o = __Object_prototype;
+    else if (protoType == Porffor.TYPES.object) o = Porffor.as(Porffor.IR.loadI32(obj, 8), Porffor.TYPES.object);
+  if (Porffor.fastOr(Porffor.type(o) != Porffor.TYPES.object, Porffor.IR.ptr(o) == 0)) return 0;
+
+  const first: any = o;
+  while (true) {
+    const found: i32 = __Porffor_object_find(o, k, hash);
+    if (found != 0) {
+      if ((__Porffor_object_slotFlags(o, found - 1) & 0b0001) != kind) return 0;
+      __Porffor_object_icFlagChainTo(first, o);
+      return Porffor.IR.ptr(o);
+    }
+    const last: any = o;
+    o = __Porffor_object_getPrototype(o);
+    if (Porffor.type(o) == Porffor.TYPES.undefined) o = __Object_prototype;
+    if (Porffor.type(o) != Porffor.TYPES.object) return 0;
+    if (Porffor.fastOr(Porffor.IR.ptr(o) == 0, Porffor.IR.ptr(o) == Porffor.IR.ptr(last))) {
+      __Porffor_object_icFlagChainTo(first, last);
+      return -1;
+    }
   }
 };
 
