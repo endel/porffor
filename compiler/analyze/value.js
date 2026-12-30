@@ -137,7 +137,7 @@ export const join = (a, b) => {
         s = all.size === a.s.length ? a.s : all.size > MAX_STRINGS ? null : [ ...all ].sort();
         if (s === null) hooks.text(all);
       }
-    }
+    } else if (a.s || b.s) hooks.text(a.s ?? b.s);
   } else s = a.f & S ? a.s : b.s;
   const numbered = s === null && (f & S) !== 0 && (!(a.f & S) || endInNumber(a)) && (!(b.f & S) || endInNumber(b));
   let o = f & O ? joinObjs(apart(a.o), apart(b.o)) : joinObjs(a.o, b.o);

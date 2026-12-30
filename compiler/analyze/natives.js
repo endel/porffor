@@ -303,6 +303,11 @@ const named = (a, name, thisv, args) => {
 const naming = (a, name, thisv, args) => {
   const at = (v, k) => (v?.o ?? []).reduce((r, x) => join(r, a.lookup(x, k)), v?.f & O ? OBJECT : V.BOT), named = k => k?.sym ? V.symbolName(k.sym) : typeof constOf(k ?? UNDEF)?.v === 'string' ? constOf(k).v : null;
   if (/^(Object|Reflect)\.(define|set|assign|delete)|__define/.test(name)) for (const x of (name.endsWith('__') ? thisv : args[0])?.o ?? []) a.alters(x, /define(Property|\w+__)$|\.(set|deleteProperty)$/.test(name) ? named(args[name.endsWith('__') ? 0 : 1]) : null);
+  if (name.startsWith('Proxy')) a.namer(at(args[1], 'get'), 1);
+  else if (name === 'JSON.parse') { if (args[1]) a.namer(args[1], 0, 1); }
+  else if (name === 'Object.fromEntries') { for (const x of args[0]?.o ?? []) if (x.kind === 'array') for (const y of a.read(x.elem).o) if (y.kind === 'array') a.hold('*', a.read(y.elem)); }
+  else if (/^Object\.(defineProperties|create)$/.test(name)) { for (const x of args[1]?.o ?? []) { for (const f of x.fields.values()) if (f.exists) a.hold(f.name, OBJECT); if (x.extra) for (const d of a.read(x.extra).o) a.hold('*', at(objOf(d), 'value')); } }
+  else if (/^(Object|Reflect)\.defineProperty$|^Reflect\.set$/.test(name)) { const k = named(args[1]); if (k !== null) a.hold(k, OBJECT); else a.hold('*', name === 'Reflect.set' ? args[2] ?? V.BOT : at(args[2], 'value')); }
 };
 // the same functions, called on something nothing is known of
 const NAMING = { __proto__: null, defineProperty: 'Object.defineProperty', defineProperties: 'Object.defineProperties', create: 'Object.create', fromEntries: 'Object.fromEntries', set: 'Reflect.set', __defineGetter__: 'Object.prototype.__defineGetter__', __defineSetter__: 'Object.prototype.__defineSetter__' };
@@ -311,6 +316,17 @@ export const namingOfAny = (a, key, recv, args) => {
   if (!name || args.length < (key === 'fromEntries' ? 1 : key === 'set' ? 3 : 2)) return;
   naming(a, name, recv, args);
   named(a, name, recv, args);
+};
+// a proxy's handler stays known when no trap can hand it on
+const handles = (a, v) => {
+  if (v.f || !v.o.length) return false;
+  for (const x of v.o) {
+    if (x.kind !== 'object' || x.leaked || x.accessors || x.protoSlot || !x.proto?.realm || x.extra && !V.isBot(x.extra.av)) return false;
+    if (a.now) (x.enumerated ??= new Set()).add(a.now);
+    for (const f of x.fields.values()) { const t = a.read(f); if (t.f & ~(U | N) || t.o.some(y => y.kind !== 'func' || y.fn.usesThis && !y.fn.arrow)) return false; }
+  }
+  for (const x of v.o) { a.expose(x); for (const f of x.fields.values()) a.escape(a.read(f), f.name); }
+  return true;
 };
 const LENGTHS = /\.prototype\.(push|unshift|\w*[iI]ndex(Of)?|search)$/;
 // these ignore their receiver
@@ -323,7 +339,8 @@ const callGeneral = (a, c, i, name, thisv, args, isNew) => {
   const known = !isNew || /^(Promise|WeakRef|FinalizationRegistry|RegExp)$/.test(name) || name === 'Array' || name in V.ELEMENTS || ERRORS.includes(name) ? effects(a, c, i, name, thisv, args, isNew) : null;
   if (known) return known;
   naming(a, name, thisv, args);
-  a.callUnknown(STATIC.test(name) ? args : [ thisv, ...args ]);
+  const given = isNew && name === 'Proxy' && args[1] && handles(a, args[1]) ? args.slice(0, 1) : args;
+  a.callUnknown(STATIC.test(name) ? given : [ thisv, ...given ]);
   named(a, name, thisv, args);
   if (name === 'Reflect.deleteProperty' && args.length > 1) { const k = args[1].sym ? V.symbolName(args[1].sym) : constOf(args[1])?.v; for (const x of args[0].o) a.removes(x, k == null ? null : String(k)); }
   if (/^(Object\.(defineProperty|defineProperties|assign)|Reflect\.(defineProperty|set))$/.test(name) && args.length > 1) {

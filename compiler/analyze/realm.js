@@ -492,6 +492,8 @@ export const createRealm = (knows = null, builtins = []) => {
   for (const x in owners) for (const [ o, path ] of [ [ owners[x], x ], [ r[x + 'Prototype'], x + '.prototype' ] ])
     if (o && path in NAMED) o.ownSymbols = new Set(NAMED[path].split(' ').filter(y => y).map(y => symbolName(owners.Symbol.props.get(y).v)));
   r.holds = name => globals.has(name) || !!knows?.(name);
+  // what methods of the runtime are called, those of objects not made here too
+  r.methodNames = new Set(builtins.map(x => /^__(?:Porffor_)?[A-Z]\w*?_(?:prototype_)?([a-z]\w*)$/.exec(x)?.[1]));
   r.lacks = name => (HOST.has(name) || !!knows?.(name)) && !globals.has(name);
   for (const x of [ 'E', 'LN10', 'LN2', 'LOG10E', 'LOG2E', 'PI', 'SQRT1_2', 'SQRT2' ]) owners.Math.props.set(x, fixed(Math[x]));
   for (const x of [ 'MAX_VALUE', 'MIN_VALUE', 'NaN', 'NEGATIVE_INFINITY', 'POSITIVE_INFINITY', 'MAX_SAFE_INTEGER', 'MIN_SAFE_INTEGER', 'EPSILON' ]) owners.Number.props.set(x, fixed(Number[x]));

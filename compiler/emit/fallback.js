@@ -215,7 +215,22 @@ export default (Body, Emitter) => {
     this.genVoid({ type: 'AssignmentExpression', operator: '=', left: memberAt(this.operand(o), this.operand(k)), right: this.operand(v) });
   };
   B.methodOf = function (o, key, av) { return this.gen(member(this.operand(o), key), av); };
-  B.genericMethod = function (i, o, key, args, done) { this.finishCall(i, callOf(member(this.operand(o), key), this.operands(args)), done); };
+  B.genericMethod = function (i, o, key, args, done) {
+    const of = this.a.expected(this.c, i, args.map(x => x.av));
+    if (!of) return this.finishCall(i, callOf(member(this.operand(o), key), this.operands(args)), done);
+    const self = this.hold(o), f = this.expect(this.getAny(self, key), of, key);
+    this.finishCall(i, callOf(this.operand(f), this.operands(args), this.operand(self)), done);
+  };
+  // others were not told what kind of objects they get
+  B.expect = function (f, of, key) {
+    const { code } = f = this.hold(f), at = `*(const u32*)(MEM + (u32)${code}.val)`, id = x => `\x01I${this.em.genericOf(x).index}\x01`;
+    const text = `The method ${key} was given to an object by a name made at runtime, build with --no-names`, not = `{ porf_refused(${this.link.message(text)}, ${TYPES.bytestring}); ${this.throwText('TypeError', text)} }`;
+    // nobody knows what a proxy calls
+    if (this.link.proxies()) this.line(`if (UNLIKELY(${code}.type == ${TYPES.proxy})) ${not}`);
+    if (of.length < 2) this.line(`if (JISFUNC(${code})${of.length ? ` && UNLIKELY(${at} != ${id(of[0])})` : ''}) ${not}`);
+      else this.line(`if (JISFUNC(${code})) { static u32 last = ~0u; const u32 x = ${at}; if (UNLIKELY(x != last)) { const u32 of[] = { ${of.map(id).join(', ')} }; if (!one_of(x, of, ${of.length})) ${not} last = x; } }`);
+    return f;
+  };
   B.finishCall = function (i, node, done) {
     if (this.used.has(i) && !this.known(i)) done(this.gen(node, this.full(i))); else this.genVoid(node);
   };
@@ -259,6 +274,8 @@ export default (Body, Emitter) => {
       if (fns.length) this.dispatch(fns, f.code, c => ({ text: String(c.id), v: c }), c => this.callTarget(i, c, { ...f, av: objOf(c, c.single) }, thisv, args, done, opts));
     }, f => {
       if (!(f.av.f & O) && !f.av.o.length) return this.line(this.throwText('TypeError', 'value is not a function'));
+      const of = opts?.list ? null : this.a.expected(this.c, i, args.map(x => x.av));
+      if (of) f = this.expect(f, of, i.x.key);
       this.finishCall(i, callOf(this.operand(f), opts?.list ? this.spreadOf(opts.list) : this.operands(args), this.operand(thisv)), done);
     });
   };
