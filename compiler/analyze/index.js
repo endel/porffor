@@ -3659,6 +3659,8 @@ export class Analysis {
   }
   mergeSites() {
     const into = new Map(), root = x => { while (into.has(x)) x = into.get(x); return x; };
+    // what made them isn't looked at again
+    const wrote = (to, from) => { if (from.writers) { to.writers ??= new Set(); for (const w of from.writers) to.writers.add(w); } };
     // some can have become general or left our hands since they were met
     for (const l of this.crowds.splice(0)) for (const m of [ l.filter(isTyped), l.filter(x => x.loose && known(x)), l.filter(x => !known(x)) ]) for (const x of m) {
       x.met = 0;
@@ -3684,14 +3686,15 @@ export class Analysis {
         if (f.accessor) { this.loosen(y); break; }
         if (f.exists !== g.exists || f.absent) this.lacks(g);
         if (f.e === false && f.exists) g.e = false;
-        if (f.exists) this.writeField(g, f.av, true);
+        if (f.exists) { this.writeField(g, f.av, true); wrote(g, f); }
       }
       if (x.kind === 'array') {
-        if (x.at && y.at && x.at.length === y.at.length) for (let n = 0; n < x.at.length; n++) this.write(y.at[n], x.at[n].av);
+        if (x.at && y.at && x.at.length === y.at.length) for (let n = 0; n < x.at.length; n++) { this.write(y.at[n], x.at[n].av); wrote(y.at[n], x.at[n]); }
           else { this.mix(x); this.mix(y); }
         this.write(y.elem, x.elem.av, true);
+        wrote(y.elem, x.elem);
       }
-      if (x.extra && !isBot(x.extra.av)) { this.write(y.extra ??= Object.assign(new Slot(y.name + '[?]'), { cls: y }), x.extra.av); }
+      if (x.extra && !isBot(x.extra.av)) { this.write(y.extra ??= Object.assign(new Slot(y.name + '[?]'), { cls: y }), x.extra.av); wrote(y.extra, x.extra); }
     }
     if (!same.size) return;
     for (const [ k, x ] of this.byKey) if (same.has(x)) this.byKey.set(k, same.get(x));
