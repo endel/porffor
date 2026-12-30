@@ -20,7 +20,9 @@ const validateOffset = (value, name, min = 0, max = kMaxLength) => validateInteg
 const isAnyArrayBuffer = value => value instanceof ArrayBuffer || value instanceof SharedArrayBuffer;
 const bytesOf = view => view instanceof Uint8Array ? view : new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
 
-class FastBuffer extends Uint8Array {}
+class FastBuffer extends Uint8Array {
+  constructor(source, byteOffset, length) { super(source, byteOffset, length); }
+}
 
 // hex decoding stops at the first invalid pair
 const decodeHex = s => {
@@ -110,7 +112,9 @@ const fromString = (string, encoding) => {
     ops = getEncodingOps(encoding);
     if (ops === undefined) throw errUnknownEncoding(encoding);
   }
-  return Object.setPrototypeOf(ops.encode(string), Buffer.prototype);
+  // exchanging the prototype would make all typed arrays unknown to the compiler
+  const bytes = ops.encode(string);
+  return new FastBuffer(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 };
 
 const fromArrayBuffer = (obj, byteOffset, length) => {
