@@ -652,10 +652,12 @@ ${st}PORF_THK_ATTR PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
   const typedHead = typed.text(dataOffsets, split);
   const rawHead = (prefs.rawHead ? prefs.rawHead + '\n' : '') + typedHead;
   const kindStructs = ids => ids.map(x => `struct G${x} { ${typed.kinds.get(x)} v; };\n`).join('');
+  // a missing field's default can be a function, by its record
+  const maker = x => typed.makers.get(x).replace(/\x01(\w)(\d+)\x01/g, (_, kind, n) => resolved(kind, +n));
   const typedParts = body => {
     const makers = new Set(), kinds = new Set();
     for (const [ x ] of body.matchAll(/\bnew\d+_\w*(?=\()/g)) if (typed.makers.has(x)) makers.add(x);
-    const made = [ ...makers ].sort().map(x => typed.makers.get(x)).join('');
+    const made = [ ...makers ].sort().map(maker).join('');
     for (const x of [ made, body ]) for (const [ , g ] of x.matchAll(/\bG(\d+)\b/g)) kinds.add(+g);
     return kindStructs([ ...kinds ].filter(x => typed.kinds.has(x)).sort((a, b) => a - b)) + made;
   };
@@ -1120,7 +1122,7 @@ ${st}PORF_THK_ATTR PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
   } else {
     write(kindStructs([ ...typed.kinds.keys() ]));
     write(rawHead);
-    write([ ...typed.makers.values() ].join(''));
+    write([ ...typed.makers.keys() ].map(maker).join(''));
     for (const f of linkFuncs) write(guard(f));
     streamEmit = write;
     renderFuncs();
