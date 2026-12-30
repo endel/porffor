@@ -6476,6 +6476,7 @@ ${sti}jsval porf_ic_get_inline(jsval o, i32 key, i32 slot, porf_ic_get_fn miss) 
 }
 ${getIc ? `PORF_CC jsval ${getIc}(jsval, i32, i32);
 ${st}PORF_NOINLINE PORF_CC jsval porf_ic_get(jsval o, i32 key, i32 slot) { return porf_ic_get_inline(o, key, slot, ${getIc}); }
+static PORF_ALWAYS_INLINE jsval porf_ic_near(jsval o, i32 key, i32 slot) { return porf_ic_get_inline(o, key, slot, ${getIc}); }
 ` : ''}
 
 static char** porf_argv;

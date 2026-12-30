@@ -175,7 +175,20 @@ export default (Body, Emitter, typeOfAV) => {
     if (hash === null) return this.lib('__Porffor_object_get', [ o, key ], av);
     const site = !this.once() && (t == null || REMEMBERED.has(t)) ? this.link.site(this.f) : null;
     if (!site) return this.lib('__Porffor_object_get_withHash', [ o, key, num32(hash) ], av);
-    return this.lib('__Porffor_object_get_ic', [ o, piece(C.i32, `(i32)${this.pointerOf(key)}`), site ], av);
+    const v = this.lib('__Porffor_object_get_ic', [ o, piece(C.i32, `(i32)${this.pointerOf(key)}`), site ], av);
+    return this.near() && typeof v.code === 'string' ? { ...v, code: v.code.replace('porf_ic_get(', 'porf_ic_near(') } : v;
+  };
+  // code that runs often has the usual case of a general access in place: loops, and functions with many
+  const BUSY = 8;
+  B.near = function () {
+    if (this.slowly) return false;
+    if (this.f.loops) return true;
+    if (this.busy === undefined) {
+      let n = 0;
+      for (const i of this.v?.ssa?.instrs ?? []) if (/^(get|set)(prop|elem)$/.test(i.op) && this.v.reach[i.b.id]) n++;
+      this.busy = n >= BUSY;
+    }
+    return this.busy;
   };
   B.pointerOf = function (key) { const [ , seg ] = this.link.string(constOf(key.av).v); return seg === null ? '0u' : `\x01D${seg}\x01`; };
   // the library always means its own
@@ -199,7 +212,7 @@ export default (Body, Emitter, typeOfAV) => {
       const sym = k.av.sym && this.em.symbolKey(k.av.sym);
       if (sym) this.link.demand('Symbol_' + sym);
       if (sym || !(k.av.f & (NUM | O))) return void this.lib(strict ? '__Porffor_object_setStrict' : '__Porffor_object_set', [ o, k, v ]);
-      if (this.f.loops && (t == null || t === TYPES.array)) {
+      if (this.near() && (t == null || t === TYPES.array)) {
         const r = this.hold(o), x = this.hold(v), number = x => (x.rep === 'f64' || x.rep === 'i32' || x.rep === 'i64') && !(x.av.f & ~(NUM | NZ)) && !x.av.o.length;
         const n = number(k) ? null : this.temp('u64', this.em.conv(k, 'box')), at = this.temp('u32', n ? `ISNUM(${n}) ? d2at(UD(${n})) : 4294967295u` : this.elemIndex(k));
         this.line(`if (porf_jv_type(${r.code}) == ${TYPES.array} && ${at} <= 2147483646u && !porf_arr_fixed((u32)${r.code}.val)) porf_arr_set((u32)${r.code}.val, ${at}, ${x.code});`);

@@ -169,7 +169,7 @@ export default (Body, Emitter) => {
   B.genericElem = function (i, o, k) {
     const name = nameOf(k);
     if (name !== null) return this.genericGet(i, o, name);
-    if (!(k.av.f & NUM) || !this.used.has(i) || this.known(i) || !this.repeats(i)) return this.otherElem(i, o, k);
+    if (!(k.av.f & NUM) || !this.used.has(i) || this.known(i) || !this.repeats(i) && !this.near()) return this.otherElem(i, o, k);
     const b = this.temp('u64', this.em.conv(o, 'box')), box = k.av.f & ~(NUM | NZ) || k.av.o.length ? this.temp('u64', this.em.conv(k, 'box')) : null;
     const at = box ? `ISNUM(${box}) ? d2idx(UD(${box})) : -1` : this.index(k);
     const x = this.temp('u64', `(${b} >> 43) == (${ARRAY_B} >> 43) ? arr_stored((u32)${b}, (u64)(${at})) : 0`);
@@ -181,10 +181,12 @@ export default (Body, Emitter) => {
       this.assign(i, { av: NUMBER, rep: 'f64', code: d });
       this.line('} else {');
     } else this.line('} else { {');
-    const { loops } = this.f;
+    const { loops } = this.f, { slowly } = this;
     this.f.loops = 0;
+    this.slowly = true;
     this.otherElem(i, { ...o, rep: 'box', code: b }, box ? { ...k, rep: 'box', code: box } : k);
     this.f.loops = loops;
+    this.slowly = slowly;
     this.line('} }');
   };
   E.elemAt = function () {
