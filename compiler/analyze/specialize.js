@@ -34,18 +34,23 @@ const MATH = new Set([ '-', '*', '/', '%', '&', '|', '^', '<<', '>>', '>>>' ]);
 const computed = (c, i, depth = 0) => depth < 5 && i.uses.some(u => {
   if (!c.vals[u.id]) return false;
   if (u.op === 'toprim' || u.op === 'refine') return computed(c, u, depth + 1);
+  // added to a number, or what comes out is computed with
+  if (u.op === 'bin' && u.x === '+') { const v = c.vals[u.a[u.a[0] === i ? 1 : 0].id]; return v.f !== 0 && !(v.f & ~(NUM | NZ)) && !v.o.length || computed(c, u, depth + 1); }
   return u.op === 'un' ? u.x !== '!' && !u.steps : u.op === 'bin' && MATH.has(u.x) && c.vals[u.a[u.a[0] === i ? 1 : 0].id].f !== BIG;
 });
 const unsure = av => av instanceof AV && (av.f & O) !== 0 && (av.f & NUM) !== 0;
 // straight code that mostly computes with what it loads, like that of matrices, is worth it without a loop
-const DENSE = 6, SPARSE = 14, HUGE = 1500;
+const DENSE = 6, SPARSE = 14, HUGE = 1500, FREE = new Set([ 'const', 'refine', 'toprim', 'tdz', 'phi', 'this', 'env', 'jmp' ]);
 const dense = c => {
   if (c.dense !== undefined) return c.dense;
   const { instrs } = c.ssa;
   if (instrs.length > HUGE) return c.dense = false;
-  let n = 0;
-  for (const i of instrs) if (LOADS.has(i.op) && c.reach[i.b.id] && unsure(c.vals[i.id]) && computed(c, i)) n++;
-  return c.dense = n >= DENSE && n * SPARSE >= instrs.length;
+  let n = 0, all = 0;
+  for (const i of instrs) if (!FREE.has(i.op)) {
+    all++;
+    if (LOADS.has(i.op) && c.reach[i.b.id] && unsure(c.vals[i.id]) && computed(c, i)) n++;
+  }
+  return c.dense = n >= DENSE && n * SPARSE >= all;
 };
 const wantsNumber = (c, i, av) => unsure(av) && (inLoop(c.ssa).has(i.b) || dense(c)) && computed(c, i);
 
