@@ -2133,45 +2133,105 @@ export const __Porffor_strlt = (a: string|bytestring, b: string|bytestring) => {
 
 // 23.1.3.30.2 CompareArrayElements (x, y, comparefn)
 // https://tc39.es/ecma262/#sec-comparearrayelements
-export const __ecma262_CompareArrayElements = (x: any, y: any, comparefn: any): number => {
-  // 1. If x and y are both undefined, return +0𝔽.
-  // 2. If x is undefined, return 1𝔽.
-  if (Porffor.type(x) == Porffor.TYPES.undefined) {
-    if (Porffor.type(y) == Porffor.TYPES.undefined) return 0;
-    return 1;
-  }
-  // 3. If y is undefined, return -1𝔽.
-  if (Porffor.type(y) == Porffor.TYPES.undefined) return -1;
+// whether x comes before y, neither undefined
+export const __Porffor_array_before = (comparefn: any, x: any, y: any): boolean => {
   // 4. a. Let v be ? ToNumber(? Call(comparefn, undefined, « x, y »)).
   const v: any = comparefn(x, y);
-  // (NaN is as good as 0: callers just check < 0)
-  if (Porffor.type(v) == Porffor.TYPES.number) return v;
-  return ecma262.ToNumber(v);
+  // (NaN is as good as 0)
+  if (Porffor.type(v) == Porffor.TYPES.number) return v < 0;
+  return ecma262.ToNumber(v) < 0;
 };
 
+// natural merge sort (TimSort's shape, no galloping): runs found as they are, a strictly descending one reversed, short
+// ones extended to 32 by binary insertion, then merged pairwise. stable throughout
+// items is a list of the sort's own. what is moved in it needs no barrier: all of it can be reached the whole time, and
+// a collection that makes the list old makes everything in it old
 export const __Porffor_array_mergeSort = (items: any[], len: i32, comparefn: any): void => {
-  const left: any[] = Porffor.array.new(len);
-  left.length = len;
-  for (let width: i32 = 1; width < len; width *= 2) {
-    for (let lo: i32 = 0; lo < len; lo += width * 2) {
-      let mid: i32 = lo + width;
-      if (mid > len) mid = len;
-      let hi: i32 = lo + width * 2;
-      if (hi > len) hi = len;
-      if (mid == hi || !(ecma262.CompareArrayElements(items[mid], items[mid - 1], comparefn) < 0)) continue;
+  // 1. If x and y are both undefined, return +0𝔽.
+  // 2. If x is undefined, return 1𝔽.
+  // 3. If y is undefined, return -1𝔽.
+  Porffor.c`${len} = porf_arr_undefined_last((u32)${items}.val, ${len});`;
+  if (len < 2) return;
 
-      const leftLen: i32 = mid - lo;
-      for (let k: i32 = 0; k < leftLen; k++) left[k] = items[lo + k];
-
-      let i: i32 = 0;
-      let j: i32 = mid;
-      let k: i32 = lo;
-      while (i < leftLen && j < hi) {
-        if (ecma262.CompareArrayElements(items[j], left[i], comparefn) < 0) items[k++] = items[j++];
-          else items[k++] = left[i++];
+  let x: any = undefined;
+  let y: any = undefined;
+  const runs: any[] = Porffor.array.new(64);
+  let count: i32 = 0;
+  let lo: i32 = 0;
+  while (lo < len) {
+    let hi: i32 = lo + 1;
+    if (hi < len) {
+      Porffor.c`${x} = porf_arr_at((u32)${items}.val, ${lo}); ${y} = porf_arr_at((u32)${items}.val, ${hi});`;
+      const down: boolean = __Porffor_array_before(comparefn, y, x);
+      hi++;
+      while (hi < len) {
+        x = y;
+        Porffor.c`${y} = porf_arr_at((u32)${items}.val, ${hi});`;
+        if (__Porffor_array_before(comparefn, y, x) != down) break;
+        hi++;
       }
-      while (i < leftLen) items[k++] = left[i++];
+      if (down) Porffor.c`porf_arr_turn((u32)${items}.val, ${lo}, ${hi});`;
     }
+
+    let end: i32 = lo + 32;
+    if (end > len) end = len;
+    while (hi < end) {
+      Porffor.c`${x} = porf_arr_at((u32)${items}.val, ${hi});`;
+      let l: i32 = lo;
+      let r: i32 = hi;
+      while (l < r) {
+        const m: i32 = (l + r) >> 1;
+        Porffor.c`${y} = porf_arr_at((u32)${items}.val, ${m});`;
+        if (__Porffor_array_before(comparefn, x, y)) r = m;
+          else l = m + 1;
+      }
+      Porffor.c`{ jsbits* const e = (jsbits*)(MEM + PORF_ARR_ENT((u32)${items}.val)); const jsbits b = e[${hi}]; porf_arr_move((u32)${items}.val, ${l} + 1, (u32)${items}.val, ${l}, ${hi} - ${l}); e[${l}] = b; }`;
+      hi++;
+    }
+    runs[count++] = lo;
+    lo = hi;
+  }
+  if (count < 2) return;
+  runs[count] = len;
+
+  const left: any[] = Porffor.array.new(len);
+  while (count > 1) {
+    let w: i32 = 0;
+    for (let n: i32 = 0; n < count; n += 2) {
+      const start: i32 = runs[n];
+      if (n + 1 < count) {
+        const mid: i32 = runs[n + 1];
+        const stop: i32 = runs[n + 2];
+        Porffor.c`${x} = porf_arr_at((u32)${items}.val, ${mid} - 1); ${y} = porf_arr_at((u32)${items}.val, ${mid});`;
+        if (__Porffor_array_before(comparefn, y, x)) {
+          const size: i32 = mid - start;
+          Porffor.c`porf_arr_move((u32)${left}.val, 0, (u32)${items}.val, ${start}, ${size}); PORF_ARR_LEN((u32)${left}.val) = ${size};`;
+          let i: i32 = 0;
+          let j: i32 = mid;
+          let k: i32 = start;
+          Porffor.c`${x} = porf_arr_at((u32)${left}.val, 0);`;
+          while (true) {
+            if (__Porffor_array_before(comparefn, y, x)) {
+              Porffor.c`porf_arr_move((u32)${items}.val, ${k}, (u32)${items}.val, ${j}, 1);`;
+              k++;
+              j++;
+              if (j >= stop) break;
+              Porffor.c`${y} = porf_arr_at((u32)${items}.val, ${j});`;
+            } else {
+              Porffor.c`porf_arr_move((u32)${items}.val, ${k}, (u32)${left}.val, ${i}, 1);`;
+              k++;
+              i++;
+              if (i >= size) break;
+              Porffor.c`${x} = porf_arr_at((u32)${left}.val, ${i});`;
+            }
+          }
+          Porffor.c`porf_arr_move((u32)${items}.val, ${k}, (u32)${left}.val, ${i}, ${size} - ${i});`;
+        }
+      }
+      runs[w++] = start;
+    }
+    runs[w] = len;
+    count = w;
   }
 };
 
@@ -2184,7 +2244,8 @@ export const __Porffor_array_sortItems = (O: any, len: number, comparefn: any, s
   // 3. Repeat, while k < len,
   if (Porffor.type(O) == Porffor.TYPES.array) {
     const arr: any[] = O;
-    for (let i: i32 = 0; i < len; i++) {
+    Porffor.c`${n} = porf_arr_take((u32)${items}.val, (u32)${arr}.val, ${len} < 2147483647.0 ? (i32)${len} : 2147483647);`;
+    for (let i: i32 = n; i < len; i++) {
       if (__Porffor_array_has(arr, i)) items[n++] = arr[i];
         else if (Porffor.fastOr(!skipHoles, __Porffor_array_hasProperty(arr, i))) items[n++] = __Porffor_object_get(arr, i);
     }
@@ -2257,6 +2318,7 @@ export const __Array_prototype_sort = function (this: any, comparefn: any): this
   let j: number = 0;
   if (Porffor.type(O) == Porffor.TYPES.array) if (__Porffor_array_fastMutable(O as any[])) {
     const arr: any[] = O;
+    Porffor.c`${j} = (f64)porf_arr_give((u32)${arr}.val, (u32)${items}.val, ${itemCount});`;
     for (; j < itemCount; j++) arr[j] = items[j];
   }
 

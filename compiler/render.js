@@ -5429,6 +5429,45 @@ ${st}jsval porf_arr_push_all(u32 a, u32 n, const jsval* v) {
   PORF_ARR_LEN(a) = (i32)(len + n);
   return porf_box_num((f64)(len + n));
 }
+// what a sort reads: a list's elements up to the first that isn't simply there. gives how many
+${st}i32 porf_arr_take(u32 to, u32 from, i32 n) {
+  if (n > PORF_ARR_LEN(from)) n = PORF_ARR_LEN(from);
+  if (n > PORF_ARR_CAP(from)) n = PORF_ARR_CAP(from);
+  if (n <= 0) return 0;
+  jsbits* const t = (jsbits*)(MEM + porf_arr_grow(to, (u32)n));
+  const jsbits* const f = (const jsbits*)(MEM + PORF_ARR_ENT(from));
+  i32 i = 0;
+  while (i < n && f[i] != 0 && (f[i] & PORF_ROPE_BITS) != PORF_ROPE_BITS) { t[i] = f[i]; i++; }
+  PORF_ARR_LEN(to) = i;
+  return i;
+}
+// and what it stores, 0 when there is no room for it
+${st}i32 porf_arr_give(u32 to, u32 from, i32 n) {
+  if (n <= 0 || n > PORF_ARR_CAP(to) || PORF_ARR_LEN(to) < 0) return 0;
+  const u32 ent = PORF_ARR_ENT(to), size = (u32)n << 3;
+  memcpy(MEM + ent, MEM + PORF_ARR_ENT(from), size);
+  if (PORF_ARR_LEN(to) < n) PORF_ARR_LEN(to) = n;
+  if (ent == to + 16u) porf_gc_barrier(to, ${TYPES.array});
+  else {
+    for (u32 at = 0; at < size; at += 512u) porf_gc_barrier_slot(to, ent, ent + at);
+    porf_gc_barrier_slot(to, ent, ent + size - 8u);
+  }
+  return n;
+}
+${sti}jsval porf_arr_at(u32 a, i32 i) { return porf_unpack(((const jsbits*)(MEM + PORF_ARR_ENT(a)))[i]); }
+${sti}void porf_arr_move(u32 to, i32 k, u32 from, i32 i, i32 n) { if (n > 0) memmove(MEM + PORF_ARR_ENT(to) + ((u32)k << 3), MEM + PORF_ARR_ENT(from) + ((u32)i << 3), (size_t)n << 3); }
+// undefined goes last, how many others there are
+${st}i32 porf_arr_undefined_last(u32 a, i32 n) {
+  jsbits* const e = (jsbits*)(MEM + PORF_ARR_ENT(a));
+  i32 k = 0;
+  for (i32 i = 0; i < n; i++) if (e[i] != JV_UNDEFINED_BITS) { if (k != i) e[k] = e[i]; k++; }
+  for (i32 i = k; i < n; i++) e[i] = JV_UNDEFINED_BITS;
+  return k;
+}
+${st}void porf_arr_turn(u32 a, i32 from, i32 to) {
+  jsbits* const e = (jsbits*)(MEM + PORF_ARR_ENT(a));
+  for (to--; from < to; from++, to--) { const jsbits x = e[from]; e[from] = e[to]; e[to] = x; }
+}
 
 ${st}u32 porf_bstr_new(u32 len) {
   const u32 s = porf_alloc(4 + len, ${TYPES.bytestring});
