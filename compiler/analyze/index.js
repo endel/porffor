@@ -879,6 +879,26 @@ export class Analysis {
     }
   }
   genericClone(cls) { return this.clones.get(cls.id + 'g') ?? null; }
+  // guesses for methods of objects nobody follows: the class of a node, what it extends, whether a method gives back this
+  classOfNode(node) {
+    if (!this.nodeClasses) {
+      this.nodeClasses = new Map();
+      for (const c of this.classes) if (c.kind === 'func' && c.fn.cls && c.fn.constructs) this.nodeClasses.set(c.fn.cls, this.nodeClasses.has(c.fn.cls) ? null : c);
+    }
+    return this.nodeClasses.get(node) ?? null;
+  }
+  parentOf(c) {
+    const of = (c.protoSlot ? c.protoSlot.av.o : c.proto ? [ c.proto ] : EMPTY).filter(x => x.kind === 'func' && x.fn.cls);
+    return of.length === 1 ? of[0] : null;
+  }
+  givesThis(f) {
+    const known = (this.thisGivers ??= new Map());
+    if (!known.has(f)) {
+      const ends = this.genericClone(f)?.ssa?.instrs.filter(i => i.op === 'ret') ?? EMPTY, root = v => { while (v?.op === 'refine' || v?.op === 'tdz') v = v.a[0]; return v; };
+      known.set(f, ends.length > 0 && ends.every(i => root(i.a[0])?.op === 'this'));
+    }
+    return known.get(f);
+  }
   enterGeneric(cls) {
     const c = this.cloneFor(cls, ANY, 0, null, true);
     c.open = true;

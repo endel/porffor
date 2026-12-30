@@ -1,7 +1,7 @@
 // values nothing is known about: quick checks inline, the rest in library functions
-import { ANY, U, O, S, NUM, NZ, OBJECT, STRING, NUMBER, BOOLEAN, constOf } from '../analyze/value.js';
+import { ANY, U, O, S, NUM, NZ, OBJECT, STRING, NUMBER, BOOLEAN, constOf, isTyped } from '../analyze/value.js';
 import { TYPES, TYPE_NAMES, TYPE_FLAGS } from '../types.js';
-import { C, piece, num32, undef, callValue } from './c.js';
+import { C, piece, num32, undef, callValue, REGISTERS } from './c.js';
 
 const TYPED_ARRAYS = [ 'uint8array', 'int8array', 'uint8clampedarray', 'uint16array', 'int16array', 'uint32array', 'int32array', 'bigint64array', 'biguint64array', 'float16array', 'float32array', 'float64array' ];
 const ERRORS = Object.keys(TYPES).filter(x => TYPES[x] >= TYPES.error && TYPES[x] <= TYPES.suppressederror);
@@ -372,10 +372,23 @@ ${cases}  }
     if (!this.em.main) link.demandIterator(k);
     if (!f) {
       const r = this.hold(o);
-      return this.callValueAny(this.getAny(r, k, ANY, true), r, args, av);
+      return this.callFound(this.getAny(r, k, ANY, true), k, r, args, av);
     }
     this.asked(k, o, t);
     const r = this.hold(o), vals = args.map(x => this.hold(x));
+    // all others share the site in the helper, where objects of many classes meet
+    if (t == null && link.definesKey(k) && !(k in Object.prototype) && (this.near() && vals.length <= REGISTERS || !this.once() && !this.slowly && !this.rare && this.likely(k, null).length)) {
+      const out = this.temp('jsval', 'JV_UNDEFINED');
+      this.line(`if (porf_jv_type(${r.code}) == ${TYPES.object}) {`);
+      this.line(`${out} = ${this.jv(this.callFound(this.getNamed(r, k, TYPES.object, ANY, true), k, r, vals))};`);
+      this.line('} else {');
+      this.line(`${out} = ${this.jv(this.invokeOther(f, r, k, vals, t))};`);
+      this.line('}');
+      return jv(out, av);
+    }
+    return this.invokeOther(f, r, k, vals, t, av);
+  };
+  B.invokeOther = function (f, r, k, vals, t, av = ANY) {
     if (k === 'charCodeAt' && vals.length === 1 && (t == null || t === TYPES.bytestring) && !this.replaced('__ByteString_prototype_charCodeAt')) {
       const out = this.temp('jsval', 'JV_UNDEFINED'), at = vals[0].code;
       this.line(`if (porf_jv_type(${r.code}) == ${TYPES.bytestring} && JISNUM(${at}) && ${at}.val >= 0.0 && ${at}.val < (double)*(i32*)(MEM + (u32)${r.code}.val)) ${out} = porf_box_num((double)*(u8*)(MEM + (u32)${r.code}.val + (u32)${at}.val + 4));`);
@@ -386,6 +399,48 @@ ${cases}  }
     }
     if (k === 'push' && vals.length > 0 && vals.length <= 16 && !this.replaced('__Array_prototype_push')) return this.pushAll(r, vals, av, () => this.lib(f, [ r, ...vals ]));
     return this.lib(f, [ r, ...vals ], av);
+  };
+  // the class something is most likely an object of: a method's own, also of what is given back as this
+  B.classOf = function (v) {
+    while (v?.op === 'refine' || v?.op === 'tdz') v = v.a[0];
+    const { a } = this, { fn } = this.c;
+    if (v?.op === 'this') return fn.cls && !fn.isStatic && !fn.constructs ? a.classOfNode(fn.cls) : null;
+    if (v?.op === 'new') { const x = this.av(v.a[0]).o; return x.length === 1 && x[0].fn?.cls && x[0].fn.constructs ? x[0] : null; }
+    if (v?.op !== 'callm') return null;
+    const c = this.classOf(v.a[0]), f = c && this.methodIn(c, v.x.key);
+    return f && a.givesThis(f) ? c : null;
+  };
+  B.methodIn = function (c, k) {
+    const { a } = this, of = a.heldAny(k).o.filter(x => x.kind === 'func' && x.fn.cls && !x.fn.isStatic && x.fn.kind === 'method');
+    for (const seen = new Set(); c && !seen.has(c); c = a.parentOf(c)) { seen.add(c); const f = of.filter(x => x.fn.cls === c.fn.cls); if (f.length) return f.length === 1 ? f[0] : null; }
+    return null;
+  };
+  // the functions of the program a method of that name is most likely, where they can be called directly
+  const LIKELY = 2;
+  B.likely = function (k, on) {
+    const { a } = this;
+    let of = a.heldAny(k).o.filter(x => x.kind === 'func' && !isTyped(x));
+    if (of.length > LIKELY) { const c = this.classOf(on), f = c && this.methodIn(c, k); of = f && of.includes(f) ? [ f ] : []; }
+    return of.map(x => {
+      if (x.fn.async || x.fn.generator || x.fn.cls && x.fn.constructs) return null;
+      if (!a.genericClone(x)) return null;
+      const f = this.em.genericOf(x), { sig } = a.genericClone(x);
+      return sig.params.some(p => p.kind === 'rest' || p.kind === 'all') ? null : { f, sig };
+    }).filter(Boolean);
+  };
+  B.callFound = function (f, k, self, args, av = ANY, from = null) {
+    const likely = !this.slowly && !this.rare && !args.list ? this.likely(k, from) : [];
+    if (!likely.length) return this.callValueAny(f, self, args, av);
+    const { code } = this.hold(f), on = this.hold(self), vals = args.map(x => this.hold(x)), out = this.temp('jsval', 'JV_UNDEFINED');
+    const at = this.temp('u32', `JISFUNC(${code}) ? *(const u32*)(MEM + (u32)${code}.val) : ~0u`);
+    for (const { f, sig } of likely) {
+      const given = sig.params.map(p => p.kind === 'env' ? `*(const u32*)(MEM + (u32)${code}.val + 4)` : p.kind === 'self' ? code : p.kind === 'this' ? on.code : p.kind === 'arg' ? vals[p.n]?.code ?? 'JV_UNDEFINED' : 'JV_UNDEFINED');
+      this.line(`if (${at} == \x01I${f.index}\x01) ${out} = ${sig.call}(${given.join(', ')});`);
+      this.line('else {');
+    }
+    this.line(`${out} = ${this.jv(this.callValueAny({ av: ANY, rep: 'jv', code }, on, vals))};`);
+    this.line(likely.map(() => '}').join(' '));
+    return jv(out, av);
   };
   B.callValueAny = function (f, self, args, av = ANY) {
     if (args.list) return this.result(callValue(this.raw(f), this.raw(self), [], { list: this.raw(args.list) }), av);
