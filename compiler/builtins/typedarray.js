@@ -764,6 +764,30 @@ export const __TypedArray_prototype_set = function (this: any, source: any, offs
       }
     }\`;
   }
+  // an array of numbers, anything else in it starts over below
+  if (Porffor.fastAnd(Porffor.type(source) == Porffor.TYPES.array, Porffor.fastOr(t == Porffor.TYPES.float32array, t == Porffor.TYPES.float64array), Porffor.type(offset) <= Porffor.TYPES.number)) {
+    const self: any = this;
+    const bpe: i32 = __Porffor_typedArray_bpe(t);
+    Porffor.c\`{
+      const i32* const to = (const i32*)(MEM + (u32)\${self}.val);
+      const i32* const b = (const i32*)(MEM + (u32)(to[1] - to[2] - 4));
+      const u32 a = (u32)\${source}.val;
+      const i32 n = PORF_ARR_LEN(a);
+      const f64 i = \${offset}.type == 0 ? 0 : \${offset}.val;
+      if (to[0] >= 0 && b[0] >= 0 && (b[1] & 0x7fffffff) != 0x7ffffffe && n <= PORF_ARR_CAP(a) && i >= 0 && i + n <= to[0]) {
+        const jsbits* const from = (const jsbits*)(MEM + PORF_ARR_ENT(a));
+        u8* const at = MEM + (u32)to[1] + 4 + (size_t)i * (size_t)\${bpe};
+        i32 k = 0;
+        for (; k < n; k++) {
+          const jsbits x = from[k];
+          if (x != JV_ZERO_BITS && x - 1 >= JV_PATTERN - 1) break; // no number, or none there
+          const f64 v = x == JV_ZERO_BITS ? 0 : porf_bits_to_f64(x);
+          if (\${bpe} == 8) ((f64*)at)[k] = v; else ((f32*)at)[k] = (f32)v;
+        }
+        if (k == n) return JV_UNDEFINED;
+      }
+    }\`;
+  }
   return __Porffor_typedArray_setSlow(this, source, offset);
 };
 
