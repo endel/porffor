@@ -621,6 +621,7 @@ export class Analysis {
       if (o.realm && !o.leaked && !this.frozen) {
         o.leaked = true;
         this.loosenings++;
+        if (o === this.global) for (const f of o.fields.values()) if (f.runtime) { this.escape(f.av); for (const s of [ f.getter, f.setter ]) if (s) this.escape(s.av); }
         if (o.askers) for (const n of o.askers) this.push(n);
         this.seeWild();
       }
@@ -1549,7 +1550,11 @@ export class Analysis {
         if (name === 'Promise' || name === '__Porffor_setFatalHook') this.promised();
         const g = this.realm.globals, gc = this.clsOf(this.realm.global);
         const f = this.field(gc, name), v = this.read(f);
-        if (f.accessor) { this.unknown(); return ANY; }
+        if (f.accessor) {
+          const by = gc.leaked || !f.runtime ? BOT : this.read(f.getter);
+          this.unknown();
+          return isBot(by) ? ANY : join(v, this.callBack(by, objOf(gc, gc.single), []));
+        }
         if (g.has(name)) return join(this.avOf(g.get(name)), f.exists ? v : BOT);
         const named = this.read(this.nameSlot(name));
         if (f.exists && !gc.leaked && isBot(named)) { this.asking(gc); this.throws('ReferenceError'); return i.x.typeof ? join(v, UNDEF) : v; }
@@ -1652,7 +1657,7 @@ export class Analysis {
         if (isBot(o) || isBot(k)) return BOT;
         const key = k.sym ? symbolName(k.sym) : constOf(k) ? String(constOf(k).v) : null;
         this.escape(k);
-        if (o.f & O) { this.unknown(); if (key !== null) this.gone(this.global, key); }
+        if (o.f & O) { this.unknown(); if (key !== null) { this.gone(this.global, key); this.write(this.nameSlot(key), ANY); } }
         if (o.f & (NIL | S) || o.o.some(x => x.kind !== 'object' || !known(x) || x.loose)) this.throws('TypeError');
         for (const x of o.o) if (known(x)) {
           this.asking(x);
@@ -2321,7 +2326,7 @@ export class Analysis {
           if (!own.exists && !set.maybe) continue;
         }
       }
-      if (x.realm) this.escape(v);
+      if (x.realm && !this.holds(x)) this.escape(v);
       this.writeField(own, v);
       if (x.kind === 'array') {
         x.anyName = true;
@@ -2330,6 +2335,8 @@ export class Analysis {
       }
     }
   }
+  // what the program puts on the global object is known until unknown code has that object
+  holds(x) { return x === this.global && !x.leaked; }
   readOnly(x) {
     this.throws('TypeError');
     if (!x.realm) this.expose(x);

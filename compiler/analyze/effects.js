@@ -305,12 +305,19 @@ const OTHERS = {
     } else for (const x of o.o) {
       if (element && x.kind === 'array') { a.expose(x); a.stretch(x, constAV(Number(key))); a.setAny(x, v, k); continue; }
       const f = a.field(x, key);
-      if (x.realm && (live || x.kind === 'native' && !has('value'))) return null;
+      if (x.realm && (live ? !a.holds(x) : x.kind === 'native' && !has('value'))) return null;
       const fixed = () => { if (!f.ro && (has('writable') ? V.mayFalse(at('writable')) : !f.exists)) { f.ro = f.redefined = true; for (const n of f.readers) a.push(n); } };
+      if (x.realm && live) { // the runtime calls these
+        a.accessor(f);
+        f.runtime = true;
+        if (!f.exists) { a.there(f); for (const n of f.readers) a.push(n); }
+        for (const [ name, s ] of [ [ 'get', f.getter ], [ 'set', f.setter ] ]) if (has(name)) { const g = withFlags(at(name), 0); expose(a, g); a.write(s, g); }
+        continue;
+      }
       if (x.realm) {
         if (f.accessor) { a.setProp(c, i, objOf(x), key, v); continue; }
         fixed();
-        a.escape(v);
+        if (!a.holds(x)) a.escape(v);
         a.writeField(f, v);
         continue;
       }
