@@ -271,7 +271,10 @@ const OTHERS = {
     return list(a, i, args.length > 1 ? calls(a, args[1], args[2], [ e, LENGTH ]) : e);
   },
   'Object.defineProperty': (a, c, i, t, [ o, k, d ]) => {
-    if (!d || o.f & ~O || !o.f && !o.o.length || !o.o.every(x => known(x) || x.realm) || d.f || !d.o.length || !d.o.every(x => known(x) && x.kind === 'object' && !x.accessors && !x.protoSlot && (!x.proto || x.proto.realm))) return null;
+    // those unknown code has are like any unknown object
+    for (const x of o.o) if (!known(x) && !x.realm) a.loosen(x);
+    if (o.o.some(x => !known(x) && !x.realm)) o = join(OBJECT, withFlags(o, o.f, o.o.filter(x => known(x) || x.realm)));
+    if (!d || o.f & ~O || !o.f && !o.o.length || d.f || !d.o.length || !d.o.every(x => known(x) && x.kind === 'object' && !x.accessors && !x.protoSlot && (!x.proto || x.proto.realm))) return null;
     // descriptors inherit these too
     if ([ 'value', 'get', 'set', 'writable', 'enumerable', 'configurable' ].some(x => { const f = a.field(a.ObjectPrototype, x); a.read(f); return f.exists; })) return null;
     const has = key => d.o.some(x => { const f = a.field(x, key); a.read(f); return f.exists; }), at = key => d.o.reduce((r, x) => join(r, a.lookup(x, key)), BOT);
@@ -282,6 +285,7 @@ const OTHERS = {
     if ((live && element || key === 'length') && o.o.some(x => x.kind === 'array') || live && key === 'prototype' && o.o.some(x => x.kind === 'func')) return null;
     if (o.f) { // some unknown object gets it as well
       a.unknown();
+      if (live) a.accessOn(typeof key === 'string' ? key : null);
       for (const x of live ? [ at('get'), at('set') ] : [ v ]) a.escape(x);
       if (typeof key === 'string') a.writeName(key, live ? ANY : v); else a.renamed(k, live ? ANY : v);
     }
@@ -314,6 +318,7 @@ const OTHERS = {
       if (!f.exists) f.e = has('enumerable') && V.mayTrue(at('enumerable'));
       if (live) {
         a.accessor(f);
+        if (!x.single) f.given = true;
         if (!f.exists) { a.there(f); for (const n of f.readers) a.push(n); }
         for (const [ name, s ] of [ [ 'get', f.getter ], [ 'set', f.setter ] ]) if (has(name)) a.write(s, withFlags(at(name), 0));
       } else {

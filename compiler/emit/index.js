@@ -1590,8 +1590,9 @@ export class Body {
         k => (k.av.f & ~(NIL | BOOL)) === 0 && !k.av.o.length && arrays.every(x => isBot(x.extra.av)) ? none() : any(o));
       const object = o => {
         const names = o.av.o.map(x => this.a.namesOf(x, k.av));
-        if (names.includes(null) || new Set(names.flat()).size > 8 && o.av.o.every(x => x.whole)) return any(o);
-        const all = [ ...new Set(names.flat()) ];
+        const all = names.includes(null) ? null : [ ...new Set(names.flat()) ];
+        // getters are only called where they are asked for by name
+        if (all === null || all.length > 8 && o.av.o.every(x => x.whole && !all.some(s => this.a.gotten(x, s)))) return any(o);
         const b = this.em.conv(k, 'box'), numeric = (k.av.f & NUM) !== 0 && !constOf(k.av);
         if (all.length === 1 && constOf(k.av)) return this.dispatch(o.av.o, o.code, c => this.source(c, all[0], o.code), (v, l) => this.found(i, v, l, o, v => this.assign(i, v)));
         for (const s of all) {

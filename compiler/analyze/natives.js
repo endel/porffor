@@ -65,8 +65,9 @@ const pure = {
     if (e.f & (O | SYM) || e.o.some(x => !V.isTyped(x))) a.unknown();
     const outer = a.joining, seen = a.joining ??= new Set();
     try {
-      for (const x of e.o) if (V.isTyped(x) && !seen.has(x)) {
+      for (const x of e.o) if (!seen.has(x)) {
         seen.add(x);
+        if (!V.isTyped(x)) { converts(a, objOf(x)); continue; }
         x.strung = true;
         a.toPrim(c, i, x, 'string');
       }
@@ -281,6 +282,30 @@ const moved = (a, name, thisv) => {
     if (!name.endsWith('.push') && !a.frozen) x.rewritten = true;
   }
 };
+// accessors and unknown names that come this way
+const named = (a, name, thisv, args) => {
+  if (/^(Object\.(definePropert(y|ies)|setPrototypeOf)|Reflect\.(defineProperty|setPrototypeOf)|Object\.prototype\.__define[GS]etter__)$/.test(name)) {
+    const k = /(defineProperty|__)$/.test(name) ? constOf(args[name.endsWith('__') ? 0 : 1] ?? UNDEF) : null, on = name.endsWith('__') ? thisv : args[0] ?? UNDEF;
+    // a builtin object is no prototype of the program's
+    if (on.f & O || on.o.some(x => x.kind !== 'host')) if (name.endsWith('setPrototypeOf')) a.accessFrom(args[1] ?? UNDEF); else a.accessOn(typeof k?.v === 'string' ? k.v : null);
+  }
+  if (name === 'Object.create' && args[1]) {
+    if (args[1].f & O) a.accessOn(null);
+    for (const x of args[1].o) {
+      const live = v => v.f & O || v.o.some(d => d.kind === 'object' && !(d.leaked || d.extra && !V.isBot(d.extra.av)) ? [ 'get', 'set' ].some(k => d.fields.get(k)?.exists) : true);
+      for (const f of x.fields.values()) if (f.exists && live(a.read(f))) a.accessOn(f.name);
+      if (x.extra && live(a.read(x.extra))) a.accessOn(null);
+    }
+  }
+  if (/^(Object\.(defineProperty|fromEntries)|Reflect\.(defineProperty|set)|Proxy)$/.test(name)) a.renamed(args.length > 1 && name !== 'Proxy' ? args[1] : STRING, args[2] ?? ANY);
+};
+// the same functions, called on something nothing is known of
+const NAMING = { __proto__: null, defineProperty: 'Object.defineProperty', defineProperties: 'Object.defineProperties', create: 'Object.create', fromEntries: 'Object.fromEntries', set: 'Reflect.set', __defineGetter__: 'Object.prototype.__defineGetter__', __defineSetter__: 'Object.prototype.__defineSetter__' };
+export const namingOfAny = (a, key, recv, args) => {
+  const name = NAMING[key];
+  if (!name || args.length < (key === 'fromEntries' ? 1 : key === 'set' ? 3 : 2)) return;
+  named(a, name, recv, args);
+};
 const LENGTHS = /\.prototype\.(push|unshift|\w*[iI]ndex(Of)?|search)$/;
 // these ignore their receiver
 const STATIC = /^(Object|Reflect|JSON|Math|Number|String|Symbol)\.\w+$/;
@@ -291,7 +316,7 @@ export const generalCall = (a, c, i, name, thisv, args, isNew) => {
   const known = !isNew || name === 'RegExp' || name === 'Array' || ERRORS.includes(name) ? effects(a, c, i, name, thisv, args, isNew) : null;
   if (known) return known;
   a.callUnknown(STATIC.test(name) ? args : [ thisv, ...args ]);
-  if (/^(Object\.(defineProperty|fromEntries)|Reflect\.(defineProperty|set)|Proxy)$/.test(name)) a.renamed(args.length > 1 && name !== 'Proxy' ? args[1] : STRING, args[2] ?? ANY);
+  named(a, name, thisv, args);
   if (name === 'Reflect.deleteProperty' && args.length > 1) { const k = args[1].sym ? V.symbolName(args[1].sym) : constOf(args[1])?.v; for (const x of args[0].o) a.removes(x, k == null ? null : String(k)); }
   if (/^(Object\.(defineProperty|defineProperties|assign)|Reflect\.(defineProperty|set))$/.test(name) && args.length > 1) {
     if (args[1].sym) a.defines(V.symbolName(args[1].sym));
