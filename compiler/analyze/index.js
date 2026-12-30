@@ -86,7 +86,7 @@ export class Cls {
     // all are set here so objects have one shape
     this.linked = this.symbols = this.listed = this.named = this.anything = this.symbolRead = this.anyKey = this.anySymbol = this.resized = this.rewritten = this.stored = this.printed = this.opened = this.ctor = this.retired = this.match = this.asked = this.accessors = this.whole = this.strung = this.late = this.moved = this.going = false;
     this.key = this.why = this.up = this.askers = this.cid = this.header = this.taken = this.size = this.keys = this.enumerated = this.digits = this.unnamed = this.deleted = undefined;
-    this.fieldsOf = this.instsSeen = this.instNames = this.numbered = this.anyAccess = this.added = this.lent = this.held = this.kept = this.over = undefined;
+    this.fieldsOf = this.instsSeen = this.instNames = this.numbered = this.anyAccess = this.added = this.lent = this.held = this.kept = this.over = this.takes = undefined;
     this.how = this.callers = this.callable = this.bound = this.source = this.flags = this.type = this.ctx = this.site = this.by = this.crowd = this.gives = this.pairsAt = this.more = this.maker = this.value = undefined;
   }
 }
@@ -3218,13 +3218,23 @@ export class Analysis {
   library(c, i, name, thisv, args, isNew = false) {
     if (!c.fn || !i || isNew !== COLLECTIONS.has(name)) return null;
     const ctx = this.context(c), key = `library ${name} ${args.length} ${c.fn.id} ${i.id}${ctx ? ' in ' + ctx.id : ''}`;
-    if (this.frozen) return c.nodes[i.id]?.general ? null : this.byKey.get(key) ?? null;
+    // one variable can hold lists it is written out for and others, each goes its own way
+    const lists = name.startsWith('Array.prototype.') ? thisv.o : EMPTY;
+    // versions of the function it is in share it, not all of them take it
+    if (this.frozen) { const f = this.byKey.get(key), n = (c.general ?? c).nodes[i.id]; return !c.nodes[i.id]?.general && f?.callers?.has(n) && lists.every(x => f.takes.get(n).has(x)) ? f : null; }
     const n = this.node(c, i);
     if (n.general) return null;
     let f = this.byKey.get(key);
     const how = covers(this, name, thisv, args);
     if (!how || f && f.how !== how) {
-      if (name === 'Array.from' && f?.callers?.has(n)) { n.general = true; f.callers.delete(n); if (!f.callers.size) f.retired = true; }
+      const takes = f?.takes?.get(n);
+      if (takes) for (const x of lists) takes.delete(x);
+      if (f?.callers?.has(n) && !takes?.size) {
+        // what it was already written out for in this turn has to go the general way too
+        if (!lists.length) { n.general = true; this.push(n); }
+        f.callers.delete(n);
+        if (!f.callers.size) f.retired = true;
+      }
       return null;
     }
     if (!f) {
@@ -3236,7 +3246,16 @@ export class Analysis {
       f.ctx = ctx;
     }
     (f.callers ??= new Set()).add(n);
-    f.retired = false;
+    if (lists.length) {
+      let takes = (f.takes ??= new Map()).get(n);
+      if (!takes) f.takes.set(n, takes = new Set());
+      for (const x of lists) takes.add(x);
+    }
+    if (f.retired) {
+      f.retired = false;
+      // what was due meanwhile was passed over
+      for (const t of new Set(this.clones.values())) if (t.cls === f) for (const b of t.ssa.blocks) if (t.reach[b.id]) this.pushBlock(t, b.id);
+    }
     for (const x of [ thisv, ...args ]) for (const o of x.o) if (!o.realm) { (o.askers ??= new Set()).add(n); (o.lent ??= new Map()).set(n, f); }
     return f;
   }
