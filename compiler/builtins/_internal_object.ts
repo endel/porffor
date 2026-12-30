@@ -258,7 +258,8 @@ export const __Porffor_object_newFrom = (proto: any, capacity: i32, at: i32): ob
   }
 
   const obj: object = __Porffor_object_new(capacity);
-  __Porffor_object_setPrototype(obj, proto);
+  // for F.prototype = null it keeps Object.prototype
+  if (Porffor.object.isObject(proto)) __Porffor_object_setPrototype(obj, proto);
   if (Porffor.type(proto) == Porffor.TYPES.object) if (Porffor.IR.loadU16(obj, 6) > 3) {
     Porffor.IR.storeI32(at, 0, Porffor.IR.ptr(proto));
     Porffor.IR.storeI32(at, 4, Porffor.IR.loadU16(obj, 6));
