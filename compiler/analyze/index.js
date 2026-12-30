@@ -671,17 +671,21 @@ export class Analysis {
   }
   // false when it can be more than that
   copyAll(to, from) {
-    if (to.f || !to.o.every(x => x.kind === 'object' && known(x)) || from.f & (S | O) && !(from.f & O) || !from.o.every(x => x.kind === 'object' && known(x) && !x.accessors)) return false;
+    if (to.f || !to.o.every(x => x.kind === 'object' && known(x))) return false;
+    if (from.o.some(x => !known(x))) from = join(OBJECT, V.withFlags(from, from.f, from.o.filter(known)));
     for (const x of [ ...to.o, ...from.o ]) this.expose(x);
     if (from.f & O) { this.unknown(); for (const x of to.o) this.setAny(x, ANY, STRING); }
+    if (from.f & S) for (const x of to.o) this.setAny(x, STRING, STRING);
     for (const y of from.o) {
       if (this.now) (y.enumerated ??= new Set()).add(this.now);
       this.ownFields(y);
       for (const f of [ ...y.fields.values() ]) if (f.exists && f.e !== false && !isPrivate(f.name)) {
-        const v = this.read(f);
+        let v = this.read(f);
+        if (f.accessor) { const g = this.read(f.getter); this.unknown(); v = join(v, isBot(g) ? UNDEF : this.callBack(g, objOf(y, y.single), [])); }
         for (const x of to.o) this.writeField(this.field(x, f.name), v);
       }
-      if (y.extra) { const v = this.read(y.extra); if (!isBot(v)) for (const x of to.o) this.setAny(x, v, STRING); }
+      const v = join(join(y.extra ? this.read(y.extra) : BOT, this.gotAny(y)), y.kind === 'array' ? this.read(y.elem) : BOT);
+      if (!isBot(v)) for (const x of to.o) this.setAny(x, v, STRING);
     }
     return true;
   }
