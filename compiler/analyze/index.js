@@ -1338,6 +1338,8 @@ export class Analysis {
       const p = c.protoSlot.av;
       if (p.f || p.o.length !== 1) this.expose(c); else c.proto = p.o[0];
     }
+    // what is below a prototype of the general form that can be many objects
+    for (const c of this.classes) if (isTyped(c) && c.proto && !c.proto.realm && !c.proto.single && !isTyped(c.proto)) this.expose(c);
     for (const c of new Set(this.clones.values())) {
       for (const i of c.suspects ??= (c.ssa.checked ??= c.ssa.instrs.filter(i => CHECKED.has(i.op) || i.op === 'rt' && i.x.name === 'superget')).filter(i => {
         if (!c.reach[i.b.id]) return false;
@@ -2173,13 +2175,22 @@ export class Analysis {
     if (o.bound && !o.leaked && (key === 'name' || key === 'length') && !this.field(o, key).exists) return key === 'name' ? STRING : V.NUMBER;
     return this.find(o, o, key, c, i, recv);
   }
+  // a prototype in the general form whose property is one thing, or not there: objects with a layout need not look at it
+  stays(p, f, r) {
+    if (!known(p) || !p.single || p.extra || p.anyAccess || p.protoSlot) return false;
+    if (!f.exists) return true;
+    if (f.absent) return false;
+    return f.accessor ? isBot(r) && [ f.getter, f.setter ].every(s => !s || (x => isBot(x) || V.isStatic(x))(this.read(s))) : isBot(r) || V.isStatic(r);
+  }
   find(o, p, key, c, i, recv) {
     if (key === 'length' && p === o && p.kind === 'host' && p.type in V.ELEMENTS) return LENGTH;
     if (key === 'size' && p === o && p.kind === 'host' && (p.type === 'Map' || p.type === 'Set')) return LENGTH;
     const f = this.field(p, key);
     let r = this.read(f);
     if (p === o && this.inExtra(p, key)) return join(join(r, this.read(p.extra)), UNDEF);
-    if (p.loose && p !== o && !p.realm && !o.realm) this.expose(o);
+    if (p.loose && p !== o && !p.realm && !o.realm && !this.stays(p, f, r)) this.expose(o);
+    // a class's own prototype: nothing can replace it
+    if (p.leaked && !p.realm && p.fn?.cls && key === 'prototype' && f.exists && !f.accessor && !f.absent) return r;
     if (p.realm) this.asking(p);
     if (p.loose && (p.realm || p.leaked)) {
       // a name only known at runtime can have been this one
@@ -2502,6 +2513,8 @@ export class Analysis {
       if (x.loose && !x.realm && !known(x)) { this.escape(k); this.unknown(); r = join(r, ANY); continue; }
       const numbered = this.indexes(x, k), names = numbered === null && this.keyStrings(k);
       if (names === null) { this.escape(k); r = join(r, this.anyProp(x, k)); continue; }
+      // beside names made at run time, general code finds a getter
+      if (isTyped(x) && this.namesOf(x, k) === null && [ ...numbered ?? EMPTY, ...this.keyStrings(V.without(k, NUM | NZ)) ?? EMPTY, ...names || EMPTY ].some(s => this.gotten(x, s))) this.expose(x);
       if (numbered) {
         r = join(r, UNDEF);
         for (const n of numbered) r = join(r, this.lookup(x, n, c, i));

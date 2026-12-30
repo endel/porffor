@@ -34,7 +34,7 @@ export default B => {
       if (sup) this.dispatch(o.av.o, o.code, c => ({ text: String(c.id), v: c }), c => {
         if (c.up) this.store(c.up, o.code, this.layout.group(c.up).off, sup);
         const { up } = this.a.protoOf(c);
-        if (up) this.store(up, this.temp('u32', this.source(c, 'prototype', o.code).v.code), this.layout.group(up).off, this.source(sup.av.o[0], 'prototype', sup.code).v);
+        if (up) this.store(up, this.temp('u32', this.source(c, 'prototype', o.code).v.code), this.layout.group(up).off, isTyped(sup.av.o[0]) ? this.source(sup.av.o[0], 'prototype', sup.code).v : this.gen(memberAt(this.operand(sup), literal('prototype'))));
       });
     }, f => {
       const proto = this.gen(memberAt(this.operand(f), literal('prototype')));

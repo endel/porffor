@@ -1,5 +1,5 @@
 // writes analyzed functions as C, one per version
-import { litOf, NoClone, WRAPPED, SOME } from '../analyze/index.js';
+import { known, litOf, NoClone, WRAPPED, SOME } from '../analyze/index.js';
 import { HObj, HOLE } from '../analyze/interp.js';
 import { bindsFirst } from './ops.js';
 import { ELEMENTS, C_TYPES, buffers, AV, ANY, BOT, U, N, S, I, NAN, NZ, ARGS, O, BIG, SYM, TDZ, BOOL, BOOLEAN, NUM, NIL, UNDEF, STRING, OBJECT, join, constAV, constOf, isBot, isTyped, isPrivate, isSymbolName, symbolName, toNumber, withFlags, objOf, LENGTH, NUMBER, isStatic, mayTrue, mayFalse } from '../analyze/value.js';
@@ -1276,7 +1276,7 @@ export class Body {
   throwText(kind, text) { this.named(); return `porf_throw_new(${this.link.errorType(kind)}, ${this.link.message(text)});`; }
 
   accessor(cls, key) {
-    for (let p = cls; p && isTyped(p); p = p.proto) {
+    for (let p = cls; p && (isTyped(p) || p !== cls && !p.realm && known(p)); p = p.proto) {
       if (!p.fields.has(key)) continue;
       const f = this.a.field(p, key);
       if (f.accessor) return f;
