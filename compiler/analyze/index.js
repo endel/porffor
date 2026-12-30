@@ -511,6 +511,8 @@ export class Analysis {
       if (c.value) this.looseSlot(c.value, true);
       if (c.anyAccess) for (const s of [ c.anyAccess.getter, c.anyAccess.setter ]) this.looseSlot(s, true);
       if (c.kept) this.looseSlot(c.kept, true);
+      // unknown code can settle its promise with anything
+      if (c.settles) this.write(c.settles.value, ANY);
       if (c.gives) this.looseSlot(c.gives, true);
       if (c.bound) for (const s of [ c.bound.f, c.bound.self, ...c.bound.args ]) this.looseSlot(s, true);
       if (c.kind === 'host' && c.held) this.looseSlot(c.held, true);
@@ -2809,7 +2811,7 @@ export class Analysis {
   }
 
   awaited(o) {
-    if (o.value) return this.settle(this.read(o.value));
+    if (o.value && !this.ownThen(o)) return this.settle(this.read(o.value));
     if (o.leaked && !o.realm && o.kind === 'object' || o.kind === 'host') { this.unknown(); return ANY; }
     const t = this.lookup(o, 'then');
     if (t.f === U && !t.o.length) return objOf(o, o.single);
@@ -2817,9 +2819,15 @@ export class Analysis {
     this.unknown();
     return ANY;
   }
+  // then is called with functions of the language, whatever it does. the language's own can be wrapped
+  ownThen(o) {
+    const f = this.field(o, 'then'), t = this.lookup(o, 'then');
+    this.read(f);
+    return f.exists || t.f !== 0 || t.o.length !== 1 || t.o[0].native !== 'Promise.prototype.then';
+  }
   settle(v) {
     let r = v.f & O ? ANY : V.withFlags(v, -1, []);
-    for (const o of v.o) r = join(r, o.value ? this.settling?.has(o) ? BOT : this.settleOnce(o) : this.awaited(o));
+    for (const o of v.o) r = join(r, o.value && !this.ownThen(o) ? this.settling?.has(o) ? BOT : this.settleOnce(o) : this.awaited(o));
     return r;
   }
   settleOnce(o) {

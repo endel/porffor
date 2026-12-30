@@ -313,7 +313,7 @@ export const generalCall = (a, c, i, name, thisv, args, isNew) => {
   moved(a, name, thisv);
   // classes extending these make their own
   if (!isNew && /^(\w*Array\.(from|of)|Promise\.\w+)$/.test(name) && thisv.o.some(x => x.kind === 'func')) { a.callUnknown([ thisv, ...args ]); return OBJECT; }
-  const known = !isNew || name === 'RegExp' || name === 'Array' || ERRORS.includes(name) ? effects(a, c, i, name, thisv, args, isNew) : null;
+  const known = !isNew || /^(Promise|WeakRef|FinalizationRegistry|RegExp)$/.test(name) || name === 'Array' || name in V.ELEMENTS || ERRORS.includes(name) ? effects(a, c, i, name, thisv, args, isNew) : null;
   if (known) return known;
   a.callUnknown(STATIC.test(name) ? args : [ thisv, ...args ]);
   named(a, name, thisv, args);

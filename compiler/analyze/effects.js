@@ -171,8 +171,11 @@ const through = (a, f, v, args) => {
   if (a.now && !a.frozen) a.looseSlot(a.thrownBy(a.now), true); // what they throw rejects it
   return f.f & ~O ? join(r, v) : r;
 };
+// a function the runtime calls: what it throws goes to a promise, or to a handler of what nothing catches
+const hands = (a, f, args) => { a.callBack(f, UNDEF, args); if (a.now && !a.frozen) a.looseSlot(a.thrownBy(a.now), true); };
 const same = (a, c, i, t, [ x ]) => { expose(a, x); return x; };
 const asks = (a, c, i, t, args) => { expose(a, t.f === undefined ? null : t, ...args); return BOOLEAN; };
+const registries = t => !t.f && t.o.length > 0 && t.o.every(x => x.type === 'FinalizationRegistry' && x.kept && !x.leaked);
 const OTHERS = {
   __proto__: null,
   // callbacks run later
@@ -186,13 +189,13 @@ const OTHERS = {
   },
   'Promise.prototype.catch': (a, c, i, t, args) => {
     const v = settled(a, t);
-    if (!v) return null;
+    if (!v || t.o.some(x => a.ownThen(x))) return null;
     a.unknown();
     return promise(a, i, join(v, through(a, args[0], BOT, [ ANY ])));
   },
   'Promise.prototype.finally': (a, c, i, t, args) => {
     const v = settled(a, t);
-    if (!v) return null;
+    if (!v || t.o.some(x => a.ownThen(x))) return null;
     a.unknown();
     through(a, args[0], BOT, []);
     return promise(a, i, v);
@@ -270,6 +273,69 @@ const OTHERS = {
     const e = a.iterated(args[0]);
     return list(a, i, args.length > 1 ? calls(a, args[1], args[2], [ e, LENGTH ]) : e);
   },
+  'Promise.resolve': (a, c, i, t, [ v ]) => {
+    if (t.f || !t.o.length || t.o.some(x => x.native !== 'Promise')) return null;
+    if (v?.o.length || v?.f & O) a.unknown();
+    // a promise is given back as it is, one from elsewhere too
+    const same = v && !(v.f & O) ? v.o.filter(x => x.type === 'Promise') : [], made = v && same.length && !v.f && same.length === v.o.length ? null : promise(a, i, v ? a.settle(v) : UNDEF);
+    return made ? join(made, withFlags(v ?? UNDEF, O, same)) : v;
+  },
+  'ArrayBuffer.isView': asks,
+  WeakRef: (a, c, i, t, args, isNew) => {
+    const v = args[0];
+    if (!isNew || !v) return null;
+    if (v.f & ~O) a.throws('TypeError');
+    expose(a, v);
+    const x = a.collection(i.x.node, 'WeakRef');
+    a.write(x.held, v);
+    return objOf(x);
+  },
+  'WeakRef.prototype.deref': (a, c, i, t) => t.f || !t.o.length || t.o.some(x => x.type !== 'WeakRef' || !x.held || x.leaked) ? null : t.o.reduce((r, x) => join(r, a.read(x.held)), UNDEF),
+  FinalizationRegistry: (a, c, i, t, args, isNew) => {
+    const f = args[0];
+    if (!isNew || !f || f.f || !f.o.length || !f.o.every(x => x.kind === 'func')) return null;
+    const x = a.collection(i.x.node, 'FinalizationRegistry');
+    a.write(x.kept, f);
+    // the runtime has to find it a function, called or not
+    for (const y of f.o) a.expose(y);
+    return objOf(x);
+  },
+  'FinalizationRegistry.prototype.register': (a, c, i, t, args) => {
+    if (!registries(t)) return null;
+    a.unknown();
+    for (const v of args) expose(a, v);
+    for (const x of t.o) hands(a, a.read(x.kept), [ args[1] ?? UNDEF ]);
+    return UNDEF;
+  },
+  'FinalizationRegistry.prototype.unregister': (a, c, i, t, args) => { if (!registries(t)) return null; for (const v of args) expose(a, v); return BOOLEAN; },
+  // new Promise(f): f gets functions that settle it
+  Promise: (a, c, i, t, args, isNew) => {
+    const f = args[0];
+    if (!isNew || !f || f.f || !f.o.length || !f.o.every(x => x.kind === 'func')) return null;
+    const p = promise(a, i, BOT), self = p.o[0];
+    const settler = name => a.keyed(`${name} ${self.id}`, () => {
+      const does = a.newCls('native', a.clsOf(a.realm.FunctionPrototype), name);
+      does.native = `${name} a promise`;
+      does.realm = does.loose = true;
+      const x = a.newCls('host', a.clsOf(a.realm.FunctionPrototype), 'bound');
+      x.type = 'bound';
+      x.callable = x.alloc = true;
+      x.bound = { f: new Slot('settles'), self: new Slot('promise'), args: [] };
+      x.bound.f.av = objOf(does);
+      x.bound.self.av = p;
+      if (name === 'resolve') x.settles = self;
+      return x;
+    });
+    hands(a, f, [ objOf(settler('resolve')), objOf(settler('reject')) ]);
+    return p;
+  },
+  'resolve a promise': (a, c, i, t, [ v ]) => {
+    if (v?.o.length || v?.f & O) a.unknown();
+    for (const p of t.o) a.write(p.value, v ? a.settle(v) : UNDEF);
+    return UNDEF;
+  },
+  // what catches it gets anything
+  'reject a promise': (a, c, i, t, args) => { for (const v of args) a.escape(v); return UNDEF; },
   'Object.defineProperty': (a, c, i, t, [ o, k, d ]) => {
     // those unknown code has are like any unknown object
     for (const x of o.o) if (!known(x) && !x.realm) a.loosen(x);
