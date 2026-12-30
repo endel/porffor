@@ -290,7 +290,8 @@ export class Linker {
     const line = x => lines.push(`  ${x.text};`), found = `  if (${made}) return ${own ? convert(C.ptr, own) : made};`;
     f.guard ??= { params: [], body: [ { text: found } ] };
     lines.push(found);
-    if (own) lines.push(`  ${made} = 1;`, `  const jsval o = ${this.call('__Porffor_object_underlying', [ own ]).text};`);
+    // what it has from the start isn't given to it, see __Porffor_object_guard
+    if (own) lines.push(`  ${made} = 1;`, `  const jsval o = ${this.call('__Porffor_object_underlying', [ own ]).text};`, '  u8* const flags = MEM + (u32)o.val + 4, native = *flags & 4;', '  *flags &= ~4;');
       else lines.push(`  const jsval o = ${this.call('__Porffor_object_new', [ piece(C.i32, String(o.props.length)) ]).text};`, `  ${made} = (u32)o.val;`);
     // names like 0 on these show through holes of arrays
     if (/^__(Object|Array)_prototype$/.test(o.name)) lines.push(`  *(u8*)(MEM + ${made} + 4) = 2;`);
@@ -301,6 +302,7 @@ export class Linker {
       const key = p.symbol ? this.wellKnown(p.key) : this.text(p.key, self), value = p.object === o.name ? obj : this.constant(p, self), flags = piece(C.i32, String(p.flags));
       line(p.accessor ? this.call('__Porffor_object_defineAccessor', [ obj, key, value, p.set ? this.functionValue(p.set) : undef, flags ]) : this.call(add, [ obj, key, value, flags ]));
     }
+    if (own) lines.push('  *flags |= native;');
     lines.push(`  return ${own ? convert(C.ptr, own) : made};`);
     return lines.join('\n');
   }

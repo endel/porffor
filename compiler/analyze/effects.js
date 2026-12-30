@@ -377,8 +377,9 @@ const OTHERS = {
   },
   // what catches it gets anything
   'reject a promise': (a, c, i, t, args) => { for (const v of args) a.escape(v); return UNDEF; },
-  'Object.defineProperty': (a, c, i, t, [ o, k, d ]) => {
+  'Object.defineProperty': (a, c, i, t, [ o = UNDEF, k, d ]) => {
     // those unknown code has are like any unknown object
+    for (const x of o.o) if (!known(x)) a.alters(x, k?.sym ? symbolName(k.sym) : typeof constOf(k ?? UNDEF)?.v === 'string' ? constOf(k).v : null);
     for (const x of o.o) if (!known(x) && !x.realm) a.loosen(x);
     if (o.o.some(x => !known(x) && !x.realm)) o = join(OBJECT, withFlags(o, o.f, o.o.filter(x => known(x) || x.realm)));
     if (!d || o.f & ~O || !o.f && !o.o.length || d.f || !d.o.length || !d.o.every(x => known(x) && x.kind === 'object' && !x.accessors && !x.protoSlot && (!x.proto || x.proto.realm))) return null;

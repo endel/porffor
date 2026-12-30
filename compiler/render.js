@@ -283,7 +283,7 @@ export default ({ funcs, data = [], dataUnits = [], variables = [], entry = null
   const isCoro = f => !!(f && (f.async || f.generator));
   const needsCoro = f => !!(f && (f.generator || (f.async && f.hasAwait)));
   const isSyncAsync = f => !!(f && f.async && !f.generator && !needsCoro(f));
-  const fnFlags = f => f ? (coroFlags(f) | (f.returnType != null ? 1 << 3 : 0) | (f.constr ? 1 << 4 : 0) | (f.constr && !f.strict && !f.internal ? 1 << 6 : 0) | (f.onlyConstr ? 1 << 7 : 0)) : 0;
+  const fnFlags = f => f ? (coroFlags(f) | (f.returnType != null ? 1 << 3 : 0) | (f.constr ? 1 << 4 : 0) | (f.internal ? 1 << 5 : 0) | (f.constr && !f.strict && !f.internal ? 1 << 6 : 0) | (f.onlyConstr ? 1 << 7 : 0)) : 0;
   // dynamic calls with few args pass them in registers to a per-func thunk, found through a table
   // callee, argument count and this fill the rest of the argument registers
   const DYN_REGS = REGISTERS;
@@ -1097,7 +1097,7 @@ ${st}PORF_THK_ATTR PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
 
   // per-function metadata tables, emitted before bodies so __Porffor_funcLut_* can read them.
   // porf_fnflags: bits 0-2 coroutine dispatch (masked off in porf_call_dynamic), bit 3 callable,
-  // bit 4 constructor, funcLut.flags is flags >> 3: callable, constructor, sloppy (8) and class (16)
+  // bit 4 constructor, funcLut.flags is flags >> 3: callable, constructor, of the language (4), sloppy (8) and class (16)
   link.push(`${st}const u8 porf_fnflags[] = { ${linkFuncs.map(fnFlags).join(', ') || '0'} };\n`);
   if (usesSyncAsync) link.push(`${st}const u8 porf_fnneeds_coro[] = { ${linkFuncs.map(f => needsCoro(f) ? 1 : 0).join(', ') || '0'} };\n`);
   link.push(`${st}const u16 porf_fnlen[] = { ${linkFuncs.map(f => f.jsLength ?? 0).join(', ') || '0'} };\n`);
@@ -4778,6 +4778,7 @@ ${toStr ? `PORF_CC jsval ${toStr}(jsval);
 ` : ''}\
 ${st}u64 (PORF_CC *porf_typed_text)(u64) = NULL;
 ${st}u64 (PORF_CC *porf_typed_copy)(u64) = NULL;
+${st}i32 porf_bare = 0;
 ${fatal ? `PORF_CC jsval ${fatal}(jsval);
 ` : ''}\
 // an array in itself is empty there
@@ -4828,6 +4829,17 @@ ${toStr ? `
 // internal throws construct a standard error (message jsval at +0, like the error
 // builtins) so a caught internal error behaves identically to a \`new X(msg)\` one
 ${sti}u32 porf_alloc(u32 bytes, u32 typeId);
+// what the compiler took for granted turned out wrong: said even where the program catches the error
+${st}PORF_NOINLINE void porf_refused(u32 text, i32 type) {
+  static u32 said = 0;
+  if (++said > 20u) return;
+  fputs("porffor: ", stderr);
+  for (u32 i = 0, n = *(u32*)(MEM + text); i < n; i++) {
+    const u16 c = type == ${TYPES.string} ? porf_load_un_u16(MEM + text + 4 + i * 2) : MEM[text + 4 + i];
+    fputc(c < 128 ? (int)c : '?', stderr);
+  }
+  fputc('\\n', stderr);
+}
 PORF_NORETURN ${st}void porf_throw_new(i32 errType, u32 msgId) {
   const u32 p = porf_alloc(8, (u32)errType);
   *(jsbits*)(MEM + p) = JV_PATTERN | ((u64)${TYPES.bytestring} << 43) | msgId;

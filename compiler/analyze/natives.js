@@ -299,11 +299,17 @@ const named = (a, name, thisv, args) => {
   }
   if (/^(Object\.(defineProperty|fromEntries)|Reflect\.(defineProperty|set)|Proxy)$/.test(name)) a.renamed(args.length > 1 && name !== 'Proxy' ? args[1] : STRING, args[2] ?? ANY);
 };
+// functions that get onto an object this way are called by the names they have there
+const naming = (a, name, thisv, args) => {
+  const at = (v, k) => (v?.o ?? []).reduce((r, x) => join(r, a.lookup(x, k)), v?.f & O ? OBJECT : V.BOT), named = k => k?.sym ? V.symbolName(k.sym) : typeof constOf(k ?? UNDEF)?.v === 'string' ? constOf(k).v : null;
+  if (/^(Object|Reflect)\.(define|set|assign|delete)|__define/.test(name)) for (const x of (name.endsWith('__') ? thisv : args[0])?.o ?? []) a.alters(x, /define(Property|\w+__)$|\.(set|deleteProperty)$/.test(name) ? named(args[name.endsWith('__') ? 0 : 1]) : null);
+};
 // the same functions, called on something nothing is known of
 const NAMING = { __proto__: null, defineProperty: 'Object.defineProperty', defineProperties: 'Object.defineProperties', create: 'Object.create', fromEntries: 'Object.fromEntries', set: 'Reflect.set', __defineGetter__: 'Object.prototype.__defineGetter__', __defineSetter__: 'Object.prototype.__defineSetter__' };
 export const namingOfAny = (a, key, recv, args) => {
   const name = NAMING[key];
   if (!name || args.length < (key === 'fromEntries' ? 1 : key === 'set' ? 3 : 2)) return;
+  naming(a, name, recv, args);
   named(a, name, recv, args);
 };
 const LENGTHS = /\.prototype\.(push|unshift|\w*[iI]ndex(Of)?|search)$/;
@@ -316,6 +322,7 @@ const callGeneral = (a, c, i, name, thisv, args, isNew) => {
   if (!isNew && /^(\w*Array\.(from|of)|Promise\.\w+)$/.test(name) && thisv.o.some(x => x.kind === 'func')) { a.callUnknown([ thisv, ...args ]); return OBJECT; }
   const known = !isNew || /^(Promise|WeakRef|FinalizationRegistry|RegExp)$/.test(name) || name === 'Array' || name in V.ELEMENTS || ERRORS.includes(name) ? effects(a, c, i, name, thisv, args, isNew) : null;
   if (known) return known;
+  naming(a, name, thisv, args);
   a.callUnknown(STATIC.test(name) ? args : [ thisv, ...args ]);
   named(a, name, thisv, args);
   if (name === 'Reflect.deleteProperty' && args.length > 1) { const k = args[1].sym ? V.symbolName(args[1].sym) : constOf(args[1])?.v; for (const x of args[0].o) a.removes(x, k == null ? null : String(k)); }

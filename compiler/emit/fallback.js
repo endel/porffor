@@ -815,6 +815,7 @@ export default (Body, Emitter) => {
     let any = false;
     if (!st.touched) {
       st.touched = true;
+      if (!this.main) this.guardNatives(() => st.guard ??= open('#statics_guard'));
       for (const [ o, keys ] of this.a.it.touched) for (const k of keys) {
         const p = o.props.get(k);
         if (!p || p.at || typeof k !== 'string') continue;
@@ -853,7 +854,7 @@ export default (Body, Emitter) => {
       }
       if (n === 0) {
         const keys = this.plainStatic(o);
-        if (keys === null) this.makeStatic(o, first, st.make, st.fill);
+        if (keys === null) { this.makeStatic(o, first, st.make, st.fill); this.guardStatic(o, first, () => st.guard ??= open('#statics_guard')); }
         else {
           const l = alike.get(keys);
           if (l) l.push([ o, first ]); else alike.set(keys, [ [ o, first ] ]);
@@ -999,6 +1000,31 @@ export default (Body, Emitter) => {
     make.line('}');
     fill.line('}');
   };
+  // names one of the language's objects or a class's prototype isn't to be given, as __Porffor_object_guardNames takes them
+  E.guardList = function (all, chain = false) {
+    const { image } = this, symbols = all.filter(isSymbolName), names = all.filter(x => !isSymbolName(x)).map(hashOf), first = 24 + (names.length + 1 >> 1) * 8;
+    if (names.includes(null)) throw new Error('a name without a hash');
+    const list = image.alloc(first + symbols.length * 8);
+    [ 0, 0, chain ? 1 : 0, names.length, symbols.length, 0, ...names ].forEach((x, k) => image.set(list + k * 4, x));
+    symbols.forEach((x, k) => image.box(list + first + k * 8, symbolOf(x)));
+    return { av: NUMBER, rep: 'i32', code: `(int)(IMG + ${list})` };
+  };
+  E.guardStatic = function (o, at, guard) {
+    const taken = this.a.takenNames(this.a.clsOf(o));
+    if (taken) guard().builtinVoid('__Porffor_object_guardNames', [ { av: ANY, rep: 'box', code: at }, this.guardList(taken.names, taken.chain) ]);
+  };
+  // all functions of the language share a list, those the program itself gives names have their own
+  E.guardNatives = function (guard) {
+    const { classes } = this.a, bare = new Set([ ...this.a.bare ].filter(k => isBot(this.a.wildSlot(k).av)));
+    if (!bare.size) return;
+    this.bare = this.guardList([ ...bare ]).code;
+    for (const c of classes) if (c.realm && c.kind === 'native' && c.single) {
+      const own = new Set([ ...c.fields.values() ].filter(f => f.runtime && f.exists).map(f => f.name).concat([ ...this.a.it.touched.get(c.single) ?? [] ]));
+      if (!own.size && !c.anyName) continue;
+      const b = guard();
+      b.builtinVoid('__Porffor_object_guardNames', [ b.builtin('__Porffor_object_underlying', [ b.gen(this.realmNode(c.single)) ], OBJECT), this.guardList(c.anyName ? [] : [ ...bare ].filter(x => !own.has(x))) ]);
+    }
+  };
   E.finish = function () {
     const st = this.start;
     if (!st) return;
@@ -1006,7 +1032,8 @@ export default (Body, Emitter) => {
     let s = '';
     if (this.uncaught) s = `porf_typed_text = ${this.uncaught};\n`;
     if (this.prints) s += `porf_typed_copy = ${this.prints};\n`;
-    for (const b of [ st.make, st.link, st.fill ]) if (b) { b.end(''); s += `\x01F${b.f.index}\x01();\n`; }
+    for (const b of [ st.make, st.link, st.fill, st.guard ]) if (b) { b.end(''); s += `\x01F${b.f.index}\x01();\n`; }
+    if (this.bare) s += `porf_bare = ${this.bare};\n`;
     this.entry.text = this.entry.text.replace(/goto Lb0;$/, () => `${s}goto Lb0;`);
   };
   B.finishProgram = function () {

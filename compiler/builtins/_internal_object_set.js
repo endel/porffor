@@ -96,6 +96,7 @@ ${dynamic ? `  if (Porffor.IR.loadU16(obj, 6) == 0) __Porffor_object_learnEntry(
 export const ${name} = (_obj: any, key: any, value: any): any => {
   const trueType: i32 = Porffor.type(_obj);
   if (trueType == Porffor.TYPES.object) if (Porffor.IR.ptr(_obj) != 0) {
+    if (Porffor.IR.loadU8(_obj, 4) & 0b10000) __Porffor_object_guard(_obj, key = ecma262.ToPropertyKey(key), 0);
     const entryPtr: i32 = __Porffor_object_knownEntry(_obj, key);
     if (entryPtr != 0) if ((Porffor.IR.loadU8(entryPtr, 16) & 0b1001) == 0b1000) {
       Porffor.IR.storeUnF64(entryPtr, 8, value);

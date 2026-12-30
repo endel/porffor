@@ -32,6 +32,7 @@ const moreFlags = {
   'include=dir,...': 'Also compile the files in these directories, for computed requires',
   'expose-gc': 'Define gc()',
   'no-gc': 'Never collect garbage',
+  'no-names': 'Do not find methods by name, for programs that change classes through names made at runtime',
   'compress-data': 'Compress static data in the output',
   'compiler=cmd': 'C compiler (default: $CC, or clang or cc)',
   'cxx=cmd': 'C++ compiler (default: $CXX, or clang++ or c++)',

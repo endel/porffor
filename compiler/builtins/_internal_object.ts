@@ -753,7 +753,10 @@ export const __Porffor_object_appendLearn = (obj: any, key: any, hash: i32, shap
 let namedKey: boolean = false;
 // adds an absent key with flags, returns its index (the caller writes the value or accessor pair)
 export const __Porffor_object_add = (obj: any, key: any, hash: i32, flags: i32): i32 => {
-  __Porffor_object_icInvalidate(obj);
+  if (Porffor.IR.loadU8(obj, 4) & 0b10000) {
+    __Porffor_object_guard(obj, key, hash);
+    icEpoch += 1;
+  }
   if (Porffor.IR.loadU8(obj, 4) & 0b0010) {
     const keyType: i32 = Porffor.type(key);
     if (Porffor.fastOr(keyType == Porffor.TYPES.string, keyType == Porffor.TYPES.bytestring)) {
@@ -824,6 +827,7 @@ export const __Porffor_object_reshape = (obj: any, at: i32, or: i32, and: i32): 
 };
 
 export const __Porffor_object_setSlotFlags = (obj: any, i: i32, flags: i32): void => {
+  if (Porffor.IR.loadU8(obj, 4) & 0b10000) __Porffor_object_guard(obj, __Porffor_object_slotKey(obj, i), __Porffor_object_slotHash(obj, i));
   if (Porffor.IR.loadU16(obj, 6) != 0) {
     if (__Porffor_object_slotFlags(obj, i) == flags) return;
     if (__Porffor_object_reshape(obj, i, flags, 0)) return;
@@ -866,6 +870,60 @@ export const __Porffor_object_icEpoch = (): i32 => icEpoch;
 
 export const __Porffor_object_icInvalidate = (obj: any): void => {
   if (Porffor.IR.loadU8(obj, 4) & 0b10000) icEpoch += 1;
+};
+
+// prototypes of classes whose names the compiler took to stay as they are, a list of
+//  [object, next, inherits the same, names, symbols, 0], then hashes of the names, then the symbols as values
+let guards: i32 = 0;
+let guardsEnd: i32 = 0;
+export const __Porffor_object_guardNames = (obj: any, list: i32): void => {
+  const ptr: i32 = Porffor.IR.ptr(obj);
+  Porffor.IR.storeI32(list, 0, ptr);
+  Porffor.IR.storeI32(list, 4, guards);
+  guards = list;
+  if (ptr > guardsEnd) guardsEnd = ptr;
+  __Porffor_object_icFlagProto(obj);
+};
+
+export const __Porffor_object_guardOf = (obj: any): i32 => {
+  const ptr: i32 = Porffor.IR.ptr(obj);
+  if (ptr > guardsEnd) return 0;
+  let list: i32 = guards;
+  while (Porffor.fastAnd(list != 0, Porffor.IR.loadI32(list, 0) != ptr)) list = Porffor.IR.loadI32(list, 4);
+  return list;
+};
+
+// what was taken for granted at compile time is no longer so
+export const __Porffor_object_refuse = (text: any): void => {
+  const at: i32 = Porffor.IR.ptr(text), type: i32 = Porffor.type(text);
+  Porffor.c`porf_refused((u32)${at}, ${type});`;
+  throw new TypeError(text);
+};
+
+// for objects on a cached chain, before a name is given to one or changed there by a name made at runtime
+export const __Porffor_object_guard = (obj: any, key: any, hash: i32): void => {
+  if (hash == 0) hash = __Porffor_object_hash(key);
+  let list: i32 = __Porffor_object_guardOf(obj);
+  if ((Porffor.IR.loadU8(obj, 4) & 0b0101) == 0b0100) {
+    // functions of the language share theirs, of names they don't have
+    if (list == 0) Porffor.c`${list} = porf_bare;`;
+    if (list != 0) if (__Porffor_object_find(obj, key, hash) != 0) return;
+  }
+  if (list == 0) return;
+  const names: i32 = Porffor.IR.loadI32(list, 12);
+  let at: i32 = list + 24;
+  if (Porffor.type(key) == Porffor.TYPES.symbol) {
+    at += (names + 1 >> 1) * 8;
+    for (let i: i32 = Porffor.IR.loadI32(list, 16); i > 0; i--) {
+      if (Porffor.IR.loadI32(at, 0) == Porffor.IR.ptr(key)) __Porffor_object_refuse('A symbol was given to a class or a function of the language by code the compiler could not follow, build with --no-names');
+      at += 8;
+    }
+    return;
+  }
+  for (let i: i32 = names; i > 0; i--) {
+    if (Porffor.IR.loadI32(at, 0) == hash) __Porffor_object_refuse('The name ' + key + ' was given to a class or a function of the language by code the compiler could not follow, build with --no-names');
+    at += 4;
+  }
 };
 
 export const __Porffor_object_icFlagProto = (obj: any): void => {
@@ -1222,7 +1280,8 @@ export const __Porffor_object_underlying = (_obj: any): any => {
       __Porffor_object_fastAdd(underlying, 'length', __Porffor_funcLut_length(obj), 0b0010);
       __Porffor_object_fastAdd(underlying, 'name', __Porffor_funcLut_name(obj), 0b0010);
 
-      if (underlyingBound != 0) underlyingBound = 0;
+      const bound: boolean = underlyingBound != 0;
+      if (bound) underlyingBound = 0;
         else if (ecma262.IsConstructor(_obj)) { // constructor
         const proto: object = __Porffor_object_new(1);
         __Porffor_object_fastAdd(underlying, 'prototype', proto, (__Porffor_funcLut_flags(_obj) & 0b10000) != 0 ? 0 : 0b1000);
@@ -1245,6 +1304,8 @@ export const __Porffor_object_underlying = (_obj: any): any => {
           }
         }
       }
+      // of the language, unlike what bind makes: other names are asked for first, see __Porffor_object_guard
+      if (!bound) if ((__Porffor_funcLut_flags(_obj) & 0b100) != 0) Porffor.IR.storeU8(underlying, 4, Porffor.IR.loadU8(underlying, 4) | 0b10100);
     }
 
     if (Porffor.fastAnd(objType >= Porffor.TYPES.error, objType <= Porffor.TYPES.suppressederror)) {
@@ -1391,7 +1452,11 @@ export const __Porffor_object_setPrototype = (obj: any, proto: any): void => {
       if (Porffor.fastAnd(Porffor.IR.ptr(obj) != Porffor.IR.ptr(__Object_prototype), Porffor.IR.ptr(proto) != Porffor.IR.ptr(__Object_prototype))) Porffor.c`porf_index_keys = 1;`;
     }
     if (Porffor.type(proto) == Porffor.TYPES.stringobject) __Porffor_string_toPrototype(proto);
-    __Porffor_object_icInvalidate(obj);
+    if (Porffor.IR.loadU8(obj, 4) & 0b10000) {
+      const list: i32 = __Porffor_object_guardOf(obj);
+      if (list != 0) if (Porffor.fastAnd(Porffor.IR.loadI32(list, 8) != 0, Porffor.IR.loadI32(obj, 8) != Porffor.IR.ptr(proto))) __Porffor_object_refuse('What a class inherits from was changed by code the compiler could not follow, build with --no-names');
+      icEpoch += 1;
+    }
     const old: i32 = Porffor.IR.loadU16(obj, 6);
     if (old != 0) {
       // the same keys from the new prototype's root
@@ -1596,7 +1661,10 @@ export const __Porffor_object_markAllSetKeys = (obj: any): void => {
 };
 
 export const __Porffor_object_slotWriteAccessor = (obj: any, i: i32, get: i32, set: i32): void => {
-  __Porffor_object_icInvalidate(obj);
+  if (Porffor.IR.loadU8(obj, 4) & 0b10000) {
+    __Porffor_object_guard(obj, __Porffor_object_slotKey(obj, i), __Porffor_object_slotHash(obj, i));
+    icEpoch += 1;
+  }
   const ptr: i32 = __Porffor_object_slotPtr(obj, i);
   Porffor.IR.storeI32(ptr, 0, get);
   Porffor.IR.storeI32(ptr, 4, set);
@@ -2532,6 +2600,7 @@ export const __Porffor_object_define = (obj: any, key: any, value: any, flags: i
   } else {
     // existing entry, check and maybe modify it
     const tail: i32 = __Porffor_object_slotFlags(obj, slot - 1);
+    if (Porffor.IR.loadU8(obj, 4) & 0b10000) __Porffor_object_guard(obj, key, hash);
 
     if ((tail & 0b0010) == 0) {
       // not already configurable, check to see if we can redefine
@@ -2679,6 +2748,7 @@ export const __Porffor_object_deleteWith = (obj: any, key: any, strict: i32): bo
     return false;
   }
 
+  if (Porffor.IR.loadU8(obj, 4) & 0b10000) __Porffor_object_guard(obj, Porffor.as(Porffor.IR.loadI32(entryPtr, 4), Porffor.IR.loadU8(entryPtr, 18)), Porffor.IR.loadI32(entryPtr, 0));
   __Porffor_object_removeEntry(obj, entryPtr);
   return true;
 };

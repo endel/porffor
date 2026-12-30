@@ -1,4 +1,4 @@
-const onByDefault = [ 'lazyObjects', 'ic' ];
+const onByDefault = [ 'lazyObjects', 'ic', 'names' ];
 
 const nameToKey = x => (x === 'secure' ? 'safe' : x).replace(/[a-z]-[a-z]/g, y => `${y[0]}${y[2].toUpperCase()}`);
 
