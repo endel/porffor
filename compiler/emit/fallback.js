@@ -227,7 +227,7 @@ export default (Body, Emitter) => {
     if (i.op === 'callm' && thisv && !thisv.av.o.some(isTyped) && name.endsWith('.prototype.' + i.x.key)) return this.finishCall(i, callOf(member(this.operand(thisv), i.x.key), this.operands(args)), done);
     if (callee.type === 'MemberExpression' && !/\.prototype\./.test(name)) {
       const owner = this.a.realm.globals.get(name.slice(0, name.indexOf('.')));
-      const own = !thisv || (thisv.av.f ? !name.startsWith('Promise.') : thisv.av.o.every(x => x.realm && (x.kind !== 'native' || x.single === owner)));
+      const own = !thisv || (thisv.av.f ? !/^(?:Promise|\w+Array)\./.test(name) : thisv.av.o.every(x => x.realm && (x.kind !== 'native' || x.single === owner)));
       return this.finishCall(i, callOf(own ? callee : this.operand(this.gen(callee)), this.operands(args), own ? undefined : this.operand(thisv)), done);
     }
     if (callee.type !== 'MemberExpression') return this.finishCall(i, callOf(callee, this.operands(args), name.includes('.prototype.') && thisv ? this.operand(thisv) : undefined), done);

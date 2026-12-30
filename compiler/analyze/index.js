@@ -2784,7 +2784,7 @@ export class Analysis {
         x.stored = true;
         continue;
       }
-      if (x.kind === 'host' && x.type in V.ELEMENTS && !(k.f & ~(NUM | NZ | U)) && !k.o.length && !(v.f & (O | BIG | SYM)) && !v.o.length) continue;
+      if (x.kind === 'host' && x.type in V.ELEMENTS && !(k.f & ~(NUM | NZ | U)) && !k.o.length && !(v.f & (O | BIG | SYM))) { if (v.o.length) converts(this, v); continue; }
       const names = x.loose && !x.realm && !known(x) ? null : this.keyStrings(k);
       if (names === null) {
         if (this.named(x) || x.loose && known(x)) { this.setAny(x, v, k); continue; }

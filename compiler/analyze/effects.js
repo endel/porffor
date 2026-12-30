@@ -136,8 +136,8 @@ const goes = give => (a, c, i, t, args) => {
   const e = elements(a, t), r = calls(a, args[0], args[1], [ e, LENGTH, t ]);
   return give(a, i, r, e, t);
 };
-const reduce = (a, c, i, t, args) => {
-  const e = elements(a, t), acc = a.node(c, i).acc ??= new Slot('so far'), was = acc.av;
+const reduce = (a, c, i, t, args, e = elements(a, t)) => {
+  const acc = a.node(c, i).acc ??= new Slot('so far'), was = acc.av;
   acc.av = join(acc.av, args.length > 1 ? args[1] : e);
   acc.av = join(acc.av, calls(a, args[0], UNDEF, [ acc.av, e, LENGTH, t ]));
   if (acc.av !== was) a.push(a.node(c, i));
@@ -169,8 +169,8 @@ const ARRAY = {
   flatMap: goes((a, i, r) => expose(a, r) ?? list(a, i, r.o.reduce((s, x) => join(s, x.kind === 'array' ? a.read(x.elem) : objOf(x)), withFlags(r, -1, [])))),
   flat: (a, c, i, t, args) => { if (args.length) return null; const e = elements(a, t); expose(a, e); return list(a, i, e.o.reduce((s, x) => join(s, x.kind === 'array' ? a.read(x.elem) : objOf(x)), withFlags(e, -1, []))); },
   reduce, reduceRight: reduce,
-  sort: (a, c, i, t, args) => { const e = elements(a, t); if (args.length && (args[0].f !== U || args[0].o.length)) calls(a, args[0], UNDEF, [ e, e ]); else converts(a, e); return withFlags(t, 0); },
-  toSorted: (a, c, i, t, args) => { if (!args.length) return null; const e = elements(a, t); calls(a, args[0], UNDEF, [ e, e ]); return list(a, i, e); }
+  sort: (a, c, i, t, args) => { const e = elements(a, t); converts(a, args.length && (args[0].f !== U || args[0].o.length) ? calls(a, args[0], UNDEF, [ e, e ]) : e); return withFlags(t, 0); },
+  toSorted: (a, c, i, t, args) => { if (!args.length) return null; const e = elements(a, t); converts(a, calls(a, args[0], UNDEF, [ e, e ])); return list(a, i, e); }
 };
 
 // null when getting them can run code
@@ -571,6 +571,78 @@ export const effects = (a, c, i, name, thisv, args, isNew = false) => {
   return ARRAY[key](a, c, i, thisv, args);
 };
 
+// typed arrays only take numbers from what they are made of, null when getting them runs more than valueOf
+// what an object read as a list gives: nothing without a length
+const listed = (a, x) => {
+  const n = a.lookup(x, 'length');
+  if (n.f !== U || n.o.length) return own(a, objOf(x));
+  a.expose(x);
+  return BOT;
+};
+// what is in v becomes the numbers of a typed array
+const numbers = (a, v, f, self) => {
+  if (v.f & (V.SYM | V.BIG)) a.throws('TypeError');
+  if (v.f & O) a.unknown();
+  let e = v.f & O ? ANY : v.f & S ? join(NUMBER, STRING) : NUMBER;
+  for (const x of v.o) {
+    if (x.kind === 'native' || x.kind === 'host' && (x.type in V.ELEMENTS || x.type === 'ArrayBuffer' || x.type === 'SharedArrayBuffer')) continue;
+    // a function only has a length
+    if (x.kind === 'func' && known(x)) { a.expose(x); continue; }
+    const one = objOf(x);
+    let all = null;
+    if (x.kind === 'array' && known(x) && !a.goneOver(x)) { expose(a, one); all = elements(a, one); }
+      // objects without an iterator are taken as lists
+      else if (x.kind === 'object' && known(x)) all = a.has(x, a.ITERATOR) || a.finds(x, a.ITERATOR) ? a.generatedBy(x) : listed(a, x);
+    if (!all) { a.escape(one); all = ANY; }
+    e = join(e, all);
+  }
+  if (f) e = calls(a, f, self, [ e, LENGTH ]);
+  if (e !== NUMBER) countsAs(a, e);
+};
+for (const k in V.ELEMENTS) {
+  OTHERS[k] = (a, c, i, t, args, isNew) => {
+    if (!isNew) return null;
+    if (args.length) numbers(a, args[0]);
+    plain(a, args.slice(1));
+    return objOf(a.host(k));
+  };
+  const mine = t => !t.f && t.o.length > 0 && t.o.every(x => x.native === k);
+  OTHERS[k + '.from'] = (a, c, i, t, args) => {
+    if (!mine(t) || !args.length || args[1]?.f & ~(O | U)) return null;
+    if (args[0].f & NIL) a.throws('TypeError');
+    numbers(a, args[0], args.length > 1 && args[1].f !== U ? args[1] : null, args[2]);
+    return objOf(a.host(k));
+  };
+  OTHERS[k + '.of'] = (a, c, i, t, args) => { if (!mine(t)) return null; plain(a, args); return objOf(a.host(k)); };
+  // methods: they call what they are given with numbers and keep none of it
+  const { av } = V.ELEMENTS[k], method = (name, f) => { OTHERS[`${k}.prototype.${name}`] = (a, c, i, t, args) => t.f || !t.o.length || t.o.some(x => x.kind !== 'host' || x.type !== k) ? null : f(a, args, t, c, i); };
+  const each = give => (a, args, t) => {
+    if (!args.length || args[0].f & ~O) a.throws('TypeError');
+    return give(a, args.length ? calls(a, withFlags(args[0], O), args[1], [ av, LENGTH, t ]) : BOT, t);
+  };
+  const folds = (a, args, t, c, i) => {
+    if (!args.length || args[0].f & ~O) a.throws('TypeError');
+    return args.length ? reduce(a, c, i, t, [ withFlags(args[0], O), ...args.slice(1) ], av) : BOT;
+  };
+  const sorts = give => (a, args, t) => { if (args.length && args[0].f !== U) converts(a, calls(a, withFlags(args[0], O), UNDEF, [ av, av ])); return give(a, t); };
+  const fresh = a => objOf(a.host(k)), just = r => (a, args) => { plain(a, args); return r; }, looks = r => (a, args) => { expose(a, args[0] ?? UNDEF); plain(a, args, 0); return r; }; // where to start is converted
+  method('set', (a, args) => { if (args.length) numbers(a, args[0]); plain(a, args.slice(1)); return UNDEF; });
+  for (const x of [ 'subarray', 'slice', 'with', 'toReversed' ]) method(x, (a, args) => { plain(a, args); return fresh(a); });
+  for (const x of [ 'fill', 'copyWithin', 'reverse' ]) method(x, (a, args, t) => { plain(a, args); return t; });
+  method('sort', sorts((a, t) => t));
+  method('toSorted', sorts(fresh));
+  method('map', each((a, r) => { converts(a, r); return fresh(a); }));
+  method('filter', each(fresh));
+  method('forEach', each(() => UNDEF));
+  for (const x of [ 'every', 'some' ]) method(x, each(() => BOOLEAN));
+  for (const x of [ 'find', 'findLast' ]) method(x, each(() => join(av, UNDEF)));
+  for (const x of [ 'findIndex', 'findLastIndex' ]) method(x, each(() => INDEX));
+  for (const x of [ 'reduce', 'reduceRight' ]) method(x, folds);
+  for (const x of [ 'indexOf', 'lastIndexOf' ]) method(x, looks(INDEX));
+  method('includes', looks(BOOLEAN));
+  for (const x of [ 'join', 'toString', 'toLocaleString' ]) method(x, just(STRING));
+  method('at', just(join(av, UNDEF)));
+}
 // a length, or what is in it
 OTHERS.Array = (a, c, i, t, args) => {
   const [ x ] = args;

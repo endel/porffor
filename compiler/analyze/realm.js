@@ -412,7 +412,7 @@ const HOST = new Set([ ...GLOBALS, 'require', 'module', 'exports', '__filename',
 
 export const createRealm = (knows = null, builtins = []) => {
   // node has more than there is here
-  const exists = path => !knows || knows(libraryName(path)) || /Array\.prototype\./.test(path) && knows('__TypedArray_prototype_' + path.slice(path.lastIndexOf('.') + 1));
+  const exists = path => !knows || knows(libraryName(path)) || /Array\.prototype\./.test(path) && knows('__TypedArray_prototype_' + path.slice(path.lastIndexOf('.') + 1)) || /^\w+Array\.(?:from|of)$/.test(path) && knows('__TypedArray_' + path.slice(path.lastIndexOf('.') + 1));
   const r = { natives };
   const obj = proto => new HObj('object', proto);
   r.ObjectPrototype = obj(null);

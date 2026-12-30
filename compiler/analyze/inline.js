@@ -4,7 +4,7 @@ import resolve from '../syntax/scope.js';
 import { known } from './index.js';
 import { children } from '../syntax/walk.js';
 import { CALLING } from '../library/names.js';
-import { O, NUM, NZ, NIL, U, isTyped, withFlags } from './value.js';
+import { BOOL, ELEMENTS, O, NUM, NZ, NIL, U, BOT, constOf, isTyped, join, mayFalse, mayTrue, withFlags } from './value.js';
 
 const list = (n, name) => Array.from({ length: n }, (_, i) => name + i);
 const each = (n, body) => list(n, 'x').map(body).join(' ');
@@ -94,10 +94,13 @@ const FROM = {
   'Array.from over': argc => argc < 1 ? null : `(x, f, t) { const r = []; let i = 0; for (const v of x) { r.push(${from_(argc, 'v', 'i')}); i++; } return r; }`,
   'Array.from length': argc => argc < 1 ? null : `(x, f, t) { const r = [], n = Math.trunc(x.length); for (let i = 0; i < n; i++) r.push(${from_(argc, 'undefined', 'i')}); return r; }`
 };
+// typed arrays of numbers, from a list of them
+const NUMERIC = Object.keys(ELEMENTS).filter(k => ELEMENTS[k].av.f & NUM);
+for (const k of NUMERIC) FROM[k] = FROM[k + '.from'] = argc => argc === 1 ? `(x) { const n = x.length, r = new ${k}(n); for (let i = 0; i < n; i++) PUT(r, i, AT(x, i)); return r; }` : null;
 const within = (argc, store) => { const args = list(argc, 'x').join(', '); return `(${store}f${args && ', ' + args}) { const outer = __Porffor_promise_getContext(); this.enterWith(${store ? 's' : 'undefined'}); try { return f(${args}); } finally { __Porffor_promise_setContext(outer); } }`; };
 const CONTEXT = { run: argc => argc < 2 ? null : within(argc - 2, 's, '), exit: argc => argc < 1 ? null : within(argc - 1, '') };
 const IN_CONTEXT = '__Porffor_AsyncLocalStorage.prototype.';
-export const COLLECTIONS = new Set(Object.keys(NEW));
+export const COLLECTIONS = new Set([ ...Object.keys(NEW), ...NUMERIC ]);
 
 // without the program seeing it
 const goneOver = v => !v.f && v.o.length > 0 && v.o.every(x => x.kind === 'array' ? known(x) : x.kind === 'host' && !x.leaked && (x.gives && !x.body || (x.type === 'Set' || x.type === 'Map') && !x.loose));
@@ -124,6 +127,10 @@ export const covers = (a, name, thisv, args) => {
     }
     return true;
   }
+  if (Object.hasOwn(FROM, name) && !name.startsWith('Array.')) {
+    if (name.endsWith('.from') && (thisv.f || thisv.o.length !== 1 || thisv.o[0].native !== name.slice(0, -5))) return false;
+    return args.length === 1 && !args[0].f && args[0].o.length > 0 && args[0].o.every(x => { if (x.kind !== 'array' || !isTyped(x) || a.goneOver(x)) return false; const e = a.read(x.elem); return !(e.f & ~(NUM | NZ | U | BOOL)) && !e.o.length; });
+  }
   if (COLLECTIONS.has(name)) return args.length === 1 && a.lookup(a.clsOf(a.realm[name + 'Prototype']), name.endsWith('Map') ? 'set' : 'add').o[0]?.native !== undefined && !a.gotten(a.clsOf(a.realm[name + 'Prototype']), name.endsWith('Map') ? 'set' : 'add') && !(args[0].f & ~NIL) && goneOver(withFlags(args[0], 0));
   if (name === 'Array.from') {
     if (thisv.f || !thisv.o.length || !args.length || thisv.o.some(x => x !== a.clsOf(a.realm.globals.get('Array'))) || args.length > 1 && !callable(a, args[1])) return false;
@@ -140,7 +147,7 @@ export const instance = (name, argc, unit) => {
   const key = `${name} ${argc}`;
   let ast = texts.get(key);
   if (ast === undefined) {
-    const short = name.slice(name.lastIndexOf('.') + 1).split(' ')[0], make = Object.hasOwn(FROM, name) ? FROM[name](argc) : (name.startsWith('Array.') ? ARRAY : COLLECTIONS.has(name) ? NEW : name.startsWith(IN_CONTEXT) ? CONTEXT : OBJECT)[short](argc);
+    const short = name.slice(name.lastIndexOf('.') + 1).split(' ')[0], make = Object.hasOwn(FROM, name) ? FROM[name](argc) : (name.startsWith('Array.') ? ARRAY : COLLECTIONS.has(name) ? NEW : name.startsWith(IN_CONTEXT) ? CONTEXT : OBJECT)[short](argc, name.split(' ')[1]?.split('|').map(x => x.split(':')));
     texts.set(key, ast = make === null ? null : parse(`(function ${COLLECTIONS.has(name) ? '' : short}${make});`));
   }
   if (!ast) return null;
@@ -160,6 +167,6 @@ export const instance = (name, argc, unit) => {
   resolve(ast, { module: true });
   const fn = ast.body[0].expression._f;
   fn.unit = unit;
-  fn.goesOver = COLLECTIONS.has(name) || name === 'Array.from over' || name.startsWith('Array.prototype.') && LOOKS.test(name.slice(16));
+  fn.goesOver = Object.hasOwn(NEW, name) || name === 'Array.from over' || name.startsWith('Array.prototype.') && LOOKS.test(name.slice(16));
   return fn;
 };
