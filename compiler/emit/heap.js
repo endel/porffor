@@ -124,6 +124,7 @@ static inline __attribute__((always_inline)) int JISOBJECT(jsval x) { return x.t
 #define JUD(x) ((x).val)
 // out of line, asked at very many places
 #define Jbox_true(x) porf_truthy_call(x)
+#define Jnear_true(x) porf_truthy(x)
 static inline __attribute__((always_inline)) double UDU(u64 x) { return x == JV_UNDEFINED_BITS ? UNDEF_D : UD(x); }
 
 // integers that are sometimes undefined or another number
@@ -383,6 +384,7 @@ static NOINLINE double box_num_slow(u64 x) {
 }
 static inline __attribute__((always_inline)) double box_num(u64 x) { return LIKELY(ISNUM(x)) ? UD(x) : box_num_slow(x); }
 static inline __attribute__((always_inline)) int box_true(u64 x) { return ISTYPED(x) || porf_truthy(porf_unpack(x)); }
+#define near_true box_true
 static NOINLINE int box_seq_slow(u64 a, u64 b) { return porf_strict_eq(porf_unpack(a), porf_unpack(b)); }
 static NOINLINE int jv_seq_slow(jsval a, jsval b) { return porf_strict_eq(a, b); }
 static inline __attribute__((always_inline)) int jv_seq(jsval a, jsval b) { return a.type == b.type && (a.val == b.val || porf_jv_is_num(a)) ? a.val == b.val : jv_seq_slow(a, b); }

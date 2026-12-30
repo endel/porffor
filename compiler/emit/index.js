@@ -729,25 +729,33 @@ export class Body {
 
   assign(i, raw) {
     if (!(this.fast && this.v.checks.has(i)) && raw.av && raw.rep !== 'x' && this.used.has(i)) { const av = this.av(i); if (av instanceof AV && !isBot(av) && av !== raw.av && join(av, raw.av) !== av && join(raw.av, av) === raw.av) raw = { ...raw, av }; }
+    const wide = raw.rep === 'jv' ? raw.code : raw.rep === 'box' ? this.wideCode(raw.code) : null;
     if (raw.rep === 'jv') raw = { ...raw, rep: 'box', code: `${packer(raw.av)}(${raw.code})` };
     if (!this.used.has(i)) { if (raw.effect) this.line(raw.code + ';'); return; }
     const av = this.av(i), rep = this.rep(i);
     if (this.known(i) || rep === 'x') { if (raw.effect) this.line(raw.code + ';'); return; }
     const check = this.fast && this.v.checks.has(i) && join(av, raw.av) !== av;
     if (check) {
-      const after = this.after(i) || !!raw.done;
-      const t = this.temp(CTYPE[raw.rep], raw.code);
+      const after = this.after(i) || !!raw.done, w = wide && !(av.f & ~(NUM | NZ)) && av.f & NUM && !av.o.length && raw.av.f & NUM ? this.temp('jsval', wide) : null;
+      // a number is tested where it is, with its type beside it
+      if (w) raw = { ...raw, code: `${packer(raw.av)}(${w})` };
+      const t = w ? raw.code : this.temp(CTYPE[raw.rep], raw.code);
       const to = this.slow.rep(i), toAv = this.slow.av(i);
       const out = after ? this.exit(i, { av: toAv, rep: to, code: 'r' + i.id }) : this.exit(i);
       if (after && to !== 'x') (this.results ??= new Map()).set(i, to);
       const set = s => { if (!this.isConst(i)) this.set(i, s); };
       const leave = after && to !== 'x' ? `{ r${i.id} = ${this.em.conv({ ...raw, code: t }, to, toAv)}; ${out} }` : out;
       if (intish(av)) {
-        const wide = av.hi >= 2 ** 31 || av.lo < -(2 ** 31);
-        const whole = d => `${wide ? `!(${d} >= ${av.lo}.0 && ${d} <= ${av.hi}.0) || (double)(i64)${d} != ${d}` : `!(${d} >= -2147483648.0 && ${d} <= 2147483647.0) || (double)(int)${d} != ${d}`}${this.c.nz?.[i.id] ? ` || BD(${d}) == 1ull << 63` : ''}`;
+        const wide64 = av.hi >= 2 ** 31 || av.lo < -(2 ** 31);
+        const whole = d => `${wide64 ? `!(${d} >= ${av.lo}.0 && ${d} <= ${av.hi}.0) || (double)(i64)${d} != ${d}` : `!(${d} >= -2147483648.0 && ${d} <= 2147483647.0) || (double)(int)${d} != ${d}`}${this.c.nz?.[i.id] ? ` || BD(${d}) == 1ull << 63` : ''}`;
+        if (w) {
+          this.line(`if (UNLIKELY(!JISNUM(${w}) || ${whole(w + '.val')})) ${leave}`);
+          set(this.em.conv({ av, rep: wide64 ? 'i64' : 'i32', code: `(${wide64 ? 'i64' : 'int'})${w}.val` }, rep, av));
+          return;
+        }
         if (raw.rep === 'ti') this.line(`if (UNLIKELY(!${/^(M|\(\(struct)/.test(raw.code) ? 'ISIM' : 'ISI'}(${t}))) ${leave}`);
           else if (raw.rep === 'f64') this.line(`if (UNLIKELY(${whole(t)})) ${leave}`);
-          else if (raw.rep === 'box') { const d = this.temp('double', `UD(${t})`); this.line(`if (UNLIKELY(${whole(d)})) ${leave}`); set(this.em.conv({ av, rep: wide ? 'i64' : 'i32', code: `(${wide ? 'i64' : 'int'})${d}` }, rep, av)); return; }
+          else if (raw.rep === 'box') { const d = this.temp('double', `UD(${t})`); this.line(`if (UNLIKELY(${whole(d)})) ${leave}`); set(this.em.conv({ av, rep: wide64 ? 'i64' : 'i32', code: `(${wide64 ? 'i64' : 'int'})${d}` }, rep, av)); return; }
           else if (raw.rep === 'i64') { if (rep === 'i32' || rep === 'ti') this.line(`if (UNLIKELY(${t} != (int)${t})) ${leave}`); }
           else if (raw.rep !== 'i32') { this.line(leave); return; }
         set(raw.rep === 'ti' ? this.em.conv({ av, rep: 'i32', code: `(int)${t}` }, rep, av) : this.em.conv({ av: raw.av, rep: raw.rep, code: t }, rep, av));
@@ -759,6 +767,7 @@ export class Body {
         return;
       }
       if (!(av.f & ~(NUM | NZ)) && (raw.av.f & ~(NUM | NZ | U) || raw.av.o.length)) {
+        if (w) { this.line(`if (UNLIKELY(!JISNUM(${w}))) ${leave}`); set(this.em.conv({ av: NUMBER, rep: 'f64', code: `${w}.val` }, rep, av)); return; }
         if (raw.rep !== 'box') { this.line(leave); return; }
         this.line(`if (UNLIKELY(!ISNUM(${t}))) ${leave}`);
         set(this.em.conv({ av: NUMBER, rep: 'f64', code: `UD(${t})` }, rep, av));
@@ -1051,7 +1060,7 @@ export class Body {
         if (!(v.av.f & ~(NIL | O)) && !(v.av.f & O)) return `!ISNIL(${v.code})`;
         if (!(v.av.f & ~(NIL | BOOL)) && !v.av.o.length) return `(${v.code} == (BOOL_B | 1))`;
         if (v.av.f === S && !v.av.o.length) return `((u32)${v.code} && SLEN(${v.code}))`;
-        return `box_true(${v.code})`;
+        return `${this.near() ? 'near' : 'box'}_true(${v.code})`;
     }
     return '0';
   }
@@ -2585,10 +2594,11 @@ export const unpacked = (code, av = null) => {
   if (code === 'JV_UNDEFINED_BITS') return 'JV_UNDEFINED';
   const m = /^(?:porf_pack|pk_obj|pk_num)(?=\()/.exec(code)?.[0].length;
   if (m && wrapped(code.slice(m))) return code.slice(m + 1, -1);
+  if (code.startsWith('BDC(') && wrapped(code.slice(3))) return `porf_box_num${code.slice(3)}`;
   return code.startsWith('BD((double)') && wrapped(code.slice(2)) ? `porf_box_num${code.slice(2)}` : `${av ? { pk_obj: 'up_obj', pk_num: 'up_num', porf_pack: 'porf_unpack' }[packer(av)] : 'porf_unpack'}(${code})`;
 };
 const tidy = s => s.replace(/\b(?:porf_unpack|up_obj|up_num)\((?:porf_pack|pk_obj|pk_num)\((\w+)\)\)/g, '$1')
-  .replace(/\b(ISSTR|ISNIL|ISOBJECT|ISTYPED|ISNUM|ISBOOL|ISFUNC|SLEN|UD|box_true)\((?:porf_pack|pk_obj|pk_num)\((\w+)\)\)/g, 'J$1($2)')
+  .replace(/\b(ISSTR|ISNIL|ISOBJECT|ISTYPED|ISNUM|ISBOOL|ISFUNC|SLEN|UD|box_true|near_true)\((?:porf_pack|pk_obj|pk_num)\((\w+)\)\)/g, 'J$1($2)')
   .replace(/\b(?:porf_pack|pk_obj|pk_num)\((\w+)\) (==|!=) (BOOL_B\b|\(BOOL_B \| 1\))(?! \|)/g, (_, x, op, k) => `${op === '==' ? '' : '!'}porf_is_const(${x}, ${TYPES.boolean}, ${k === 'BOOL_B' ? 0 : 1}u)`)
   .replace(/\b(?:porf_pack|pk_obj|pk_num)\((\w+)\) (==|!=) JV_UNDEFINED_BITS\b/g, `$1.type $2 ${TYPES.undefined}`)
   .replace(/\b(?:porf_pack|pk_obj|pk_num)\((\w+)\) (==|!=) NULL_B\b/g, (_, x, op) => `${op === '==' ? '' : '!'}JISNULL(${x})`)
