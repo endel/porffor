@@ -36,7 +36,18 @@ const computed = (c, i, depth = 0) => depth < 5 && i.uses.some(u => {
   if (u.op === 'toprim' || u.op === 'refine') return computed(c, u, depth + 1);
   return u.op === 'un' ? u.x !== '!' && !u.steps : u.op === 'bin' && MATH.has(u.x) && c.vals[u.a[u.a[0] === i ? 1 : 0].id].f !== BIG;
 });
-const wantsNumber = (c, i, av) => (av.f & O) !== 0 && (av.f & NUM) !== 0 && inLoop(c.ssa).has(i.b) && computed(c, i);
+const unsure = av => av instanceof AV && (av.f & O) !== 0 && (av.f & NUM) !== 0;
+// straight code that mostly computes with what it loads, like that of matrices, is worth it without a loop
+const DENSE = 6, SPARSE = 14, HUGE = 1500;
+const dense = c => {
+  if (c.dense !== undefined) return c.dense;
+  const { instrs } = c.ssa;
+  if (instrs.length > HUGE) return c.dense = false;
+  let n = 0;
+  for (const i of instrs) if (LOADS.has(i.op) && c.reach[i.b.id] && unsure(c.vals[i.id]) && computed(c, i)) n++;
+  return c.dense = n >= DENSE && n * SPARSE >= instrs.length;
+};
+const wantsNumber = (c, i, av) => unsure(av) && (inLoop(c.ssa).has(i.b) || dense(c)) && computed(c, i);
 
 const nearLoop = (ssa, i, seen = new Set()) => {
   const loops = inLoop(ssa);
@@ -105,14 +116,14 @@ const specialize = (a, c) => {
   if (c.fn.program || c.fn.hasTry || c.fn.async || c.fn.generator || c.ssa.ops.has('rt') && c.ssa.instrs.some(i => i.op === 'rt' && i.x.name === 'getiter')) return null;
   // compiled for size, and as fast without
   if (c.fn.unit === 'temporal') return null;
-  if (c.ssa.instrs.length > (repeated(c) ? 3 * LARGE : LARGE) && !inLoop(c.ssa).size) return null;
+  if (c.ssa.instrs.length > (repeated(c) ? 3 * LARGE : LARGE) && !inLoop(c.ssa).size && !dense(c)) return null;
   const f = new Clone(c.id, c.cls, c.fn, c.ssa);
   f.thisv = c.thisv; f.args = c.args; f.argc = c.argc; f.ret = c.ret; f.same = c.same; f.mine = c.mine; f.own = c.own; f.passes = c.passes; f.env = c.env; f.custom = c.custom;
   f.mem = c.mem; f.sloppy = c.sloppy; f.wraps = c.wraps; f.nz = c.nz; f.self = c.self; f.newt = c.newt;
   f.rest = c.rest; f.all = c.all; f.argcs = c.argcs; f.generic = c.generic; f.merged = c.merged; f.within = c.within;
   for (const n of c.nodes) if (n?.general) f.nodes[n.i.id] = { c: f, i: n.i, queued: false, general: true, last: null };
   f.general = c;
-  f.large = c.ssa.instrs.length > (inLoop(c.ssa).size || !repeated(c) ? LARGE : 3 * LARGE);
+  f.large = c.ssa.instrs.length > (inLoop(c.ssa).size || !repeated(c) ? LARGE : 3 * LARGE) && !dense(c);
   a.frozen = true;
   a.assume = assume;
   a.only = f;
