@@ -2975,6 +2975,19 @@ export class Analysis {
         if (v[0].o.length || v[0].f & O) { this.escape(v[0]); this.unknown(); }
         return v[0].f & (SYM | O) || v[0].o.length ? new AV(S | SYM) : STRING;
       }
+      case 'defdata': {
+        const { key, flags } = i.x;
+        this.define(v[0], key, v[1], flags[0] === '1');
+        for (const x of v[0].o) {
+          const f = this.field(x, key);
+          if (f.ro === (flags[1] === '0') && f.fixed === (flags[2] === '0') && f.definedBy) continue;
+          f.definedBy ??= c.cls.definer;
+          f.ro ||= flags[1] === '0';
+          f.fixed ||= flags[2] === '0';
+          for (const n of f.readers) this.push(n);
+        }
+        return;
+      }
       case 'defelem': case 'defmethod': {
         const k = v[1].sym ? { v: symbolName(v[1].sym) } : constOf(v[1]);
         if (k && (name === 'defelem' || !/^\d/.test(k.v))) {
@@ -3474,7 +3487,7 @@ export class Analysis {
     const n = this.node(c, i);
     if (n.general) return null;
     let f = this.byKey.get(key);
-    const how = covers(this, name, thisv, args);
+    const how = covers(this, name, thisv, args, c, i), defines = name.startsWith('Object.defineP');
     if (!how || f && f.how !== how) {
       const takes = f?.takes?.get(n);
       if (takes) for (const x of lists) takes.delete(x);
@@ -3491,6 +3504,7 @@ export class Analysis {
       if (!fn) return null;
       f = this.keyed(key, () => this.newCls('func', this.clsOf(this.realm.FunctionPrototype), 'func_' + fn.name));
       f.fn = fn;
+      f.definer = `${c.fn.id} ${i.id}`;
       f.how = how;
       f.ctx = ctx;
     }
@@ -3500,6 +3514,7 @@ export class Analysis {
       if (!takes) f.takes.set(n, takes = new Set());
       for (const x of lists) takes.add(x);
     }
+    if (defines) n.defines = how.split(' ')[1].split('|').map(x => x.split(':')[0]);
     if (f.retired) {
       f.retired = false;
       // what was due meanwhile was passed over
@@ -3662,6 +3677,11 @@ const checkInit = a => {
               if (isThis.has(x.a[0]) && s !== all && !s.has(x.x)) s = new Set(s).add(x.x);
               continue;
             case 'callm': case 'call': {
+              const { defines } = c.nodes[x.id] ?? EMPTY;
+              if (defines && !c.nodes[x.id].general && isThis.has(x.a[1])) {
+                if (s !== all) s = new Set([ ...s, ...defines ]);
+                continue;
+              }
               const from = x.op === 'callm' ? 0 : 1;
               let targets = [], ok = true;
               const args = x.a.slice(from + 1).map(y => c.vals[y.id]);

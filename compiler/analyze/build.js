@@ -693,6 +693,7 @@ export default (fn, body, rootScope) => {
       case 'MemberExpression':
         if (node.object.type === 'MemberExpression' && node.object.property.name === 'TYPES' && isIntrinsic(node.object)) return constant(TYPES[node.property.name]);
         return target(node).get();
+      case 'DefineExpression': rt('defdata', [ expr(node.object), expr(node.value) ], { key: node._key, flags: node._flags }); return undef();
       case 'SequenceExpression': {
         let v;
         for (const x of node.expressions) v = expr(x);

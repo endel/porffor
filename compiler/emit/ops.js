@@ -263,6 +263,7 @@ export default B => {
       }
       case 'objrest': return done(this.gen(callOf(ident('__Porffor_object_rest'), [ { type: 'ObjectExpression', properties: [] }, ...i.a.map(x => this.operand(this.val(x))) ]), OBJECT));
       case 'tokey': return skip ? undefined : v(0).av.f === S && !v(0).av.o.length ? done(v(0)) : done(this.builtin('__ecma262_ToPropertyKey', [ v(0) ], strict));
+      case 'defdata': return this.define1(v(0), i.x.key, v(1), i.x.flags);
       case 'defelem': case 'defmethod': {
         const k = v(1).av.sym ? { v: symbolName(v(1).av.sym) } : constOf(v(1).av), key = k && !/^\d/.test(k.v);
         if (name === 'defelem') return k ? this.define1(v(0), String(k.v), v(2)) : this.builtinVoid('__Porffor_object_expr_init', [ v(0), v(1), v(2) ]);

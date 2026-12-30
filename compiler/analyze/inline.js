@@ -82,7 +82,60 @@ const OBJECT = {
   values: () => `(o) { ${some} const r = []; ${over('o', 'r.push(o[k]);')} return r; }`,
   entries: () => `(o) { ${some} const r = []; ${over('o', 'r.push([ k, o[k] ]);')} return r; }`,
   assign: argc => `(o${list(argc - 1, 'x').map(x => ', ' + x).join('')}) { ${some} ${each(argc - 1, x => over(x, `o[k] = ${x}[k];`))} return o; }`,
-  spread: () => `(o, x) { ${over('x', 'o[k] = x[k];')} }`
+  spread: () => `(o, x) { ${over('x', 'o[k] = x[k];')} }`,
+  // to: name and flags of each property
+  defineProperty: (argc, to) => `(o, k, d) { DEFINE(o, '${to[0][0]}', d.value, '${to[0][1]}'); return o; }`,
+  defineProperties: (argc, to) => `(o, d) { ${to.map(([ k, flags ]) => `DEFINE(o, '${k}', d.${k}.value, '${flags}');`).join(' ')} return o; }`
+};
+const FLAGS = [ 'enumerable', 'writable', 'configurable' ];
+// the flags of what a descriptor written as an object defines, null when it isn't just a value
+const described = (a, d) => {
+  for (const x of d.o) a.asking(x);
+  if (d.f || !d.o.length || !plain(d) || d.o.some(x => x.accessors || x.extra || x.protoSlot)) return null;
+  const at = k => d.o.map(x => { const f = a.field(x, k); a.read(f); return f; }), given = k => at(k).every(f => f.exists && !f.absent && !f.accessor), none = k => at(k).every(f => !f.exists);
+  if (!given('value') || !none('get') || !none('set')) return null;
+  let r = '';
+  for (const k of FLAGS) {
+    if (none(k)) { r += '0'; continue; }
+    if (!given(k)) return null;
+    const v = at(k).reduce((r, f) => join(r, f.av), BOT);
+    if (!mayTrue(v)) r += '0'; else if (!mayFalse(v)) r += '1'; else return null;
+  }
+  return r;
+};
+// what a constructor gives its new object, once: null when that isn't sure
+const defines = (a, c, i, name, args) => {
+  let self = i.a?.[1];
+  while (self && /^(tdz|refine)$/.test(self.op)) self = self.a[0];
+  if (i.op !== 'callm' || !self || !(/^(this|super|superspread)$/.test(self.op) || self.op === 'getvar' && self.x === c.fn.thisBinding) || !/^(constructor|derived)$/.test(c.fn.kind) || repeats(i.b)) return null;
+  if (args[0].f || !args[0].o.length || !args[0].o.every(x => x.ctor && isTyped(x))) return null;
+  // a constructor above can return one that has them
+  for (let p = c.cls; p && !p.realm; p = p.proto) if (p.fn?.gives) return null;
+  const by = `${c.fn.id} ${i.id}`, fresh = (key, flags) => args[0].o.every(x => { const f = a.field(x, key); a.read(f); return !f.accessor && (!f.exists || (!f.runtime || f.definedBy === by) && f.e === (flags[0] === '1') && f.ro === (flags[1] === '0') && f.fixed === (flags[2] === '0')); });
+  // descriptors inherit too
+  if ([ 'value', 'get', 'set', ...FLAGS ].some(x => { const f = a.field(a.ObjectPrototype, x); a.read(f); return f.exists; })) return null;
+  if (name === 'Object.defineProperty') {
+    const key = args[1] && constOf(args[1])?.v, flags = typeof key === 'string' && NAME.test(key) && args[2] ? described(a, args[2]) : null;
+    return flags === null || !fresh(key, flags) ? null : `${name} ${key}:${flags}`;
+  }
+  const d = args[1];
+  if (!d || d.f || d.o.length !== 1 || !plain(d) || d.o[0].accessors || d.o[0].extra || d.o[0].insts.length) return null;
+  const list = [];
+  for (const f of d.o[0].fields.values()) {
+    a.read(f);
+    if (!f.exists) continue;
+    const flags = NAME.test(f.name) && !f.absent && !f.accessor ? described(a, f.av) : null;
+    if (flags === null || !fresh(f.name, flags)) return null;
+    list.push(`${f.name}:${flags}`);
+  }
+  return list.length ? `${name} ${list.join('|')}` : null;
+};
+const NAME = /^(?!__proto__$|constructor$|prototype$)[A-Za-z_$][\w$]*$/;
+// in a loop
+const repeats = b => {
+  const seen = new Set(), work = [ ...b.succs ];
+  while (work.length) { const x = work.pop(); if (x === b) return true; if (seen.has(x)) continue; seen.add(x); work.push(...x.succs); }
+  return false;
 };
 
 const fill = (type, add) => () => `(x) { const r = new ${type}(); if (x !== undefined && x !== null) for (const v of x) ${add} return r; }`;
@@ -114,7 +167,8 @@ const MAKES = /^(map|filter|slice|splice|concat|flat|flatMap)$/;
 // symbols are copied too, but not found by for in
 const plain = (v, kinds = [ 'object' ]) => typed(v, kinds) && !v.o.some(x => x.symbols);
 
-export const covers = (a, name, thisv, args) => {
+export const covers = (a, name, thisv, args, c, i) => {
+  if (name === 'Object.defineProperty' || name === 'Object.defineProperties') return defines(a, c, i, name, args) ?? false;
   if (name.startsWith('Array.prototype.')) {
     const key = name.slice(16);
     if (!Object.hasOwn(ARRAY, key) || thisv.f || !thisv.o.length || !typed(thisv, [ 'array' ]) && !(LOOKS.test(key) && a.above.length === 0 && thisv.o.every(x => x.kind === 'array' && known(x)))) return false;
@@ -155,6 +209,12 @@ export const instance = (name, argc, unit) => {
   const mark = node => {
     children(node, mark);
     if (node.type === 'ForInStatement') node._own = name === 'Object.getOwnPropertyNames' ? 'all' : true;
+    if (node.type === 'CallExpression' && node.callee.name === 'DEFINE') {
+      const [ object, key, value, flags ] = node.arguments;
+      delete node.callee;
+      delete node.arguments;
+      Object.assign(node, { type: 'DefineExpression', object, value, _key: key.value, _flags: flags.value });
+    }
     // AT(a, i), PUT(a, i, x): an element that is there
     if (node.type === 'CallExpression' && (node.callee.name === 'AT' || node.callee.name === 'PUT')) {
       const [ object, property, right ] = node.arguments, element = { type: 'MemberExpression', computed: true, optional: false, object, property, _sure: true };

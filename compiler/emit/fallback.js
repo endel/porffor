@@ -1059,12 +1059,12 @@ export default (Body, Emitter) => {
     }
     throw new Error('emit ' + i.op);
   };
-  B.define1 = function (o, key, v) {
+  B.define1 = function (o, key, v, flags = null) {
     this.split(o, o => this.dispatch(o.av.o, o.code, c => {
       const f = this.a.field(c, key);
       if (!f.stored || this.layout.isConst(this.a.lookup(c, key))) return { text: '', v: null };
       return { text: 'g' + this.layout.group(f).id, v: f };
-    }, f => { if (f) this.store(f, o.code, this.layout.group(f).off, v); }), o => this.builtinVoid(isPrivate(key) ? '__Porffor_private_define' : '__Porffor_object_expr_init', [ o, isSymbolName(key) ? this.em.constV(symbolOf(key)) : this.em.constV(key), v ]));
+    }, f => { if (f) this.store(f, o.code, this.layout.group(f).off, v); }), o => flags !== null ? this.genVoid(callOf(ident('__Porffor_object_define'), [ this.operand(o), literal(key), this.operand(v), literal((flags[1] === '1' ? 0b1000 : 0) | (flags[0] === '1' ? 0b0100 : 0) | (flags[2] === '1' ? 0b0010 : 0)) ])) : this.builtinVoid(isPrivate(key) ? '__Porffor_private_define' : '__Porffor_object_expr_init', [ o, isSymbolName(key) ? this.em.constV(symbolOf(key)) : this.em.constV(key), v ]));
   };
   B.defMethod = function (o, key, f, { kind, e }) {
     if (kind !== 'get' && kind !== 'set' && key.type === 'Literal' && o.av.o.some(isTyped)) return this.define1(o, key.value, f);

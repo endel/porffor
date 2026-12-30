@@ -741,12 +741,13 @@ export default (program, { module = false, outside = null, shared = null } = {})
 
       case 'ReturnStatement':
         f.returns = true;
+        if (node.argument) f.gives = true;
         break;
 
       case 'ExpressionStatement': case 'IfStatement': case 'WhileStatement': case 'DoWhileStatement':
       case 'ThrowStatement': case 'SequenceExpression': case 'ConditionalExpression': case 'LogicalExpression':
       case 'BinaryExpression': case 'UnaryExpression': case 'ArrayExpression': case 'SpreadElement':
-      case 'Literal': case 'TemplateLiteral': case 'TaggedTemplateExpression': case 'ChainExpression': case 'ImportExpression':
+      case 'Literal': case 'TemplateLiteral': case 'TaggedTemplateExpression': case 'ChainExpression': case 'ImportExpression': case 'DefineExpression':
         break;
 
       default:
