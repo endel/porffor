@@ -57,7 +57,7 @@ const ARRAY = {
   },
   // runs of 8 sorted in copies, then merged. the function can change the array
   sort: argc => {
-    const after = argc ? (x, y) => `f(${x}, ${y}) > 0` : (x, y) => `(typeof ${x} === 'string' && typeof ${y} === 'string' ? ${x} > ${y} : String(${x}) > String(${y}))`;
+    const after = argc ? (x, y) => `+f(${x}, ${y}) > 0` : (x, y) => `(typeof ${x} === 'string' && typeof ${y} === 'string' ? ${x} > ${y} : String(${x}) > String(${y}))`;
     return `(f) { const l = this.length;
       let a = [], u = 0, h = 0;
       for (let i = 0; i < l; i++) { const x = AT(this, i); if (x !== undefined) a.push(x); else if (i in this) u++; else h++; }

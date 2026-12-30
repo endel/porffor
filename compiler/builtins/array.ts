@@ -2143,9 +2143,10 @@ export const __ecma262_CompareArrayElements = (x: any, y: any, comparefn: any): 
   // 3. If y is undefined, return -1𝔽.
   if (Porffor.type(y) == Porffor.TYPES.undefined) return -1;
   // 4. a. Let v be ? ToNumber(? Call(comparefn, undefined, « x, y »)).
-  // perf: ToNumber and the NaN check are unneeded as callers just check < 0
-  const v: number = comparefn(x, y);
-  return v;
+  const v: any = comparefn(x, y);
+  // (NaN is as good as 0: callers just check < 0)
+  if (Porffor.type(v) == Porffor.TYPES.number) return v;
+  return ecma262.ToNumber(v);
 };
 
 export const __Porffor_array_mergeSort = (items: any[], len: i32, comparefn: any): void => {
