@@ -1940,9 +1940,14 @@ export class Analysis {
     const natives = !(f.f & O) && f.o.length > 1 && f.o.every(x => x.kind === 'native' && x.native !== '*');
     if (natives) for (const x of f.o) r = join(r, generalCall(this, c, i, x.native, UNDEF, args, true));
       else if (f.f & O || f.o.filter(x => !isTyped(x)).length > 1 || many && f.o.some(x => x.kind === 'func' && !isTyped(x))) {
-        const rest = f.o.filter(x => !isTyped(x));
-        if (f.f & O || !rest.every(x => x.kind === 'func')) { this.escape(f); this.callUnknown(args); r = OBJECT; }
-          else for (const x of rest) if (x.fn.constructs) {
+        // an unknown one gets the arguments, not the others it could have been
+        if (f.f & O || f.o.some(x => x.kind === 'host' || x.native === '*')) {
+          for (const x of f.o) if (x.kind === 'func') this.expose(x);
+          this.callUnknown(args);
+          r = OBJECT;
+        }
+        for (const x of f.o.filter(x => !isTyped(x) && x.kind !== 'host' && x.native !== '*')) if (x.kind === 'native') r = join(r, generalCall(this, c, i, x.native, UNDEF, args, true));
+          else if (x.kind === 'func' && x.fn.constructs) {
             const cls = this.constructed(x, c, i);
             this.expose(cls);
             const ret = this.callKnown([ x ], objOf(cls), args, objOf(x));
@@ -2979,8 +2984,9 @@ export class Analysis {
     let r = BOT;
     for (const y of f.o) {
       if (y.kind === 'object' || y.kind === 'array' || y.kind === 'regexp' || y.kind === 'error') { this.throws('TypeError'); continue; }
-      const on = y.kind === 'native' && recv.o.length > 1 ? V.withFlags(recv, 0, recv.o.filter(x => this.lookup(x, key).o.includes(y))) : recv;
-      r = join(r, y.kind === 'func' || y.bound && !y.leaked ? this.callBack(objOf(y), recv, args) : y.kind === 'native' && y.native !== '*' ? generalCall(this, c, i, y.native, on, args, false) : this.callUnknown([ recv, objOf(y), ...args ]));
+      // only what has this method gets here
+      const on = recv.o.length > 1 ? V.withFlags(recv, y.kind === 'native' ? 0 : recv.f, recv.o.filter(x => (m => m.o.includes(y) || m.f & O)(this.lookup(x, key)))) : recv;
+      r = join(r, y.kind === 'func' || y.bound && !y.leaked ? this.callBack(objOf(y), on, args) : y.kind === 'native' && y.native !== '*' ? generalCall(this, c, i, y.native, on, args, false) : this.callUnknown([ on, objOf(y), ...args ]));
     }
     return r;
   }
@@ -3060,7 +3066,13 @@ export class Analysis {
   }
   mergeSites() {
     const into = new Map(), root = x => { while (into.has(x)) x = into.get(x); return x; };
-    for (const l of this.crowds.splice(0)) for (const x of l) { x.met = 0; const p = root(l[0]), q = root(x); if (p !== q) into.set(q, p); }
+    // some can have become general or left our hands since they were met
+    for (const l of this.crowds.splice(0)) for (const m of [ l.filter(isTyped), l.filter(x => x.loose && known(x)), l.filter(x => !known(x)) ]) for (const x of m) {
+      x.met = 0;
+      if (!known(x)) continue;
+      const p = root(m[0]), q = root(x);
+      if (p !== q) into.set(q, p);
+    }
     const same = new Map();
     for (const x of into.keys()) {
       const y = root(x);
