@@ -2119,7 +2119,7 @@ export class Analysis {
           if (q.o.length === 1 && q.f === 0 && q.o[0].kind === 'native') return join(q, this.read(this.nameSlot(key)));
         }
         this.unknown();
-        return ANY;
+        return this.anything(key);
       }
     }
     if (p === this.global && !f.exists) {
@@ -2139,7 +2139,7 @@ export class Analysis {
     } else r = p.loose && p.realm ? r : this.wild(p, key) ? this.read(p.extra) : BOT;
     if (p.anyAccess && this.wild(p, key)) { const g = this.read(p.anyAccess.getter); if (!isBot(g)) r = join(r, this.callBack(g, objOf(recv, recv.single), [])); }
     const list = this.protosOf(p);
-    if (list === null) { this.unknown(); return ANY; }
+    if (list === null) { this.unknown(); return this.anything(key); }
     if (p.protoSlot && !list.length) return p.protoSlot.av.f & N ? join(r, UNDEF) : r;
     let up = list.length ? BOT : UNDEF;
     for (const q of list) up = join(up, this.find(o, q, key, c, i, recv));
