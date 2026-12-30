@@ -392,9 +392,10 @@ export default (Body, Emitter) => {
     this.give(i, { type: 'ArrayExpression', elements: i.a.map(x => x.op === 'const' && x.x === HOLE ? null : this.operand(this.val(x))) });
   };
   B.genericRegexp = function (i) { this.give(i, { type: 'Literal', value: i.x.value, raw: i.x.raw, regex: { ...i.x.regex } }); };
-  B.listFrom = function (cls, list, from) {
+  // fresh: always a list of its own
+  B.listFrom = function (cls, list, from, fresh = false) {
     if (list.plain) {
-      if (!from && !(cls && isTyped(cls))) return list.code;
+      if (!from && !fresh && !(cls && isTyped(cls))) return list.code;
       const to = cls && isTyped(cls) ? { av: objOf(cls), rep: 'ref', code: this.typedArray(cls, []) } : { av: OBJECT, rep: 'box', code: this.boxArray([]) }, k = 'x' + this.temps++;
       this.line(`for (u32 ${k} = ${from}; ${k} < (u32)PORF_ARR_LEN((u32)${list.code}); ${k}++) {`);
       this.append(to, { av: ANY, rep: 'box', code: `arr_bits((u32)${list.code}, ${k})` });
@@ -1039,7 +1040,11 @@ export default (Body, Emitter) => {
       case 'defmethod': return this.defMethod(v(0), literal(i.x.key), v(1), i.x);
       case 'class': return this.makeClass(i);
       case 'protoof': return this.split(v(0), o => this.dispatch(o.av.o, o.code, c => this.source(c, 'prototype', o.code), r => done(r)), o => give(member(this.operand(o), 'prototype')));
-      case 'callspread': return this.callList(i, v(0), v(1), v(2), done);
+      case 'callspread': {
+        const list = v(2);
+        if (!i.x.on) return this.callList(i, v(0), v(1), list, done);
+        return list.av.f === ARGS && !this.c.argcs ? this.callValue(i, v(0), v(1), this.spread(list, v(0).av), done) : this.callList(i, v(0), v(1), this.applied(list), done);
+      }
       case 'newspread': {
         const f = v(0), list = v(1);
         if (list.av.o.every(isTyped) && f.av.o.every(isTyped) && !(f.av.f & O) && f.av.o.length) {

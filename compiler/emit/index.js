@@ -1845,7 +1845,7 @@ export class Body {
           const to = sig.generic ? null : em.restOf(t);
           return opts.list ? this.listFrom(to, opts.list, t.fn.rest) : this.restArray(to, args.slice(t.fn.rest));
         }
-        case 'all': return opts.list ? this.listFrom(null, opts.list, 0) : this.boxArray(args);
+        case 'all': return opts.list ? this.listFrom(null, opts.list, 0, t.fn.rest !== null) : this.boxArray(args);
         case 'this': {
           if (t.wraps && !t.sig.generic && thisv.av.f & WRAPPED) {
             const { f } = thisv.av, b = this.temp('u64', em.conv(thisv, 'box'));

@@ -864,6 +864,9 @@ export default (fn, body, rootScope) => {
         }
         const [ f, thisv ] = callee(c);
         optional(node, f);
+        // f(...arguments) only hands them on
+        const all = spread && node.arguments.length === 1 && node.arguments[0].argument;
+        if (all?._arguments) return emit('callspread', [ f, thisv, emit('arguments') ], { node, on: true });
         if (spread) return emit('callspread', [ f, thisv, arrayOf(node.arguments, node) ], { node });
         return emit('call', [ f, thisv, ...exprs(node.arguments) ], { node });
       }

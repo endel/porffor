@@ -4,7 +4,7 @@ import { HObj, HOLE, FLAGS } from './interp.js';
 import build, { TDZ as UNSET, reaching, tries } from './build.js';
 import * as V from './value.js';
 import { AV, BOT, U, N, T, F, S, I, D, NAN, NZ, ARGS, O, BIG, SYM, TDZ, BOOL, NUM, NIL, ANY, OBJECT, PRIMITIVE, UNDEF, NULL, STRING, BOOLEAN, LENGTH, join, objOf, constAV, constOf, isBot, isPrivate, isSymbolName, symbolName } from './value.js';
-import { nativeCall, generalCall, SPREADS } from './natives.js';
+import { PRINTS, nativeCall, generalCall, SPREADS } from './natives.js';
 import { COLLECTIONS, covers, instance } from './inline.js';
 import { methodOfAny, fails, pairs, quiet, converts, taken } from './effects.js';
 import { ERRORS } from './realm.js';
@@ -951,8 +951,9 @@ export class Analysis {
       if (!s) CODE.set(fn, s = build(fn, body, this.root.scope));
       this.ssas.set(fn, s);
       this.programSize += s.instrs.length;
-      fn.argsObject ??= s.ops.has('arguments') && s.instrs.some(i => i.op === 'arguments' && i.uses.some(u => !(u.op === 'getprop' && u.x === 'length' || u.op === 'getelem' && u.a[1] !== i ||
-        u.op === 'callm' && u.x.key === 'apply' && u.a[2] === i && u.a[0] !== i && u.a[1] !== i)));
+      // those of a rest parameter aren't parameters of their own
+      fn.argsObject ??= s.ops.has('arguments') && s.instrs.some(i => i.op === 'arguments' && i.uses.some(u => fn.rest !== null || !(u.op === 'getprop' && u.x === 'length' || u.op === 'getelem' && u.a[1] !== i ||
+        (u.op === 'callm' && u.x.key === 'apply' || u.op === 'callspread' && u.x.on) && u.a[2] === i && u.a[0] !== i && u.a[1] !== i)));
     }
     return s;
   }
@@ -1765,7 +1766,7 @@ export class Analysis {
         if (isBot(f)) return BOT;
         return this.invoke(c, i, f, val(1), i.a.slice(2).map(x => c.vals[x.id]), i.a.slice(2).map(litOf));
       }
-      case 'callspread': return this.spreadCall(c, i, val(0), val(1), val(2));
+      case 'callspread': return i.x.on ? isBot(val(0)) || isBot(val(1)) ? BOT : this.appliedTo(c, i, val(0), val(1), val(2)) : this.spreadCall(c, i, val(0), val(1), val(2));
       case 'callm': {
         const o = this.recv(val(0), i);
         if (isBot(o)) return BOT;
@@ -3227,10 +3228,7 @@ export class Analysis {
       else if (/^(en|de)codeURI/.test(name)) this.throws('URIError');
     if (name === 'Function.prototype.call') return this.invoke(c, i, thisv, args[0] ?? UNDEF, args.slice(1), lits?.slice(1));
     if (name === 'Function.prototype.apply') {
-      const a = args[1] ?? UNDEF;
-      if (a.f === ARGS && !c.argcs) return this.invoke(c, i, thisv, args[0] ?? UNDEF, c.args.slice(0, c.argc).map(s => this.read(s)));
-      if (a.f === ARGS) { for (const s of c.args) this.escape(this.read(s)); return this.callUnknown([ thisv, args[0] ]); }
-      return this.applyTo(c, i, thisv, args[0] ?? UNDEF, a);
+      return this.appliedTo(c, i, thisv, args[0] ?? UNDEF, args[1] ?? UNDEF);
     }
     const own = this.library(c, i, name, thisv, args, isNew);
     return own ? this.invoke(c, i, objOf(own), thisv, args, lits) : nativeCall(this, c, i, name, thisv, args, isNew);
@@ -3288,6 +3286,12 @@ export class Analysis {
     while (n-- > 0) r.push(e);
     return r;
   }
+  // with a list, or the function's own arguments
+  appliedTo(c, i, f, thisv, list) {
+    if (list.f === ARGS && !c.argcs) return this.invoke(c, i, f, thisv, c.args.slice(0, c.argc).map(s => this.read(s)));
+    if (list.f === ARGS) { for (const s of c.args) this.escape(this.read(s)); return this.callUnknown([ f, thisv ]); }
+    return this.applyTo(c, i, f, thisv, list);
+  }
   applyTo(c, i, f, thisv, list) {
     if (list.f & ~(NIL | O | ARGS)) this.throws('TypeError');
     if (!list.o.length && !(list.f & O)) return list.f & ~(NIL | ARGS) ? this.callMany(c, i, f, thisv, UNDEF, OBJECT) : this.invoke(c, i, f, thisv, EMPTY);
@@ -3306,7 +3310,9 @@ export class Analysis {
   callMany(c, i, f, thisv, e, list) {
     let r = BOT;
     for (const x of list.o) this.asking(x);
-    const any = this.callsAny(f) || !f.o.some(isTyped) && ((list.f & ~ARGS) !== 0 || !list.o.every(isTyped)), rest = f.o.filter(x => !isTyped(x));
+    // Math.max and the like only look at what is in the list, whatever it is
+    const looks = !f.f && f.o.length > 0 && f.o.every(x => x.kind === 'native' && SPREADS.has(x.native) && !x.native.startsWith('Array'));
+    const any = !looks && (this.callsAny(f) || !f.o.some(isTyped) && ((list.f & ~ARGS) !== 0 || !list.o.every(isTyped))), rest = f.o.filter(x => !isTyped(x));
     if (any) if (!(f.f & O) && rest.every(x => x.kind === 'func')) {
       for (const x of list.o) this.expose(x);
       this.countless(f, e);
@@ -3316,7 +3322,18 @@ export class Analysis {
     for (const x of any ? f.o.filter(x => isTyped(x) || x.kind === 'native') : f.o) {
       const one = objOf(x, x.single);
       if (x.kind === 'native') {
-        if (SPREADS.has(x.native) && !isBot(e)) r = join(r, nativeCall(this, c, i, x.native, thisv, [ e, e ], false));
+        if (SPREADS.has(x.native) && !isBot(e)) {
+          // only a list of plain numbers and texts is gone through in place
+          if (!x.native.startsWith('Array') && (e.o.length || e.f & (O | BIG | SYM) || !list.o.every(isTyped))) {
+            for (const y of list.o) this.expose(y);
+            converts(this, e);
+            if (e.f & (BIG | SYM)) this.throws('TypeError');
+          }
+          r = join(r, nativeCall(this, c, i, x.native, thisv, [ e, e ], false));
+          // there can be nothing in the list
+          if (!x.native.startsWith('Array')) r = join(r, nativeCall(this, c, i, x.native, thisv, [], false));
+        }
+          else if (PRINTS.test(x.native) && !(list.f & ~ARGS) && list.o.length) r = join(r, nativeCall(this, c, i, x.native, thisv, [ list ], false));
           else { this.escape(list); r = join(r, this.callUnknown([ thisv ])); }
         continue;
       }
