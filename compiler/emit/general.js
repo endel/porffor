@@ -390,8 +390,10 @@ ${cases}  }
       other();
       // what isn't an object has nothing to look up
       this.line(`} } else { lo${looking.l.n} = 0u; le${looking.l.n} = porf_looks;`);
+      const near = this.mapCall(k, r, vals);
+      if (near) this.line(`${out} = ${near};\nif (UNLIKELY(${out}.type == PORF_ASK.type)) {`);
       other();
-      this.line('}');
+      this.line(near ? '} }' : '}');
       return jv(out, av);
     }
     // all others share the site in the helper, where objects of many classes meet
@@ -405,6 +407,12 @@ ${cases}  }
       return jv(out, av);
     }
     return this.invokeOther(f, r, k, vals, t, av);
+  };
+  // get and has of maps the usual way finds too
+  B.mapCall = function (k, r, vals) {
+    if (vals.length !== 1 || k !== 'get' && k !== 'has') return null;
+    for (const x of k === 'get' ? [ 'Map', 'WeakMap' ] : [ 'Map', 'WeakMap', 'Set', 'WeakSet' ]) if (this.replaced(`__${x}_prototype_${k}`)) return null;
+    return `porf_map_${k}_near(${r.code}, ${this.jv(vals[0])})`;
   };
   B.invokeOther = function (f, r, k, vals, t, av = ANY) {
     if (k === 'charCodeAt' && vals.length === 1 && (t == null || t === TYPES.bytestring) && !this.replaced('__ByteString_prototype_charCodeAt')) {

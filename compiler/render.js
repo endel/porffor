@@ -5152,6 +5152,45 @@ static PORF_ALWAYS_INLINE i32 porf_hash_id(u32 table, jsval key) {
     if (entry > 0 && keys[entry - 1] == bits) return entry - 1;
   }
 }
+// get and has of a map for a key that is an object, a symbol or nothing. of no type when the usual way has to see to it
+#define PORF_ASK ((jsval){ 0, 511 })
+static PORF_ALWAYS_INLINE i32 porf_map_place(const u32* t, jsval key, int weak) {
+  const u32 p = (u32)key.val, list = t[0];
+  const jsbits* const keys = (const jsbits*)(MEM + PORF_ARR_ENT(list));
+  const jsbits bits = porf_arr_pack(key);
+  if (t[2] == 0u) {
+    for (i32 i = 0, n = PORF_ARR_LEN(list); i < n; i++) if (keys[i] == bits) return i + 1;
+    return 0;
+  }
+  u32 h = p >> 3;
+  h = (h ^ (h >> 16)) * 0x7feb352du;
+  h ^= h >> 15;
+  const porf_bucket* const buckets = (const porf_bucket*)(MEM + t[2]);
+  const u32 mask = t[3] - 1u;
+  const porf_bucket a = buckets[h & mask], b = buckets[(h + 1u) & mask];
+  const i32 x = a.tag == p ? a.at : 0, y = b.tag == p ? b.at : 0, at = x | y;
+  // both: one is of a key that died, whose address the other got
+  if (__builtin_expect(at > 0 && (x == 0 || y == 0), 1)) return weak || keys[at - 1] == bits ? at : -1;
+  return at == 0 && (a.at == 0 || b.at == 0) ? 0 : -1;
+}
+${st}PORF_NOINLINE PORF_CC jsval porf_map_get_near(jsval r, jsval key) {
+  const u32 m = (u32)r.val;
+  if ((r.type != ${TYPES.weakmap} && r.type != ${TYPES.map}) || !porf_hash_plain(key) || porf_underlying_seen[(m >> 4 ^ m >> 17) & 8191u]) return PORF_ASK;
+  const u32* const t = (const u32*)(MEM + m);
+  // of a weak map's key the address is enough: what a dead one left behind is undefined
+  const i32 at = porf_map_place(t, key, r.type == ${TYPES.weakmap});
+  if (at == 0) return JV_UNDEFINED;
+  if (at < 0) return PORF_ASK;
+  const jsbits x = ((const jsbits*)(MEM + PORF_ARR_ENT(t[1])))[at - 1];
+  if (x == JV_UNDEFINED_BITS || (x & (JV_PATTERN | 1ull << 42)) == (JV_PATTERN | 1ull << 42)) return PORF_ASK;
+  return porf_unpack(x);
+}
+${st}PORF_NOINLINE PORF_CC jsval porf_map_has_near(jsval r, jsval key) {
+  const u32 m = (u32)r.val;
+  if ((r.type != ${TYPES.weakmap} && r.type != ${TYPES.map} && r.type != ${TYPES.weakset} && r.type != ${TYPES.set}) || !porf_hash_plain(key) || porf_underlying_seen[(m >> 4 ^ m >> 17) & 8191u]) return PORF_ASK;
+  const i32 at = porf_map_place((const u32*)(MEM + m), key, 0);
+  return at < 0 ? PORF_ASK : (jsval){ at > 0, ${TYPES.boolean} };
+}
 ${st}i32 porf_hash_find(u32 table, jsval key, u32 hash) {
   const jsbits* keys = (const jsbits*)(MEM + PORF_ARR_ENT(*(u32*)(MEM + table)));
   const porf_bucket* buckets = (const porf_bucket*)(MEM + *(u32*)(MEM + table + 8));
