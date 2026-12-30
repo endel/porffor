@@ -1240,7 +1240,7 @@ export class Analysis {
   addAbsent(keys) {
     for (const c of this.classes) if (c.key) for (const f of c.fields.values()) if (!f.absent && keys.has(c.key + '.' + f.name)) {
       f.absent = true;
-      for (const n of f.readers) this.push(n);
+      for (const l of [ f.readers, c.enumerated ?? EMPTY ]) for (const n of l) this.push(n);
     }
     for (const e of this.envs.values()) for (const [ b, slot ] of e.vars) if (keys.has('var ' + b.id)) this.write(slot, UNDEF);
   }
