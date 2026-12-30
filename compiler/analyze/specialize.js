@@ -1,7 +1,7 @@
 // a second version of a function that assumes the likely: integers stay integers, indexes are in bounds
 // where that fails it carries on in the general version
 import { Clone, NoClone, added, tested, isTyped } from './index.js';
-import { buffers, ELEMENTS, AV, U, S, O, T, F, I, D, NAN, NZ, NUM, BIG, NUMBER, STRING, MAX_INT, constOf, join, without } from './value.js';
+import { buffers, ELEMENTS, AV, U, N, S, O, T, F, I, D, NAN, NZ, NUM, BIG, NUMBER, STRING, MAX_INT, constOf, join, without } from './value.js';
 
 const LOADS = new Set([ 'getprop', 'getelem', 'getvar', 'param', 'call', 'callm' ]);
 const MIN32 = -(2 ** 31), MAX32 = 2 ** 31 - 1;
@@ -25,7 +25,7 @@ const wantsInt = (c, i, av, depth = 0, seen = new Set()) => depth < 12 && seen.s
   return !(av.f & D) && whole && (COMPARE.has(u.x) || u.x === '-' || u.x === '*');
 });
 
-const asked = (i, depth = 0) => i.uses.some(u => u.op === 'refine' && depth < 3 ? asked(u, depth + 1) : u.op === 'typeof' || u.op === 'bin' && u.x[1] === '=' && /^[=!]/.test(u.x) && (y => y.op === 'const' && y.x == null)(u.a[u.a[0] === i ? 1 : 0]));
+export const asked = (i, depth = 0) => i.uses.some(u => u.op === 'refine' && depth < 3 ? asked(u, depth + 1) : u.op === 'typeof' || u.op === 'bin' && u.x[1] === '=' && /^[=!]/.test(u.x) && (y => y.op === 'const' && y.x == null)(u.a[u.a[0] === i ? 1 : 0]));
 
 const TEXT = new Set([ 'charCodeAt', 'codePointAt', 'charAt', 'substring', 'substr', 'startsWith', 'endsWith', 'toLowerCase', 'toUpperCase', 'trim', 'trimStart', 'trimEnd', 'padStart', 'padEnd', 'split', 'replace', 'replaceAll', 'localeCompare', 'repeat' ]);
 const wantsString = (c, i, av) => (av.f & (S | O)) === (S | O) && i.uses.some(u => u.op === 'callm' && u.a[0] === i && TEXT.has(u.x.key) && inLoop(c.ssa).has(u.b));
@@ -51,6 +51,21 @@ const dense = c => {
     if (LOADS.has(i.op) && c.reach[i.b.id] && unsure(c.vals[i.id]) && computed(c, i)) n++;
   }
   return c.dense = n >= DENSE && n * SPARSE >= all;
+};
+// known arrays used at several fixed places, like vectors: a version that asks for their lengths once is worth it
+const rowed = c => {
+  if (c.rowed !== undefined) return c.rowed;
+  const { instrs } = c.ssa;
+  let n = 0, all = 0, block = null, seen = null;
+  if (instrs.length <= HUGE) for (const i of instrs) if (!FREE.has(i.op) && c.reach[i.b.id]) {
+    all++;
+    if (i.op !== 'getelem' && i.op !== 'setelem' || i.x === 'sure' || !constOf(c.vals[i.a[1].id])) continue;
+    const v = c.vals[i.a[0].id], base = under(i.a[0]);
+    if (v.f & ~(U | N) || !v.o.length || !v.o.every(x => x.kind === 'array' && isTyped(x))) continue;
+    if (i.b !== block) { block = i.b; seen = new Set(); }
+    if (seen.has(base)) n++; else seen.add(base);
+  }
+  return c.rowed = n >= 2 && n * SPARSE >= all;
 };
 const wantsNumber = (c, i, av) => unsure(av) && (inLoop(c.ssa).has(i.b) || dense(c)) && computed(c, i);
 
@@ -121,7 +136,7 @@ const specialize = (a, c) => {
   if (c.fn.program || c.fn.hasTry || c.fn.async || c.fn.generator || c.ssa.ops.has('rt') && c.ssa.instrs.some(i => i.op === 'rt' && i.x.name === 'getiter')) return null;
   // compiled for size, and as fast without
   if (c.fn.unit === 'temporal') return null;
-  if (c.ssa.instrs.length > (repeated(c) ? 3 * LARGE : LARGE) && !inLoop(c.ssa).size && !dense(c)) return null;
+  if (c.ssa.instrs.length > (repeated(c) ? 3 * LARGE : LARGE) && !inLoop(c.ssa).size && !dense(c) && !rowed(c)) return null;
   const f = new Clone(c.id, c.cls, c.fn, c.ssa);
   f.thisv = c.thisv; f.args = c.args; f.argc = c.argc; f.ret = c.ret; f.same = c.same; f.mine = c.mine; f.own = c.own; f.passes = c.passes; f.env = c.env; f.custom = c.custom;
   f.mem = c.mem; f.sloppy = c.sloppy; f.wraps = c.wraps; f.nz = c.nz; f.self = c.self; f.newt = c.newt;
@@ -154,6 +169,6 @@ const specialize = (a, c) => {
     if (i.op === 'toprim') { const v = f.vals[i.a[0].id]; if (v.f && v.o.length) f.checks.add(i); }
   }
   // only worth its size in loops
-  if (f.large && ![ ...f.checks ].some(i => inLoop(c.ssa).has(i.b) || f.vals[i.id].f === S)) return null;
-  return f.checks.size ? f : null;
+  if (f.large && !rowed(c) && ![ ...f.checks ].some(i => inLoop(c.ssa).has(i.b) || f.vals[i.id].f === S)) return null;
+  return f.checks.size || rowed(c) ? f : null;
 };

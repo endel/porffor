@@ -1,6 +1,6 @@
 // operations the analysis knows too little about, as syntax over values that exist
 import { HObj, HOLE } from '../analyze/interp.js';
-import { LENGTH, AV, ARGS, U, S, I, NZ, O, BIG, SYM, BOOL, NUM, NIL, ANY, OBJECT, STRING, NUMBER, BOOLEAN, PRIMITIVE, SYMBOL, join, constAV, constOf, isBot, isTyped, isPrivate, isSymbolName, symbolOf, symbolName, withFlags, objOf, isStatic, TDZ } from '../analyze/value.js';
+import { LENGTH, AV, ARGS, U, S, I, buffers, NZ, O, BIG, SYM, BOOL, NUM, NIL, ANY, OBJECT, STRING, NUMBER, BOOLEAN, PRIMITIVE, SYMBOL, join, constAV, constOf, isBot, isTyped, isPrivate, isSymbolName, symbolOf, symbolName, withFlags, objOf, isStatic, TDZ } from '../analyze/value.js';
 import { valueRep, SIZE, CTYPE } from './layout.js';
 import { TYPES } from '../types.js';
 import { C, piece, num32 } from './c.js';
@@ -9,6 +9,8 @@ import { cnum, KIND, FUNC_B, ARRAY_B, unpacked, packer, isWrapper } from './inde
 import { libraryName } from '../library/names.js';
 import ops, { ident, literal, memberAt } from './ops.js';
 import general, { hashOf } from './general.js';
+import { asked } from '../analyze/specialize.js';
+import { tested } from '../analyze/index.js';
 import { PRINTS, regexOf } from '../analyze/natives.js';
 
 const IDENT = /^[A-Za-z_$][\w$]*$/;
@@ -199,6 +201,82 @@ export default (Body, Emitter) => {
   const mixed = av => av.o.some(isTyped);
   // some of what it can be is a list, an object in the general format
   const loosely = (av, kind) => (av.f & O) !== 0 || av.o.some(x => x.kind === kind && !isTyped(x));
+  // known arrays read and written at fixed places: whether they are long enough is asked once for a stretch of code, for all of
+  // them that are there by then. where one isn't, the general version goes on
+  const ROW = 256;
+  const arraysOnly = av => av instanceof AV && !(av.f & ~NIL) && av.o.length > 0 && av.o.every(x => x.kind === 'array' && isTyped(x));
+  const SURE = { asked: true };
+  B.findRows = function () {
+    const kept = x => { const v = this.av(x); return v instanceof AV && !(v.f & (O | ARGS)) && v.o.every(isTyped); };
+    // can't make an array shorter
+    const still = i => {
+      switch (i.op) {
+        case 'const': case 'phi': case 'env': case 'param': case 'this': case 'refine': case 'tdz': case 'typeof': case 'getvar': case 'setvar': case 'getmem': case 'setmem': case 'array': return true;
+        case 'rt': return i.x.name === 'coercible';
+        case 'toprim': return plain(this.av(i.a[0]));
+        case 'un': return i.x === '!' || plain(this.av(i.a[0]));
+        case 'bin': return /^[!=]==$/.test(i.x) || i.a.every(x => plain(this.av(x)));
+        case 'getprop': return kept(i.a[0]) && !this.accessible(this.av(i.a[0]), i.x);
+        case 'setprop': return i.x !== 'length' && kept(i.a[0]) && !this.accessible(this.av(i.a[0]), i.x);
+        case 'getelem': case 'setelem': return isNumber(this.av(i.a[1])) && (arraysOnly(this.av(i.a[0])) || buffers(this.av(i.a[0])) !== null && (i.op === 'getelem' || plain(this.av(i.a[2]))));
+      }
+      return false;
+    };
+    // the place, -1 when that isn't known or nothing being there is no surprise
+    const placeOf = i => {
+      if (i.op === 'getelem' ? !i.uses.length || i.x === 'sure' || isBot(this.av(i)) || this.isConst(i) || (isNumber(withFlags(this.av(i), ~U)) ? asked(i) : tested(i)) : i.op !== 'setelem') return -1;
+      if (this.c.appends?.get(i) || !arraysOnly(this.av(i.a[0])) || i.a.some(x => isBot(this.av(x)))) return -1;
+      const k = constOf(this.av(i.a[1]))?.v;
+      return Number.isInteger(k) && k >= 0 && k < ROW ? k : -1;
+    };
+    this.rows = new Map();
+    this.asks = new Map();
+    for (const b of this.c.ssa.blocks) if (this.v.reach[b.id]) {
+      let open = new Map();
+      const read = new Map(), same = new Map(), long = new Map(), at = new Map(b.ins.map((i, n) => [ i, n ]));
+      const baseOf = v => { while (v.op === 'refine' || v.op === 'tdz') v = v.a[0]; return this.isConst(v) ? this.em.literal(this.av(v), 'ref') : same.get(v) ?? v; };
+      const there = (x, i) => typeof x === 'string' || arraysOnly(this.av(x)) && (x.b !== b || !at.has(x) || at.get(x) < at.get(i));
+      const close = () => {
+        let ask = null;
+        const done = () => { if (ask && ask.rows.reduce((n, r) => n + r.of.length, 0) > 1) { this.asks.set(ask.first, ask.rows); for (const r of ask.rows) for (const i of r.of) this.rows.set(i, r); } };
+        for (const r of open.values()) {
+          if (ask && there(r.base, ask.first)) { ask.rows.push(r); continue; }
+          done();
+          ask = { first: r.of[0], rows: [ r ] };
+        }
+        done();
+        open = new Map();
+      };
+      for (const i of b.ins) {
+        if (i.op === 'getvar') {
+          const key = `${i.x.id} ${i.a[0].id}`;
+          if (read.has(key)) same.set(i, read.get(key)); else read.set(key, i);
+        } else if (i.op === 'setvar') read.clear();
+          else if (i.op === 'array') long.set(i, i.a.length);
+        const k = placeOf(i);
+        if (k !== -1) {
+          const base = baseOf(i.a[0]), n = long.get(base);
+          if (n !== undefined) {
+            if (k < n) this.rows.set(i, SURE); else if (i.op === 'setelem') long.set(base, k + 1);
+            continue;
+          }
+          let r = open.get(base);
+          if (!r) open.set(base, r = { base, of: [], size: 0, asked: false });
+          r.of.push(i);
+          r.size = Math.max(r.size, k + 1);
+        } else if (!still(i)) { close(); read.clear(); long.clear(); }
+      }
+      close();
+    }
+  };
+  B.askRows = function (i) {
+    const rows = this.asks?.get(i)?.filter(r => !this.viewOf(r.of[0]));
+    if (!rows?.length) return;
+    const tests = rows.map(r => `LEN(${typeof r.base === 'string' ? r.base : this.em.conv(this.val(arraysOnly(this.av(r.base)) ? r.base : r.of[0].a[0]), 'ref')}) < ${r.size}u`);
+    this.line(`if (UNLIKELY(${tests.length > 1 ? tests.map(t => `(${t})`).join(' | ') : tests[0]})) ${this.exit(i)}`);
+    for (const r of rows) r.asked = true;
+  };
+  B.reached = function (i) { return !!this.rows?.get(i)?.asked; };
   B.findSpans = function (still) {
     if (this.c.fn.program || this.c.fn.async || this.c.fn.generator || isWrapper(this.c)) return;
     const at = i => { const k = constOf(this.av(i.a[1]))?.v; return Number.isInteger(k) && k >= 0 && k < SPAN ? k : -1; };

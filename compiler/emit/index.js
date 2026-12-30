@@ -534,7 +534,8 @@ export class Body {
     this.fast = slow !== null;
     // all are set here so objects have one shape
     this.f = this.first = this.used = this.at = this.out = this.liveIn = this.tracked = this.folded = this.loops = this.depths = this.views = this.extended = this.growing = this.clean = this.cuts = this.range = this.falls = this.proofs = this.tries = undefined;
-    this.entries = this.results = this.moreVars = this.points = this.iters = this.reads = this.dom = this.sums = this.shown = this.on = this.spans = this.puts = this.looks = this.relooks = undefined;
+    this.entries = this.results = this.moreVars = this.points = this.iters = this.reads = this.dom = this.sums = this.shown = this.on = this.spans = this.puts = this.looks = this.relooks = this.rows = this.asks = undefined;
+    if (this.fast) this.findRows();
     this.mark();
     this.findFolds();
   }
@@ -547,7 +548,7 @@ export class Body {
     b.tracked = this.tracked; b.folded = this.folded; b.loops = this.loops; b.depths = this.depths; b.views = this.views; b.extended = this.extended;
     b.growing = this.growing; b.clean = this.clean; b.cuts = this.cuts; b.range = this.range; b.falls = this.falls; b.proofs = this.proofs;
     b.tries = this.tries; b.entries = this.entries; b.results = this.results; b.moreVars = this.moreVars; b.points = this.points;
-    b.iters = this.iters; b.reads = this.reads; b.dom = this.dom; b.sums = this.sums; b.on = this.on; b.spans = this.spans; b.puts = this.puts; b.looks = this.looks; b.relooks = this.relooks;
+    b.iters = this.iters; b.reads = this.reads; b.dom = this.dom; b.sums = this.sums; b.on = this.on; b.spans = this.spans; b.puts = this.puts; b.looks = this.looks; b.relooks = this.relooks; b.rows = this.rows; b.asks = this.asks;
     b.shown = null;
     return b;
   }
@@ -648,10 +649,11 @@ export class Body {
         const operand = x => { if (!(this.av(x) instanceof AV) || !(this.isConst(x) || isBot(this.av(x)))) stack.push(x); };
         if (i.op === 'phi') i.a.forEach((x, n) => { if (this.v.edges[i.b.first + n]) operand(x); });
           else if (!this.isConst(i) || this.effect(i)) this.operandsOf(i).forEach(operand);
-        if (this.fast && this.v.checks.has(i)) for (const x of this.slow.liveAt(i, false)) operand(x);
+        if (this.fast && (this.v.checks.has(i) || this.asks.has(i))) for (const x of this.slow.liveAt(i, false)) operand(x);
+        for (const r of this.asks?.get(i) ?? []) if (typeof r.base !== 'string') operand(r.base);
       }
     };
-    for (const i of this.c.ssa.instrs) if (this.v.reach[i.b.id] && this.effect(i)) need(i);
+    for (const i of this.c.ssa.instrs) if (this.v.reach[i.b.id] && (this.effect(i) || this.asks?.has(i))) need(i);
     this.used = used;
   }
   after(i) { return i.op === 'call' || i.op === 'callm'; }
@@ -1072,6 +1074,8 @@ export class Body {
     }
     return '0';
   }
+  // of an index
+  place(code) { return /^\(i64\)(\d+)$/.exec(code)?.[1] ?? this.temp('i64', code); }
   // -1 or out of range when not an index
   index(v) {
     const n = this.num(v);
@@ -1272,7 +1276,7 @@ export class Body {
       return { av: likely, rep: 'ref', code };
     }
     // general code checks this itself
-    if (v.av.f & NIL && !(v.av.f & O)) this.throwNil(v, i);
+    if (v.av.f & NIL && !(v.av.f & O) && !this.reached(i)) this.throwNil(v, i);
     const av = withFlags(v.av, ~NIL);
     if (!av.f && av.o.length && av.o.every(isTyped)) return { av, rep: 'ref', code: this.em.conv({ ...v, av }, 'ref') };
     return { ...v, av };
@@ -1654,11 +1658,12 @@ export class Body {
   element(i, o, k, arrays) {
     const slot = arrays[0].elem, g = this.layout.group(slot), rep = this.layout.repOf(g);
     const e = arrays.reduce((r, x) => join(r, x.elem.av), BOT);
-    const at = this.temp('i64', this.index(k));
+    const at = this.place(this.index(k));
     const load = { av: e, rep, code: `M(G${g.id}, ELS(${o.code}), 8 + ${at} * ${SIZE[rep]})` };
     const extra = arrays.some(x => !isBot(x.extra.av)) && (k.av.f & ~(I | NZ) || k.av.lo < 0);
-    if (this.fast && this.v.checks.has(i)) {
-      this.line(`if (UNLIKELY((u64)${at} >= LEN(${o.code}))) ${this.exit(i)}`);
+    const reached = this.reached(i);
+    if (reached || this.fast && this.v.checks.has(i)) {
+      if (!reached) this.line(`if (UNLIKELY((u64)${at} >= LEN(${o.code}))) ${this.exit(i)}`);
       this.assign(i, load);
       return;
     }
@@ -1742,7 +1747,7 @@ export class Body {
       const arrays = this.arrays(o.av), objects = o.av.o.filter(x => x.kind !== 'array');
       const any = () => this.line(`${this.em.typedSet()}(TYPED_B | ${o.code}, ${this.em.conv(k, 'box')}, ${this.em.conv(v, 'box')});`);
       const array = arrays => this.byKey(k, k => {
-        if (arrays.every(x => isBot(x.extra.av)) || !(k.av.f & ~(I | NZ)) && k.av.lo >= 0) return this.putelem(o.code, arrays, this.index(k), v);
+        if (arrays.every(x => isBot(x.extra.av)) || !(k.av.f & ~(I | NZ)) && k.av.lo >= 0) return this.putelem(o.code, arrays, this.index(k), v, false, this.reached(i));
         this.line(`if (UNLIKELY(${this.index(k)} < 0)) {`);
         any();
         this.line('} else {');
@@ -1775,13 +1780,13 @@ export class Body {
       this.buffered(o, k, (kind, e) => this.line(`${e} = ${s.get(kind)};`), () => this.genericSetElem(i, o, k, v), () => {});
     });
   }
-  putelem(obj, arrays, index, v, append = false) {
+  putelem(obj, arrays, index, v, append = false, there = false) {
     const slot = arrays[0].elem, rep = this.em.rep(slot);
     this.line('{');
-    const at = this.temp('i64', index);
+    const at = this.place(index);
     const s = this.temp(CTYPE[rep], this.em.conv(v, rep, this.layout.group(slot).av));
     if (append) this.line(`if (LIKELY(${at} < CAP(${obj}))) LEN(${obj}) = (u32)${at} + 1; else arr_grow(${obj}, ${KIND[rep]}, ${at});`);
-      else this.line(`if (UNLIKELY((u64)${at} >= LEN(${obj}))) arr_grow(${obj}, ${KIND[rep]}, ${at});`);
+      else if (!there) this.line(`if (UNLIKELY((u64)${at} >= LEN(${obj}))) arr_grow(${obj}, ${KIND[rep]}, ${at});`);
     const e = this.temp('u32', `ELS(${obj})`);
     this.line(`M(${this.em.struct(slot)}, ${e}, 8 + ${at} * ${SIZE[rep]}) = ${s};`);
     this.notInts(rep, v, s, e);
@@ -2100,6 +2105,7 @@ export class Body {
   instr(i) {
     if (this.slow === null && this.entries) for (const e of this.entries) if (e.i === i && !e.after) this.line(`Le${e.n}:;`);
     if (!this.clean && this.falls.has(i)) this.line(`Lf${i.id}:;`);
+    this.askRows(i);
     if (this.used.has(i)) this.op(i);
     if (this.slow === null && this.entries) for (const e of this.entries) if (e.i === i && e.after) this.line(`Le${e.n}:;`);
   }
