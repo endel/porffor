@@ -4561,6 +4561,17 @@ const SMALL = 60, MUCH = 2000, WIDE = 20000;
 const oneVersion = (a, modes) => {
   const knows = av => av instanceof AV && av.o.some(x => isTyped(x) || x.kind === 'native' && x.native in V.ELEMENTS), tells = av => av instanceof AV && !(av.f & O) && ((av.f & ~NIL) !== 0 || av.o.length > 0);
   const given = c => c.fn.usesThis && !c.fn.arrow ? [ c.thisv, ...c.args ] : c.args;
+  const held = (c, b) => { for (let e = c.env instanceof EnvD ? c.env : null; e; e = e.parent) if (e.scope === b.scope) return a.rootEnv(e).vars.get(b)?.av; };
+  // closures of one place that find different things around them
+  const apart = own => {
+    const [ c ] = own;
+    if (own.size === 1 || [ ...own ].every(x => a.rootEnv(x.env) === a.rootEnv(c.env))) return false;
+    for (const b of new Set(c.ssa.instrs.filter(x => x.op === 'getvar').map(x => x.x))) {
+      const all = [ ...own ].map(x => held(x, b));
+      if (all.some(knows) && all.some(x => x !== all[0])) return true;
+    }
+    return false;
+  };
   let found = false;
   for (const [ fn, per ] of a.perFn) {
     if (modes.has(fn) || fn.program || fn.cls && fn.constructs || fn.async || fn.generator || !per.list.length) continue;
@@ -4571,7 +4582,7 @@ const oneVersion = (a, modes) => {
     if (!wide && (!own.size || size <= SMALL && own.size < 3)) continue;
     let mode;
     if (wide) mode = 'general';
-    else if ([ ...own ].some(c => given(c).some(s => knows(s.av)))) {
+    else if ([ ...own ].some(c => given(c).some(s => knows(s.av))) || apart(own)) {
       if (own.size === 1 || size * (own.size - 1) <= ([ ...own ].some(c => c.within !== null) ? 4 * MUCH : MUCH)) continue;
       mode = 'shared';
     } else if (open) {
