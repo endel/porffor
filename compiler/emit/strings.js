@@ -34,6 +34,8 @@ export const findAppends = em => {
       if (uses.length !== 1) continue;
       if (!/^set(var|prop|elem)$/.test(to.op) || to.a.at(-1) !== i) continue;
       const from = uncopied(leftmost(c.vals, i));
+      // general code can't convert what has a layout
+      if (c.vals[from.id]?.o?.some(isTyped)) continue;
       if (from.uses.length !== 1 || from.op !== to.op.replace('set', 'get') || !sameAs(from.a[0], to.a[0])) continue;
       if (to.op === 'setelem') {
         const o = c.vals[to.a[0].id], k = c.vals[to.a[1].id];
