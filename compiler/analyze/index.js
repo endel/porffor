@@ -3253,27 +3253,41 @@ export class Analysis {
     r.set(b, all);
     return all;
   }
-  // to[k] = from[k]: what is read there when every way to the value uses the same key
+  // to[k] = from[k]: where it is read when every way to the value uses the same key
   sameKey(c, i) {
-    const k = i.a[1], from = [], seen = new Set();
+    const k = i.a[1], from = [], ways = new Set();
     if (constOf(c.vals[k.id])) return null;
-    let rest = BOT;
     const visit = x => {
-      if (seen.has(x)) return true;
-      seen.add(x);
+      if (ways.has(x)) return true;
+      ways.add(x);
       if (x.op === 'phi') return this.follows(x.b, k) && x.a.every((y, n) => !c.edges[x.b.first + n] || visit(y));
-      if (x.op === 'refine' && x.a[0].op !== 'getelem') return visit(x.a[0]);
-      if (x.op === 'getelem' && x.a[1] === k) {
-        const o = c.vals[x.a[0].id];
-        if (o.f & ~NIL || !o.o.every(y => known(y) && y.kind === 'object')) return false;
-        from.push(...o.o);
-        return true;
-      }
-      if (x.op !== 'const') return false;
-      rest = join(rest, c.vals[x.id]);
+      if (x.op === 'refine') return visit(x.a[0]);
+      if (x.op !== 'getelem' || x.a[1] !== k) return x.op === 'const';
+      const o = c.vals[x.a[0].id];
+      if (o.f & ~NIL || !o.o.every(y => known(y) && y.kind === 'object')) return false;
+      from.push(...o.o);
       return true;
     };
-    return visit(i.a[2]) && from.length ? { from, rest } : null;
+    return visit(i.a[2]) && from.length ? { from, ways: [ ...ways ].reverse() } : null;
+  }
+  // what of v, read there, the checks on the way let through
+  leftOf({ ways }, c, v) {
+    const at = new Map(), of = x => at.get(x) ?? BOT;
+    for (let more = true; more;) {
+      more = false;
+      for (const x of ways) {
+        let n = x.op === 'getelem' ? v : x.op === 'const' ? c.vals[x.id] : BOT;
+        if (x.op === 'phi') x.a.forEach((y, e) => { if (c.edges[x.b.first + e]) n = join(n, of(y)); });
+        if (x.op === 'refine') {
+          n = of(x.a[0]);
+          // one that compares with something else can let all through
+          if (x.a.length === 1 || x.a.length === 2 && x.a[1].op === 'const') n = V.refine(x.x, n, x.a.length > 1 ? c.vals[x.a[1].id] : null);
+        }
+        n = join(of(x), n);
+        if (n !== of(x)) { at.set(x, n); more = true; }
+      }
+    }
+    return of(ways.at(-1));
   }
   listedIn(c, k, from) {
     while (k.op === 'refine') k = k.a[0];
@@ -3287,11 +3301,11 @@ export class Analysis {
     if (!same || !Prefs.names || this.keyStrings(c.vals[i.a[1].id]) || this.listedIn(c, i.a[1], same.from) || o.f & ~NIL || !o.o.every(x => known(x) && x.kind === 'object')) return false;
     return o.o.some(has(false)) && same.from.some(x => has(true)(x) && !has(false)(x));
   }
-  copyNames(c, i, o, k, { from, rest }) {
-    const to = o.o, list = this.keyStrings(k), listed = list !== null || this.listedIn(c, i.a[1], from);
+  copyNames(c, i, o, k, same) {
+    const { from } = same, to = o.o, list = this.keyStrings(k), listed = list !== null || this.listedIn(c, i.a[1], from);
     if (o.f & ~NIL || !to.every(x => known(x) && x.kind === 'object') || !listed && !Prefs.names) return this.setElem(c, i, o, k, c.vals[i.a[2].id]);
     const names = new Set(list ?? []), above = [];
-    let more = rest;
+    let more = BOT;
     for (const x of from) {
       const all = this.upward(x, p => {
         if (!p.realm) {
@@ -3313,11 +3327,12 @@ export class Analysis {
     for (const x of [ ...to, ...from ]) this.anyKey(x);
     if (!list) for (const x of to) x.filled = true;
     for (const n of names) {
-      let v = rest;
+      let v = BOT;
       for (const x of from) v = join(v, this.lookup(x, n, c, i));
+      v = this.leftOf(same, c, v);
       for (const x of to) this.setProp(c, i, objOf(x), n, v);
     }
-    if (!list && !(isBot(more) && this.listedIn(c, i.a[1], from))) this.setElem(c, i, o, k, join(more, UNDEF));
+    if (!list && !(isBot(more) && this.listedIn(c, i.a[1], from))) this.setElem(c, i, o, k, this.leftOf(same, c, join(more, UNDEF)));
   }
   setElem(c, i, o, k, v) {
     if (isBot(k) || isBot(v)) return;
