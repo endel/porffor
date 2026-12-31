@@ -100,7 +100,7 @@ export class Cls {
     // all are set here so objects have one shape
     this.linked = this.symbols = this.listed = this.named = this.anything = this.symbolRead = this.anyKey = this.anySymbol = this.resized = this.rewritten = this.stored = this.matched = this.printed = this.opened = this.ctor = this.retired = this.match = this.asked = this.accessors = this.whole = this.strung = this.late = this.moved = this.going = false;
     this.key = this.why = this.up = this.askers = this.cid = this.header = this.taken = this.size = this.keys = this.enumerated = this.digits = this.unnamed = this.deleted = undefined;
-    this.fieldsOf = this.instsSeen = this.instNames = this.numbered = this.anyAccess = this.altered = this.added = this.lent = this.held = this.kept = this.over = this.within = this.takes = undefined;
+    this.fieldsOf = this.instsSeen = this.instNames = this.numbered = this.anyAccess = this.altered = this.added = this.lent = this.held = this.kept = this.over = this.within = this.takes = this.accessSeen = undefined;
     this.how = this.callers = this.callable = this.bound = this.calling = this.settles = this.source = this.flags = this.type = this.ctx = this.site = this.by = this.crowd = this.gives = this.body = this.pairsAt = this.more = this.maker = this.value = undefined;
   }
 }
@@ -591,8 +591,12 @@ export class Analysis {
     return l.every(v => !(v.f & O) && v.o.every(x => !x.leaked || x.realm || x.crowd)) && l.some(v => v.o.length > 1);
   }
   // unknown code reading from it can run a getter with it as this
-  fromUnknown(c) {
-    for (; c; c = c.proto) if (c.protoSlot && c.protoSlot.av.f & O) return true;
+  fromUnknown(c, seen = null) {
+    for (; c; c = c.proto) if (c.protoSlot) {
+      if (seen?.has(c)) return false;
+      (seen ??= new Set()).add(c);
+      return (c.protoSlot.av.f & O) !== 0 || c.protoSlot.av.o.some(x => this.fromUnknown(x, seen));
+    }
     return false;
   }
   // general from here on, what is in it can keep a layout
@@ -793,10 +797,11 @@ export class Analysis {
   // null when unknown
   holders(v) {
     if (v.f & O) return null;
-    const out = new Set(), up = c => { for (; c; c = c.proto) if (c.single) out.add(c.single); };
-    for (const x of v.o) up(x);
+    const out = new Set(), up = c => this.upward(c, p => { if (p.single) out.add(p.single); });
+    let all = true;
+    for (const x of v.o) all = up(x) && all;
     for (const [ f, p ] of [ [ S, 'String' ], [ NUM, 'Number' ], [ BOOL, 'Boolean' ] ]) if (v.f & f) up(this.clsOf(this.realm[p + 'Prototype']));
-    return out;
+    return all ? out : null;
   }
   moved(x) {
     if (x.moved) return;
@@ -1109,22 +1114,34 @@ export class Analysis {
   }
   // used with an unknown key, or gone through
   anyKey(x) {
-    for (let p = x; p && !p.realm; p = p.proto) {
-      if (p.anyKey) return;
+    this.upward(x, p => {
+      if (p.realm || p.anyKey) return;
       p.anyKey = true;
       if (p.accessors) this.keyedAccessors(p);
-    }
+    });
   }
   // the runtime finds these by name and calls them
   keyedAccessors(x) {
     this.expose(x);
     for (const n of x.enumerated ?? []) this.push(n);
   }
-  // [ class, accessor ] for all a key can name
+  // [ class, accessor ] for all a key can name, null when there can be others
   accessorsOf(x) {
     const out = [];
-    for (let p = x; p; p = p.proto) if (p.accessors) for (const f of p.fields.values()) if (f.accessor && !isPrivate(f.name)) out.push([ p, f ]);
-    return out;
+    let lost = false;
+    const all = this.upward(x, p => {
+      if (!p.realm) {
+        this.asking(p);
+        if (p.accessSeen !== p.insts.length) {
+          p.accessSeen = p.insts.length;
+          for (const o of p.insts) for (const [ k, q ] of o.props) if (q.get || q.set) this.field(p, k);
+        }
+        if (p !== x && !known(p) && !(Prefs.names && p.single?.protoOf && !p.moved) && (p.anyAccess || this.mayAccess(null))) lost = true;
+      }
+      if (p.anyAccess) out.push([ p, p.anyAccess ]);
+      if (p.accessors) for (const f of p.fields.values()) if (f.accessor && !isPrivate(f.name)) out.push([ p, f ]);
+    });
+    return all && !lost ? out : null;
   }
   protoOf(x) {
     if (x.loose && !x.fields.has('prototype') && !x.single) this.field(x, 'prototype');
@@ -1139,6 +1156,21 @@ export class Analysis {
       p.fields.set('constructor', f);
       return p;
     });
+  }
+  // goes through x and all that can be above it, false when that can be anything
+  upward(x, visit, seen = null) {
+    for (let p = x; p; p = p.proto) {
+      if (p.protoSlot && seen?.has(p)) return true;
+      visit(p);
+      if (!p.protoSlot) continue;
+      (seen ??= new Set()).add(p);
+      const list = this.protosOf(p);
+      if (list === null) return false;
+      let all = true;
+      for (const q of list) all = this.upward(q, visit, seen) && all;
+      return all;
+    }
+    return true;
   }
   // null when that can be anything
   protosOf(c) {
@@ -2214,8 +2246,9 @@ export class Analysis {
   listing(o) { if (this.now && !this.frozen) (o.enumerated ??= new Set()).add(this.now); return true; }
   finds(o, key) {
     if (key === 'length' && (o.kind === 'array' || o.kind === 'func')) return true;
-    for (let p = o; p; p = p.proto) if (this.field(p, key).exists || p.anything) return true;
-    return false;
+    let found = false;
+    const all = this.upward(o, p => { found ||= this.field(p, key).exists || p.anything; });
+    return found || !all;
   }
 
   memSlot(c, b) {
@@ -2909,8 +2942,13 @@ export class Analysis {
       if (numbered) {
         r = join(r, UNDEF);
         for (const n of numbered) r = join(r, this.lookup(x, n, c, i));
-        for (let p = x; p; p = p.proto) if (p.extra) r = join(r, this.read(p.extra));
-        if (!(named & ~U)) continue;
+        this.upward(x, p => { if (p.extra) r = join(r, this.read(p.extra)); r = join(r, this.gotAny(p, x)); });
+        if (!(named & ~U)) {
+          let found = false;
+          if (named) this.upward(x, p => { if (!p.realm) { const f = this.field(p, 'undefined'); this.read(f); found ||= f.exists; } });
+          if (found) r = join(r, this.lookup(x, 'undefined', c, i));
+          continue;
+        }
       }
       const more = names || this.keyStrings(V.without(k, NUM | NZ));
       if (more === null) { this.escape(k); r = join(r, this.anyProp(x, k)); continue; }
@@ -2923,10 +2961,11 @@ export class Analysis {
   }
   // an unknown symbol can name any symbol property
   anySymbol(o, k) {
-    if (k.f & (SYM | O)) for (const x of o.o) for (let p = x; p && !p.realm && !p.symbolRead; p = p.proto) {
+    if (k.f & (SYM | O)) for (const x of o.o) this.upward(x, p => {
+      if (p.realm || p.symbolRead) return;
       p.symbolRead = true;
       if (p.symbols) this.expose(p);
-    }
+    });
   }
   // objects of several classes are read under any name, which gives all their methods: what such an object can hold is
   // better given away early than followed everywhere
@@ -3009,9 +3048,10 @@ export class Analysis {
   }
   // numbered properties a key can be, null for other keys
   indexes(x, k) {
-    if (!(k.f & NUM) || constOf(V.withFlags(k, NUM | NZ, [])) || x.protoSlot) return null;
+    if (!(k.f & NUM) || constOf(V.withFlags(k, NUM | NZ, []))) return null;
     const out = new Set();
     for (let p = x; p; p = p.proto) {
+      if (p.protoSlot) return null;
       if (p.instsSeen !== p.insts.length) {
         p.instsSeen = p.insts.length;
         p.instNames = [];
@@ -3057,13 +3097,12 @@ export class Analysis {
       this.write(x.elem, join(v, UNDEF)); this.write(x.extra, v);
       return;
     }
-    for (let p = x; p; p = p.proto) { if (!p.realm) this.asking(p); if (p.anyAccess) { const f = this.read(p.anyAccess.setter); if (!isBot(f)) this.callBack(f, objOf(x, x.single), [ v ]); } }
     // the first version already handles the known names
     if (this.frozen && !x.extra) return;
-    const named = !V.numberedKey(k), ends = named || (k.f & S) !== 0;
-    for (const [ p, f ] of this.accessorsOf(x)) {
-      if (p.realm) { this.loosen(x); this.escape(v); return; }
-      if (!named && !(ends ? NUMBERED_NAME : NUMBER_NAME).test(f.name)) continue;
+    const named = !V.numberedKey(k), ends = named || (k.f & S) !== 0, sets = this.accessorsOf(x);
+    if (sets === null || sets.some(([ p ]) => p.realm)) { this.loosen(x); this.escape(v); return; }
+    for (const [ p, f ] of sets) {
+      if (!named && f !== p.anyAccess && !(ends ? NUMBERED_NAME : NUMBER_NAME).test(f.name)) continue;
       this.expose(x);
       const g = this.read(f.setter);
       if (isBot(g)) this.throws('TypeError'); else this.callBack(g, objOf(x, x.single), [ v ]);
@@ -3085,7 +3124,8 @@ export class Analysis {
     for (const f of x.fields.values()) if (f.exists && this.wild(x, f.name)) this.write(f, v);
   }
   namesOf(x, k) {
-    for (let p = x; p; p = p.proto) if (p.extra && !constOf(k)) return null;
+    let extra = false;
+    if (!constOf(k) && (!this.upward(x, p => { extra ||= p.extra !== null; }) || extra)) return null;
     const numbered = this.indexes(x, k), out = this.keyStrings(numbered === null ? k : V.without(k, NUM | NZ));
     return out && numbered ? [ ...numbered, ...out ] : out;
   }
@@ -3145,14 +3185,19 @@ export class Analysis {
     const to = o.o, list = this.keyStrings(k);
     if (o.f & ~NIL || !to.every(x => known(x) && x.kind === 'object')) return this.setElem(c, i, o, k, c.vals[i.a[2].id]);
     const names = new Set(list ?? []);
+    let more = rest;
     for (const x of from) {
-      (x.enumerated ??= new Set()).add(this.now);
-      for (const y of x.insts) for (const n of y.props.keys()) this.field(x, n);
-      if (!list) for (let p = x; p; p = p.proto) for (const f of p.fields.values()) if (f.exists && !isPrivate(f.name) && !isSymbolName(f.name) && (p === x || f.e)) names.add(f.name);
+      const all = this.upward(x, p => {
+        if (!p.realm) {
+          (p.enumerated ??= new Set()).add(this.now);
+          this.ownFields(p);
+          if (p.extra) more = join(more, this.read(p.extra));
+        }
+        if (!list) for (const f of p.fields.values()) if (f.exists && !isPrivate(f.name) && !isSymbolName(f.name) && (p === x || f.e)) names.add(f.name);
+      });
+      if (!all) { this.unknown(); more = join(more, ANY); }
     }
     for (const x of [ ...to, ...from ]) this.anyKey(x);
-    let more = rest;
-    for (const x of from) if (x.extra) more = join(more, this.read(x.extra));
     for (const n of names) {
       let v = rest;
       for (const x of from) v = join(v, this.lookup(x, n, c, i));

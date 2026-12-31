@@ -1108,7 +1108,8 @@ export default (Body, Emitter) => {
           b.line('}');
         } else add(c, [ ...lines, up(c) ]);
       }
-      for (const c of layout.types) if (!(c.whole || c.more || c.kind === 'array') && c.kind === 'object' && c.single) {
+      const above = new Set(layout.types.map(c => c.proto));
+      for (const c of layout.types) if (!(c.whole || c.more || c.kind === 'array') && c.kind === 'object' && (c.single || above.has(c))) {
         const list = [];
         for (const f of c.fields.values()) if (f.exists && !f.accessor && (f.stored || layout.isConst(a.lookup(c, f.name)))) list.push([ f.name, this.conv(field(c, f), 'box') ]);
         add(c, [ ...named(list), up(c) ]);

@@ -250,7 +250,7 @@ const OTHERS = {
     const to = args[0];
     if (!to || to.f || !to.o.length) return null;
     // setters run
-    const sets = x => { for (let p = x; p && !p.realm; p = p.proto) { a.asking(p); if (p.accessors || p.protoSlot) return true; } return false; };
+    const sets = x => { for (let p = x; p && !p.realm; p = p.proto) { a.asking(p); if (p.accessors || p.anyAccess || p.protoSlot) return true; } return false; };
     const own = withFlags(to, 0, to.o.filter(x => x.realm || sets(x))), rest = withFlags(to, 0, to.o.filter(x => !own.o.includes(x)));
     for (const x of own.o) if (!x.realm) a.expose(x);
     for (const from of args.slice(1)) {
@@ -468,7 +468,7 @@ const OTHERS = {
   },
   'Object.getOwnPropertyDescriptor': (a, c, i, t, [ o, k ]) => {
     const key = k && (k.sym ? symbolName(k.sym) : constOf(k)?.v);
-    if (typeof key !== 'string' || o.f || !o.o.length || !o.o.every(x => known(x) && (x.kind === 'object' || x.kind === 'func') && !x.accessors)) return null;
+    if (typeof key !== 'string' || o.f || !o.o.length || !o.o.every(x => known(x) && (x.kind === 'object' || x.kind === 'func') && !x.accessors && !x.anyAccess)) return null;
     const x = a.siteCls('object', i.x.node, a.realm.ObjectPrototype, 'descriptor');
     a.expose(x);
     for (const y of o.o) { const f = a.field(y, key); a.expose(y); a.writeField(a.field(x, 'value'), y.kind === 'func' && (key === 'name' || key === 'length') ? a.lookup(y, key) : a.read(f), true); }

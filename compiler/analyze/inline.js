@@ -110,7 +110,8 @@ const defines = (a, c, i, name, args) => {
   if (i.op !== 'callm' || !self || !(/^(this|super|superspread)$/.test(self.op) || self.op === 'getvar' && self.x === c.fn.thisBinding) || !/^(constructor|derived)$/.test(c.fn.kind) || repeats(i.b)) return null;
   if (args[0].f || !args[0].o.length || !args[0].o.every(x => x.ctor && isTyped(x))) return null;
   // a constructor above can return one that has them
-  for (let p = c.cls; p && !p.realm; p = p.proto) if (p.fn?.gives) return null;
+  let gives = false;
+  if (!a.upward(c.cls, p => { gives ||= !p.realm && !!p.fn?.gives; }) || gives) return null;
   const by = `${c.fn.id} ${i.id}`, fresh = (key, flags) => args[0].o.every(x => { const f = a.field(x, key); a.read(f); return !f.accessor && (!f.exists || (!f.runtime || f.definedBy === by) && f.e === (flags[0] === '1') && f.ro === (flags[1] === '0') && f.fixed === (flags[2] === '0')); });
   // descriptors inherit too
   if ([ 'value', 'get', 'set', ...FLAGS ].some(x => { const f = a.field(a.ObjectPrototype, x); a.read(f); return f.exists; })) return null;
