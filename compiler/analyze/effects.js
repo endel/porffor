@@ -109,6 +109,7 @@ const plain = (a, args, but = -1) => args.forEach((x, k) => {
 });
 const text = r => (a, c, i, t, args) => { plain(a, args); return r; }, texts = make => (a, c, i, t, args) => { plain(a, args); return make(a, i); };
 const replace = (a, c, i, t, args) => {
+  if (!args.length) return STRING;
   const f = args[1], calls = f?.o.some(x => x.kind === 'func');
   plain(a, args, calls ? 1 : -1);
   const named = args[0].f & O || args[0].o.some(x => x.kind !== 'regexp' || hasNames((x.single ?? x).source ?? '(?<'));
