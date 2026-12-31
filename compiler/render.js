@@ -1662,6 +1662,7 @@ ${st}void porf_weak_keep(u32 ref) { (void)ref; }
 ${st}void porf_weak_job_end(void) {}
 ${st}u32 porf_finalization_take(void) { return 0; }
 ${st}void porf_gc_collect(int minor) { (void)minor; }
+${st}void porf_gc_proto(u32 o) { (void)o; }
 // the record of the last finished for of over a set or map, for the next one
 ${st}u32 porf_iter_spare = 0;
 // what is kept without being a root is as old as this
@@ -1670,7 +1671,7 @@ static u32 porf_gc_count = 0;
 `;
 };
 
-const PORF_GC_ALLOC = () => {
+const PORF_GC_ALLOC = looks => {
   const st = 'static ';
   const sti = 'static inline ';
 
@@ -3557,6 +3558,20 @@ ${st}u32 porf_finalization_take(void) {
   return porf_gc_dead_registries.len == 0 ? 0u : porf_gc_dead_registries.items[--porf_gc_dead_registries.len];
 }
 
+// prototypes caches know of: what comes to be where one was has its shapes
+static struct porf_gc_list porf_gc_protos = {0};
+static i32 porf_gc_protos_old = 0;
+${st}void porf_gc_proto(u32 o) { if (!porf_gc_in_static((i32)o)) porf_gc_push(&porf_gc_protos, o); }
+static void porf_gc_sweep_protos(void) {
+  i32 n = porf_gc_minor_mode ? porf_gc_protos_old : 0;
+  for (i32 i = n; i < porf_gc_protos.len; i++) {
+    const u32 o = porf_gc_protos.items[i];
+    if (porf_gc_is_marked_js((f64)o, ${TYPES.object})) porf_gc_protos.items[n++] = o;
+  }
+${looks ? '  if (n != porf_gc_protos.len) porf_looks_stale();\n' : ''}  porf_gc_protos.len = n;
+  if (porf_gc_promote) porf_gc_protos_old = n;
+}
+
 // weakmap values and underlying objects can each make the other reachable
 static void porf_gc_process_weakmaps(void) {
   while (porf_gc_mark_weakmap_values_once() | porf_gc_mark_underlying_stores()) porf_gc_drain_mark_queue();
@@ -4046,6 +4061,7 @@ static void porf_gc_collect_now(i64 minor) {
   porf_gc_drain_mark_queue();
   porf_gc_process_weakmaps();
   porf_gc_drain_mark_queue();
+  porf_gc_sweep_protos();
 
   u64 promoted = 0, live_bytes = 0;
   if (minor) {
@@ -4895,8 +4911,24 @@ static u32 porf_str_builder_last = 0;
 // deepest stack a collection has scanned
 static uintptr_t porf_gc_stack_lo = UINTPTR_MAX;
 
+${dataSlot ? `// what some code uses of objects of a shape: the shape, the next entry of that code and the next that says something of
+// prototypes, then for each field the offsets of its value and type, 0: not plain data of their own, 1: neither they nor their
+// prototypes have it. then for each method and accessor the prototype that has it (0: the object itself) and the offsets there
+// (0: neither). the first entry has none of any
+static u8 porf_looks[1 << 21];
+static u32 porf_looks_chained = 0;
+// a prototype isn't what it was: no shape is theirs until they are asked for again
+static PORF_NOINLINE void porf_looks_stale(void) {
+  for (u32 at = porf_looks_chained; at != 0u;) {
+    u32* const e = (u32*)(porf_looks + at);
+    e[0] |= 1u << 16;
+    at = e[2];
+  }
+  porf_looks_chained = 0;
+}
+` : ''}
 // @file gc
-${prefs.gc === false ? PORF_BUMP_ALLOC() : PORF_GC_ALLOC()}
+${prefs.gc === false ? PORF_BUMP_ALLOC() : PORF_GC_ALLOC(!!dataSlot)}
 // @file
 
 // zero the stack below before blocking, as deep as a gc has scanned, so stale words don't become false roots
@@ -6864,12 +6896,7 @@ static PORF_ALWAYS_INLINE int porf_put_at(jsval o, jsval key, jsval v) {
 }
 ${[ [ setAt, 'porf_set_at' ], [ setAtStrict, 'porf_set_at_strict' ] ].map(([ f, name ]) => f ? `PORF_CC jsval ${f}(jsval, jsval, jsval);
 ${st}PORF_NOINLINE PORF_CC jsval ${name}(jsval o, jsval key, jsval v) { return porf_put_at(o, key, v) ? JV_UNDEFINED : ${f}(o, key, v); }
-` : '').join('')}` : ''}` : ''}${dataSlot ? `// what some code uses of objects of a shape: the shape, the next entry of that code, an icEpoch, then for each field the
-// offsets of its value and type, 0: not plain data of their own, 1: neither they nor their prototypes have it. then for
-// each method and accessor the prototype that has it (0: the object itself) and the offsets there (0: neither). what is about
-// prototypes is good as of that epoch. the first entry has none of any
-static u8 porf_looks[1 << 21];
-static u32 porf_looks_end = 512;
+` : '').join('')}` : ''}` : ''}${dataSlot ? `static u32 porf_looks_end = 512;
 PORF_CC i32 ${dataSlot}(i32, i32, i32, i32);
 PORF_CC i32 ${holder}(i32, i32, i32, i32);
 static inline int porf_look_flagged(u32 o) {
@@ -6887,7 +6914,7 @@ static inline void porf_look_place(u16* to, u32 o, u32 i) {
 ${st}PORF_NOINLINE const u8* porf_look_make(u32 o, const u32* of) {
   const u32 shape = *(const u16*)(MEM + o + 6), site = of[0], fields = of[1], read = of[2], methods = of[3], places = methods + of[4], size = 12u + fields * 4u + places * 8u;
   const u32* const keys = of + 5;
-  if (shape == 0u) { *(u32*)(porf_looks + 8) = (u32)${epoch}; return porf_looks; }
+  if (shape == 0u) return porf_looks;
   u32* const s = (u32*)(MEM + site);
   u32 at = s[8];
   while (at != 0u && *(const u16*)(porf_looks + at) != shape) at = *(const u32*)(porf_looks + at + 4);
@@ -6901,13 +6928,14 @@ ${st}PORF_NOINLINE const u8* porf_look_make(u32 o, const u32* of) {
     s[9]++;
   }
   u32* const e = (u32*)(porf_looks + at);
-  if (made || e[0] != shape || e[2] != (u32)${epoch} || !porf_look_flagged(o)) {
+  if (e[0] != shape) {
+    int chained = places != 0u;
     u16* const to = (u16*)(e + 3);
     for (u32 k = 0; k < fields; k++) {
       const u32 key = keys[k * 2u], hash = keys[k * 2u + 1u];
       const u32 i = made ? (u32)${dataSlot}((i32)o, (i32)key, (i32)hash, k >= read) - 1u : 4096u;
       if (i < 4096u) porf_look_place(to + k * 2u, o, i);
-      else if (made || to[k * 2u] < 2u) to[k * 2u] = k < read && ${holder}((i32)o, (i32)key, (i32)hash, 0) == -1;
+      else if (made || to[k * 2u] < 2u) chained |= to[k * 2u] = k < read && ${holder}((i32)o, (i32)key, (i32)hash, 0) == -1;
     }
     for (u32 k = 0; k < places; k++) {
       const i32 kind = k >= methods;
@@ -6919,7 +6947,10 @@ ${st}PORF_NOINLINE const u8* porf_look_make(u32 o, const u32* of) {
       if (i < 3000u) porf_look_place((u16*)(m + 1), has, i);
     }
     e[0] = shape;
-    e[2] = (u32)${epoch};
+    if (chained) {
+      e[2] = porf_looks_chained;
+      porf_looks_chained = at;
+    }
   }
   s[shape & 7u] = at;
   return porf_looks + at;
@@ -6927,19 +6958,16 @@ ${st}PORF_NOINLINE const u8* porf_look_make(u32 o, const u32* of) {
 // (clang keeps registers below the stack pointer once preserve_all has more than 504 bytes of them to save, so what calls
 // something must be small)
 ${st}PORF_RARE const u8* porf_look(u32 o, const u32* of) { return porf_look_make(o, of); }
-// whether the prototypes are as they were
-static PORF_ALWAYS_INLINE int porf_look_good(const u8* e, u32 o) { return *(const u32*)(e + 8) == (u32)${epoch} && porf_look_flagged(o); }
 typedef struct { const u8* e; u8* v; } porf_looked;
 // once anything can have run
 ${st}PORF_RARE porf_looked porf_look_again(u32 o, const u32* of) {
   const u32 shape = *(const u16*)(MEM + o + 6);
   const u8* e = porf_looks + *(const u32*)(MEM + of[0] + (shape & 7u) * 4u);
-  if (*(const u32*)e != shape || (of[3] != 0u && !porf_look_good(e, o))) e = porf_look(o, of);
+  if (*(const u32*)e != shape) e = porf_look(o, of);
   return (porf_looked){ e, MEM + *(const u32*)(MEM + o + 12) };
 }
-// with methods, what the prototypes don't have is taken from the entry without asking
 static PORF_ALWAYS_INLINE porf_looked porf_look_still(const u8* e, u32 o, const u32* of) {
-  if (__builtin_expect(*(const u32*)e == *(const u16*)(MEM + o + 6) && (of[3] == 0u || porf_look_good(e, o)), 1)) return (porf_looked){ e, MEM + *(const u32*)(MEM + o + 12) };
+  if (__builtin_expect(*(const u32*)e == *(const u16*)(MEM + o + 6), 1)) return (porf_looked){ e, MEM + *(const u32*)(MEM + o + 12) };
   return porf_look_again(o, of);
 }
 // what __Porffor_object_superGet noted
@@ -6959,7 +6987,7 @@ ${st}PORF_RARE const u8* porf_look_other(u32 o, const u32* of) {
   const u32 shape = *(const u16*)(MEM + o + 6);
   u32* const s = (u32*)(MEM + of[0]);
   const u8* e = porf_looks + s[shape & 7u];
-  if (*(const u32*)e != shape || !porf_look_good(e, o)) e = porf_look(o, of);
+  if (*(const u32*)e != shape) e = porf_look(o, of);
   if ((s[11]++ & 7u) == 0u) s[10] = (u32)(e - porf_looks);
   return e;
 }
@@ -6969,15 +6997,12 @@ static PORF_ALWAYS_INLINE jsval porf_look_method(const u8* e, u32 o) {
   const u8* const v = MEM + *(const u32*)(MEM + (h != 0u ? h : o) + 12u);
   return porf_box(*(const f64*)(v + at), v[*(const u16*)(e + 6)]);
 }
-// at: the offset of a value read from the entry
-${st}PORF_NOINLINE int porf_look_stale(const u8* e) { *(u32*)e |= 1u << 16; return 0; }
 // the getter (at 0) or the setter (at 4) an accessor's place in the entry leads to, 0 without one
 static PORF_ALWAYS_INLINE u32 porf_look_accessor(const u8* e, u32 place, u32 o, u32 at) {
   const u32 h = *(const u32*)(e + place), slot = *(const u16*)(e + place + 4);
-  if (slot == 0u || (!porf_look_good(e, o) && !porf_look_stale(e))) return 0u;
+  if (slot == 0u) return 0u;
   return *(const u32*)(MEM + *(const u32*)(MEM + (h != 0u ? h : o) + 12u) + slot + at);
 }
-static PORF_ALWAYS_INLINE int porf_look_lacks(const u8* e, u32 at, u32 o) { return at != 0u && (__builtin_expect(porf_look_good(e, o), 1) || porf_look_stale(e)); }
 ` : ''}
 
 static char** porf_argv;

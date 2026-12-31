@@ -654,6 +654,10 @@ export const __Porffor_object_slotRead = (obj: any, i: i32, receiver: any): any 
 
 // bumped when a cached prototype changes
 let icEpoch: i32 = 0;
+export const __Porffor_object_chainChanged = (): void => {
+  icEpoch += 1;
+  if (Porffor.comptime.flag`hasFunc.__Porffor_object_dataSlot`) Porffor.c`porf_looks_stale();`;
+};
 
 // 1024 of [key address, length, shape, found], cleared by collections
 // then 1024 of [key address, length, shape, shape with the key added, epoch]
@@ -778,7 +782,7 @@ let namedKey: boolean = false;
 export const __Porffor_object_add = (obj: any, key: any, hash: i32, flags: i32): i32 => {
   if (Porffor.IR.loadU8(obj, 4) & 0b10000) {
     __Porffor_object_guard(obj, key, hash);
-    icEpoch += 1;
+    __Porffor_object_chainChanged();
   }
   if (Porffor.IR.loadU8(obj, 4) & 0b0010) {
     const keyType: i32 = Porffor.type(key);
@@ -892,7 +896,7 @@ export const __Porffor_object_literalShape = (obj: any, slot: i32, keys: any[]):
 export const __Porffor_object_icEpoch = (): i32 => icEpoch;
 
 export const __Porffor_object_icInvalidate = (obj: any): void => {
-  if (Porffor.IR.loadU8(obj, 4) & 0b10000) icEpoch += 1;
+  if (Porffor.IR.loadU8(obj, 4) & 0b10000) __Porffor_object_chainChanged();
 };
 
 // prototypes of classes whose names the compiler took to stay as they are, a list of
@@ -953,7 +957,9 @@ export const __Porffor_object_icFlagProto = (obj: any): void => {
   const flags: i32 = Porffor.IR.loadU8(obj, 4);
   if ((flags & 0b10000) == 0) {
     Porffor.IR.storeU8(obj, 4, flags | 0b10000);
-    icEpoch += 1;
+    const at: i32 = Porffor.IR.ptr(obj);
+    Porffor.c`porf_gc_proto((u32)${at});`;
+    __Porffor_object_chainChanged();
   }
 };
 
@@ -1480,7 +1486,7 @@ export const __Porffor_object_setPrototype = (obj: any, proto: any): void => {
     if (Porffor.IR.loadU8(obj, 4) & 0b10000) {
       const list: i32 = __Porffor_object_guardOf(obj);
       if (list != 0) if (Porffor.fastAnd(Porffor.IR.loadI32(list, 8) != 0, Porffor.IR.loadI32(obj, 8) != Porffor.IR.ptr(proto))) __Porffor_object_refuse('What a class inherits from was changed by code the compiler could not follow, build with --no-names');
-      icEpoch += 1;
+      __Porffor_object_chainChanged();
     }
     const old: i32 = Porffor.IR.loadU16(obj, 6);
     if (old != 0) {
@@ -1688,7 +1694,7 @@ export const __Porffor_object_markAllSetKeys = (obj: any): void => {
 export const __Porffor_object_slotWriteAccessor = (obj: any, i: i32, get: i32, set: i32): void => {
   if (Porffor.IR.loadU8(obj, 4) & 0b10000) {
     __Porffor_object_guard(obj, __Porffor_object_slotKey(obj, i), __Porffor_object_slotHash(obj, i));
-    icEpoch += 1;
+    __Porffor_object_chainChanged();
   }
   const ptr: i32 = __Porffor_object_slotPtr(obj, i);
   Porffor.IR.storeI32(ptr, 0, get);

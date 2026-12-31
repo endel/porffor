@@ -452,7 +452,7 @@ export default (Body, Emitter) => {
       this.line(`lo${n} = ${x}.type == ${TYPES.object} ? (u32)${x}.val : 0u;`);
       this.line(`le${n} = porf_looks + *(const u32*)(MEM + ${site} + 40u);`);
     }
-    this.line(`if (UNLIKELY(*(const u32*)le${n} != ${shape}${l.methods.size ? ` || !porf_look_good(le${n}, lo${n})` : ''})) { le${n} = porf_look_other(lo${n}, lk${n}); if (le${n} == porf_looks) lo${n} = 0u; }`);
+    this.line(`if (UNLIKELY(*(const u32*)le${n} != ${shape})) { le${n} = porf_look_other(lo${n}, lk${n}); if (le${n} == porf_looks) lo${n} = 0u; }`);
     if (l.fields) this.line(`lv${n} = MEM + *(const u32*)(MEM + lo${n} + 12u);`);
   };
   // of: also what the lookup doesn't have
@@ -493,7 +493,7 @@ export default (Body, Emitter) => {
     }
     if (leave) return;
     if (read) {
-      this.line(`} else if (${l.methods.size ? `${at} == 1` : `porf_look_lacks(le${n}, ${at}, lo${n})`}) {`);
+      this.line(`} else if (${at} == 1) {`);
       this.assign(i, this.em.constV(undefined));
     }
     this.line('} else {');
