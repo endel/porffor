@@ -1,5 +1,6 @@
 import { AV, BOT, U, S, NUM, NZ, O, SYM, TDZ, NIL, ANY, UNDEF, OBJECT, STRING, BOOLEAN, NULL, LENGTH, join, constOf, isBot, isTyped, withFlags, objOf, symbolName } from '../analyze/value.js';
 import { slotRep, SIZE, CTYPE } from './layout.js';
+import { KIND } from './index.js';
 import { declared, doubles, isInt } from '../library/annotations.js';
 import { known, repOf } from './intrinsics.js';
 import { TYPES } from '../types.js';
@@ -182,6 +183,33 @@ export default B => {
     const v = this.val(i.a[0]), id = i.id;
     return { v, k: kinds(v), kind: `ik${id}`, of: `io${id}`, at: `ii${id}`, val: `iv${id}`, av: v.av };
   };
+  // how the elements are kept when a spread takes a known list's as they are, null otherwise. The same in a slow copy as in
+  // the fast one that leaves into it
+  B.appends = function (i) {
+    const { vals } = this.c.general ?? this.c, to = vals[i.a[0].id], from = vals[i.a[1].id];
+    if (!to || !from || to.f || !to.o.length || !to.o.every(x => x.kind === 'array' && isTyped(x))) return null;
+    const k = kinds({ av: from }), rep = v => this.em.rep(v.o[0].elem);
+    return k.typed && !k.array && !k.str && !k.other && rep(to) === rep(from) ? rep(to) : null;
+  };
+  // the first spread into each list
+  B.spreadInto = function (list) {
+    if (!this.v.spread) {
+      this.v.spread = new Map();
+      for (const b of this.c.ssa.blocks) for (const i of b.ins) if (i.op === 'rt' && i.x.name === 'pushall' && !this.v.spread.has(i.a[0])) this.v.spread.set(i.a[0], i);
+    }
+    const i = this.v.spread.get(list);
+    return i && this.v.reach[i.b.id] && this.appends(i) !== null ? i : null;
+  };
+  // f(...list) reads its arguments from the list itself, where f is one of the program's functions or a native that takes them from there
+  B.handsOn = function (i) {
+    const { vals } = this.c.general ?? this.c;
+    const takes = f => f instanceof AV && !(f.f & O) && f.o.length > 0 && f.o.every(x => x.kind === 'func' ? isTyped(x) : f.o.length === 1 && /^(Math\.(max|min)|String\.fromCharCode)$/.test(x.native));
+    return i.x.alone && i.a[0].uses.every(u => u === i || (u.op === 'callspread' || u.op === 'newspread') && u.a[u.a.length - 1] === i.a[0] && takes(vals[u.a[0].id]));
+  };
+  B.handed = function (list) {
+    const i = list.op === 'array' && this.spreadInto(list);
+    return i && this.handsOn(i) ? { av: withFlags(this.av(i.a[1]), 0), rep: 'ref', code: 'v' + list.id } : this.val(list);
+  };
   B.append = function (arr, v) {
     this.split(arr, o => this.putelem(o.code, this.arrays(o.av), `LEN(${o.code})`, v, true), o => this.line(`(void)porf_arr_push((u32)${o.code}, porf_unpack(${this.em.conv(v, 'box')}));`));
   };
@@ -285,7 +313,14 @@ export default B => {
         this.append(o, em.constV(undefined));
         this.line(`*(u64*)(MEM + *(u32*)(MEM + (u32)${o.code} + 4) + (SLEN(${o.code}) - 1) * 8) = 0;`);
       });
-      case 'pushall': { const to = v(0); this.eachOf(i, v(1), x => this.append(to, x)); return; }
+      case 'pushall': {
+        const to = v(0), rep = this.appends(i);
+        if (rep === null) return this.eachOf(i, v(1), x => this.append(to, x));
+        const it = this.iterStart(i, v(1));
+        if (this.handsOn(i)) return this.line(`v${i.a[0].id} = (u32)${it.of};`);
+        this.line(`arr_append(${to.code}, (u32)${it.of}, ${KIND[rep]}, ${i.x.more});`);
+        return;
+      }
       case 'restargs': {
         if (skip) return;
         const c = this.av(i).o[0], p = this.c.sig.params.find(p => p.kind === 'rest');

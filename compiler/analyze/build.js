@@ -437,11 +437,12 @@ export default (fn, body, rootScope) => {
     let n = list.findIndex(x => x?.type === 'SpreadElement');
     if (n === -1) n = list.length;
     const arr = emit('array', exprs(list.slice(0, n), true), node);
-    for (const x of list.slice(n)) {
+    list.forEach((x, k) => {
+      if (k < n) return;
       if (!x) rt('pushhole', [ arr ]);
-        else if (x.type === 'SpreadElement') rt('pushall', [ arr, expr(x.argument) ]);
+        else if (x.type === 'SpreadElement') rt('pushall', [ arr, expr(x.argument) ], { more: (m => m === -1 ? list.length - k - 1 : m - k - 1)(list.findIndex((y, m) => m > k && y?.type === 'SpreadElement')), alone: list.length === 1 });
         else rt('push', [ arr, expr(x) ]);
-    }
+    });
     return arr;
   };
 

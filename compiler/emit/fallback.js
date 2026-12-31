@@ -757,10 +757,13 @@ export default (Body, Emitter) => {
     const at = k => ({ av: c.reduce((r, x) => join(r, x.elem.av), c[0].elem.av), rep, code: `M(G${g.id}, ELS(${a}), 8 + ${k} * ${SIZE[rep]})` });
     const n = 'x' + this.temps++;
     if (name === 'Array.prototype.push') {
-      const to = this.em.conv(thisv, 'ref');
-      this.line(`for (u32 ${n} = 0; ${n} < LEN(${a}); ${n}++) {`);
-      this.putelem(to, this.arrays(thisv.av), `LEN(${to})`, at(n), true);
-      this.line('}');
+      const to = this.em.conv(thisv, 'ref'), own = this.arrays(thisv.av);
+      if (this.em.rep(own[0].elem) === rep) this.line(`arr_append(${to}, ${a}, ${KIND[rep]}, 0);`);
+        else {
+          this.line(`for (u32 ${n} = 0, all = LEN(${a}); ${n} < all; ${n}++) {`);
+          this.putelem(to, own, `LEN(${to})`, at(n), true);
+          this.line('}');
+        }
       return done({ av: new AV(I, 0, 2 ** 30), rep: 'i32', code: `(int)LEN(${to})` });
     }
     if (name === 'String.fromCharCode') {
@@ -1518,12 +1521,12 @@ export default (Body, Emitter) => {
       case 'class': return this.makeClass(i);
       case 'protoof': return this.split(v(0), o => this.dispatch(o.av.o, o.code, c => this.source(c, 'prototype', o.code), r => done(r)), o => give(member(this.operand(o), 'prototype')));
       case 'callspread': {
-        const list = v(2);
+        const list = this.handed(i.a[2]);
         if (!i.x.on) return this.callList(i, v(0), v(1), list, done);
         return list.av.f === ARGS && !this.c.argcs ? this.callValue(i, v(0), v(1), this.spread(list, v(0).av), done) : this.callList(i, v(0), v(1), this.applied(list), done);
       }
       case 'newspread': {
-        const f = v(0), list = v(1);
+        const f = v(0), list = this.handed(i.a[1]);
         if (list.av.o.every(isTyped) && f.av.o.every(isTyped) && !(f.av.f & O) && f.av.o.length) {
           return this.dispatch(f.av.o, this.em.conv(f, 'ref'), c => ({ text: String(c.id), v: c }), c => this.constructWith(i, c, { ...f, av: objOf(c, c.single) }, [], done, { list }));
         }

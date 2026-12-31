@@ -2264,7 +2264,9 @@ export class Body {
           this.initMore(c, 'v' + i.id);
           return;
         }
-        this.line(`v${i.id} = ${newArray(c, KIND[rep], n)};`);
+        const from = n ? null : this.spreadInto(i);
+        if (from && this.handsOn(from)) return this.line(`v${i.id} = UNDEF;`);
+        this.line(`v${i.id} = ${from ? `arr_bare(${c.cid}, ${c.size})` : newArray(c, KIND[rep], n)};`);
         this.initMore(c, 'v' + i.id);
         if (n >= 32 && values.every(fixed)) {
           const list = values.map(v => em.image.valueOf(v.av)), e = em.image.elements(list, rep);
