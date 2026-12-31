@@ -51,7 +51,7 @@ const primitive = node => node.type === 'Literal' && !node.regex || NUMERIC_AST.
 const isNum = t => t?.type === TYPES.number, isText = t => !!t && (t.text || t.type === TYPES.string || t.type === TYPES.bytestring);
 // conversions that give values of these types back unchanged
 const SAME = { __proto__: null, __ecma262_ToNumber: isNum, __ecma262_ToNumeric: t => isNum(t) || t?.type === TYPES.bigint, __ecma262_ToString: isText, __ecma262_ToPropertyKey: t => isText(t) || t?.type === TYPES.symbol, __ecma262_ToObject: t => t?.ir === 'jsval' && t.type === TYPES.array };
-export default (fn, body, rootScope) => {
+const build = (fn, body, rootScope, again = true) => {
   let blocks = [], cur;
   const node = fn.node;
   const lib = fn.library, top = scope => scope === rootScope || !!lib && scope.func.program;
@@ -1401,6 +1401,13 @@ export default (fn, body, rootScope) => {
   if (!cur.last() || !isTerm(cur.last().op)) ret(undef());
 
   const ssa = finish(blocks);
+  if (again && ssa.ops.has('setmem')) {
+    const free = unseen(ssa);
+    if (free.length) {
+      for (const b of free) b.inTry = false;
+      return build(fn, body, rootScope, false);
+    }
+  }
   // inline c looks at what its variables are given
   if (!lib && !ssa.ops.has('rawc')) {
     if (fn.program) node.body = node.body.filter(x => x._builtinShadow); else node.body = BUILT;
@@ -1543,25 +1550,50 @@ export const tries = ssa => {
   return stacks;
 };
 
+// what a try block writes to variables kept in memory
+const inside = push => {
+  const out = new Map(), seen = new Set(), work = [ push.b.succs[0] ];
+  while (work.length) {
+    const b = work.pop();
+    if (seen.has(b)) continue;
+    seen.add(b);
+    let left = false;
+    for (const i of b.ins) {
+      if (i.op === 'trypop' && i.x === push.x) { left = true; break; }
+      if (i.op === 'setmem') { const l = out.get(i.x); if (l) l.add(i); else out.set(i.x, new Set([ i ])); }
+    }
+    if (!left) work.push(...b.succs);
+  }
+  return out;
+};
+// variables that don't have to be: nothing after an exception reads what the try block left in them
+const unseen = ({ blocks }) => {
+  const free = new Set(), read = new Map(), written = new Map(), live = new Map();
+  for (const b of blocks) {
+    const r = new Set(), w = new Set();
+    for (const i of b.ins) {
+      if (i.op === 'getmem' && !w.has(i.x)) r.add(i.x);
+      if (i.op === 'setmem') w.add(i.x);
+      if (i.op === 'getmem' || i.op === 'setmem') free.add(i.x);
+    }
+    read.set(b, r);
+    written.set(b, w);
+    live.set(b, new Set(r));
+  }
+  for (let changed = true; changed;) {
+    changed = false;
+    for (let n = blocks.length - 1; n >= 0; n--) {
+      const b = blocks[n], l = live.get(b), w = written.get(b);
+      for (const t of b.succs) for (const v of live.get(t) ?? NONE) if (!w.has(v) && !l.has(v)) { l.add(v); changed = true; }
+    }
+  }
+  for (const b of blocks) if (b.last()?.op === 'trypush') for (const v of inside(b.last()).keys()) if (live.get(b.succs[1])?.has(v)) free.delete(v);
+  return [ ...free ];
+};
 // which writes a read of a variable kept in memory can see, handlers see any in the try block
 export const reaching = ssa => {
   const reads = new Map(), { blocks } = ssa; // null for what the variable starts as
   if (!ssa.ops.has('getmem')) return reads;
-  const inside = push => {
-    const out = new Map(), seen = new Set(), work = [ push.b.succs[0] ];
-    while (work.length) {
-      const b = work.pop();
-      if (seen.has(b)) continue;
-      seen.add(b);
-      let left = false;
-      for (const i of b.ins) {
-        if (i.op === 'trypop' && i.x === push.x) { left = true; break; }
-        if (i.op === 'setmem') { const l = out.get(i.x); if (l) l.add(i); else out.set(i.x, new Set([ i ])); }
-      }
-      if (!left) work.push(...b.succs);
-    }
-    return out;
-  };
   const start = new Set([ null ]), out = new Map(), handlers = new Map();
   for (const b of blocks) for (const i of b.ins) if (i.op === 'trypush') handlers.set(b.succs[1], inside(i));
   const into = b => {
@@ -1593,3 +1625,5 @@ export const reaching = ssa => {
   for (const b of blocks) go(b, into(b), true);
   return reads;
 };
+
+export default build;
