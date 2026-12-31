@@ -3232,10 +3232,16 @@ export class Analysis {
     const v = c.vals[k.a[0].a[0].id];
     return !(v.f & (O | S)) && v.o.every(x => from.includes(x));
   }
+  // whether copyNames takes it that the name isn't the constructor plain objects have, in place of an own one
+  passesConstructor(c, i) {
+    const same = this.sameKey(c, i), o = c.vals[i.a[0].id], has = realm => x => { let r = false; this.upward(x, p => { r ||= p.realm === realm && this.field(p, 'constructor').exists; }); return r; };
+    if (!same || !Prefs.names || this.keyStrings(c.vals[i.a[1].id]) || this.listedIn(c, i.a[1], same.from) || o.f & ~NIL || !o.o.every(x => known(x) && x.kind === 'object')) return false;
+    return o.o.some(has(false)) && same.from.some(x => has(true)(x) && !has(false)(x));
+  }
   copyNames(c, i, o, k, { from, rest }) {
-    const to = o.o, list = this.keyStrings(k);
-    if (o.f & ~NIL || !to.every(x => known(x) && x.kind === 'object')) return this.setElem(c, i, o, k, c.vals[i.a[2].id]);
-    const names = new Set(list ?? []);
+    const to = o.o, list = this.keyStrings(k), listed = list !== null || this.listedIn(c, i.a[1], from);
+    if (o.f & ~NIL || !to.every(x => known(x) && x.kind === 'object') || !listed && !Prefs.names) return this.setElem(c, i, o, k, c.vals[i.a[2].id]);
+    const names = new Set(list ?? []), above = [];
     let more = rest;
     for (const x of from) {
       const all = this.upward(x, p => {
@@ -3243,11 +3249,18 @@ export class Analysis {
           (p.enumerated ??= new Set()).add(this.now);
           this.ownFields(p);
           if (p.extra) more = join(more, this.read(p.extra));
-        }
-        if (!list) for (const f of p.fields.values()) if (f.exists && !isPrivate(f.name) && !isSymbolName(f.name) && (p === x || f.e)) names.add(f.name);
+        } else above.push(p);
+        // for...in gives only the enumerable ones of what is inherited
+        if (!list) for (const f of p.fields.values()) if (f.exists && !isPrivate(f.name) && !isSymbolName(f.name) && (p === x || f.e || !listed && !p.realm)) names.add(f.name);
       });
       if (!all) { this.unknown(); more = join(more, ANY); }
     }
+    // a method of the language then comes before one of the program
+    if (!listed) for (const x of to) this.upward(x, p => {
+      if (p.realm) return;
+      (p.enumerated ??= new Set()).add(this.now);
+      for (const f of p.fields.values()) if (f.exists && f.name !== 'constructor' && !isPrivate(f.name) && !isSymbolName(f.name) && above.some(q => this.field(q, f.name).exists)) names.add(f.name);
+    });
     for (const x of [ ...to, ...from ]) this.anyKey(x);
     if (!list) for (const x of to) x.filled = true;
     for (const n of names) {

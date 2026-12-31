@@ -1752,7 +1752,11 @@ export class Body {
     if (grows) return this.ropeSet(i, o, grows, k);
     this.split(o, o => {
       const arrays = this.arrays(o.av), objects = o.av.o.filter(x => x.kind !== 'array');
-      const any = () => this.line(`${this.em.typedSet()}(TYPED_B | ${o.code}, ${this.em.conv(k, 'box')}, ${this.em.conv(v, 'box')});`);
+      const any = () => {
+        const b = this.temp('u64', this.em.conv(k, 'box'));
+        if (this.a.passesConstructor(this.c.general ?? this.c, i)) this.line(`if (UNLIKELY(${this.isKey(k, b, 'constructor')})) ${this.refusal('The constructor of an object was replaced under a name made at runtime, build with --no-names')}`);
+        this.line(`${this.em.typedSet()}(TYPED_B | ${o.code}, ${b}, ${this.em.conv(v, 'box')});`);
+      };
       const array = arrays => this.byKey(k, k => {
         if (arrays.every(x => isBot(x.extra.av)) || !(k.av.f & ~(I | NZ)) && k.av.lo >= 0) return this.putelem(o.code, arrays, this.index(k), v, false, this.reached(i));
         this.line(`if (UNLIKELY(${this.index(k)} < 0)) {`);

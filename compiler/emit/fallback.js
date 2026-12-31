@@ -651,10 +651,11 @@ export default (Body, Emitter) => {
     f = this.expect(f, of, key);
     this.finishCall(i, callOf(this.operand(f), this.operands(args), this.operand(self)), done);
   };
+  B.refusal = function (text) { return `{ porf_refused(${this.link.message(text)}, ${TYPES.bytestring}); ${this.throwText('TypeError', text)} }`; };
   // others were not told what kind of objects they get
   B.expect = function (f, of, key) {
     const { code } = f = this.hold(f), at = `*(const u32*)(MEM + (u32)${code}.val)`, id = x => `\x01I${this.em.genericOf(x).index}\x01`;
-    const text = `The method ${key} was given to an object by a name made at runtime, build with --no-names`, not = `{ porf_refused(${this.link.message(text)}, ${TYPES.bytestring}); ${this.throwText('TypeError', text)} }`;
+    const not = this.refusal(`The method ${key} was given to an object by a name made at runtime, build with --no-names`);
     // nobody knows what a proxy calls
     if (this.link.proxies()) this.line(`if (UNLIKELY(${code}.type == ${TYPES.proxy})) ${not}`);
     if (of.length < 2) this.line(`if (JISFUNC(${code})${of.length ? ` && UNLIKELY(${at} != ${id(of[0])})` : ''}) ${not}`);
