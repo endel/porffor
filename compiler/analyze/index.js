@@ -243,6 +243,20 @@ const callsOf = ssa => {
   }
   return out;
 };
+// the parameters a function goes through by place
+const listsOf = ssa => {
+  const out = [];
+  for (const i of ssa.instrs) if (i.op === 'param') {
+    const x = [ i ];
+    let found = false;
+    for (let k = 0; k < x.length && k < 8 && !found; k++) for (const u of x[k].uses) {
+      if ((u.op === 'getelem' || u.op === 'setelem') && u.a[0] === x[k]) found = true; else if (COPIES.has(u.op) || u.op === 'phi') { if (!x.includes(u)) x.push(u); }
+    }
+    if (found && !out.includes(+i.x)) out.push(+i.x);
+  }
+  return out;
+};
+const listKind = x => x.kind === 'array' ? 'A' : x.kind === 'host' && x.type in V.ELEMENTS ? x.type : '';
 const SMALL_CALLER = 150, CALLBACKS = 60;
 const MAX_VERSIONS = 64, CONTEXTS = 32, MANY = 24, URGENT = 34;
 export class NoClone extends Error {}
@@ -1288,6 +1302,19 @@ export class Analysis {
     }
     return key;
   }
+  // every access asks which kind of list it has, unless that is one
+  lists(fn, args) {
+    if (!args || !args.length || !fn.params.length || fn.usesArguments) return '';
+    const ssa = this.ssaOf(fn);
+    let r = '';
+    for (const n of ssa.lists ??= listsOf(ssa)) {
+      const v = args[n];
+      if (v === undefined || v.f & ~NIL || !v.o.length) continue;
+      const kind = listKind(v.o[0]);
+      if (kind && v.o.every(x => listKind(x) === kind)) r += `k${n}${kind}`;
+    }
+    return r;
+  }
   // small functions get a version for each function they are given to call
   callbacks(cls, args) {
     const { fn } = cls;
@@ -1347,7 +1374,7 @@ export class Analysis {
     let lit = generic ? '' : this.literals(cls, lits) + given;
     if (!generic) {
       // the emitter may know more of a value than was passed here
-      const same = key + lit, apart = (this.frozen ? at?.apart?.get(same) : null) ?? unknowns(fn, thisv, args);
+      const same = key + lit, apart = (this.frozen ? at?.apart?.get(same) : null) ?? unknowns(fn, thisv, args) + this.lists(fn, args);
       if (!this.frozen && this.now) (this.now.apart ??= new Map()).set(same, apart);
       lit += apart;
     }
