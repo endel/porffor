@@ -1769,7 +1769,7 @@ export const __Date_prototype_toISOString = function (this: any): bytestring {
 
 // 21.4.4.37 Date.prototype.toJSON (key)
 // https://tc39.es/ecma262/multipage/numbers-and-dates.html#sec-date.prototype.tojson
-export const __Date_prototype_toJSON = function (this: any): this extends Date ? string | bytestring | null : any {
+export const __Date_prototype_toJSON = function (this: any): any {
   // 1. Let O be ? ToObject(this value).
   const O: any = ecma262.ToObject(this);
 
