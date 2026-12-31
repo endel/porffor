@@ -1,6 +1,6 @@
 export const Object = function (value: any): object | symbol | bigint {
-  if (value == null) {
-    // if nullish, return new empty object
+  // nullish, or a class that extends it: a new empty object
+  if (Porffor.fastOr(value == null, Porffor.fastAnd(new.target !== undefined, new.target !== Object))) {
     return Porffor.object.new();
   }
 
