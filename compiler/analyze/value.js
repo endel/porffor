@@ -431,7 +431,7 @@ export const refine = (how, a, b) => {
     }
     case 'typeof': case '!typeof': {
       const c = constOf(b);
-      if (!c) return a;
+      if (typeof c?.v !== 'string') return a;
       const is = { undefined: U, boolean: BOOL, number: NUM | NZ, string: S, bigint: BIG, symbol: SYM, object: N | O | ARGS, function: O }[c.v] ?? 0;
       const fn = x => x.kind === 'func' || x.kind === 'native' || x.kind === 'host' && x.callable;
       const objs = c.v === 'object' ? a.o.filter(x => !fn(x)) : c.v === 'function' ? a.o.filter(fn) : NO_OBJS;
