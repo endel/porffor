@@ -2457,13 +2457,13 @@ export class Analysis {
     if (o.match && !o.leaked && (key === 'index' || key === 'input')) {
       o.asked = true;
       this.asking(o);
-      const f = this.field(o, key), own = key === 'index' ? LENGTH : STRING;
+      const f = this.field(o, key), own = key === 'index' ? LENGTH : STRING, late = this.read(o.extra);
       this.read(f);
-      if (!f.exists && !o.deleted) return own;
-      if (o.matched) return this.find(o, o, key, c, i, recv);
+      if (!f.exists && !o.deleted && !o.anyText) return own;
+      if (o.matched && !o.anyText) return this.find(o, o, key, c, i, recv);
       // a layout has no room for another one
       this.expose(o);
-      return join(join(own, UNDEF), this.find(o, o, key, c, i, recv));
+      return join(join(join(own, UNDEF), o.anyText ? late : BOT), this.find(o, o, key, c, i, recv));
     }
     if (o.match && isTyped(o)) {
       if (key === 'groups' && !o.named && this.now) (o.unnamed ??= new Set()).add(this.now);
@@ -2517,6 +2517,7 @@ export class Analysis {
     const f = this.field(p, key);
     let r = this.read(f);
     if (p === o && this.inExtra(p, key)) return join(join(r, this.read(p.extra)), UNDEF);
+    if (p.kind === 'array' && f.exists) { const late = this.read(p.extra); if (p.anyText) r = join(r, late); }
     if (p.loose && p !== o && !p.realm && !o.realm && !this.stays(p, f, r)) this.expose(o);
     // a class's own prototype: nothing can replace it
     if (p.leaked && !p.realm && p.fn?.cls && key === 'prototype' && f.exists && !f.accessor && !f.absent) return r;
