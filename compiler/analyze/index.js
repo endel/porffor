@@ -958,7 +958,7 @@ export class Analysis {
     if (c.kind === 'func' && (key === 'caller' || key === 'arguments')) this.loosen(c);
     if (c.kind === 'func' && key === 'prototype' && c.fn?.generator) this.loosen(c);
     if (c.kind === 'regexp' && key === 'lastIndex') f.e = false; // its own, but not listed
-    if (typeof key === 'string' && isDigit(key.charCodeAt(0))) (c.digits ??= []).push(f);
+    if (typeof key === 'string' && isDigit(key.charCodeAt(0)) && String(+key) === key) (c.digits ??= []).push(f);
     let has = 0, listed = 0;
     for (const o of c.insts) {
       const p = o.props.get(key);
@@ -3014,7 +3014,7 @@ export class Analysis {
       if (p.instsSeen !== p.insts.length) {
         p.instsSeen = p.insts.length;
         p.instNames = [];
-        for (const o of p.insts) for (const n of o.props.keys()) if (typeof n === 'string' && isDigit(n.charCodeAt(0))) p.instNames.push(n);
+        for (const o of p.insts) for (const n of o.props.keys()) if (typeof n === 'string' && isDigit(n.charCodeAt(0)) && String(+n) === n) p.instNames.push(n);
       }
       for (const n of p.instNames) out.add(n);
       if (p.digits) for (const f of p.digits) if (f.exists) out.add(f.name);
