@@ -2506,8 +2506,9 @@ export class Analysis {
           const q = this.find(o, p.proto, key, c, i, recv);
           if (q.o.length === 1 && q.f === 0 && q.o[0].kind === 'native') return join(q, this.read(this.nameSlot(key)));
         }
-        if (f.method) return join(r, this.read(this.nameSlot(key)));
-        if (!this.nameless(p, o, f)) { this.unknown(); return this.anything(key); }
+        const n = f.method ? this.read(this.nameSlot(key)) : null;
+        if (n && !(n.f & O)) return join(r, n);
+        if (n || !this.nameless(p, o, f)) { this.unknown(); return join(join(this.anything(key), n ? join(r, n) : BOT), this.handed(p, key, recv)); }
       }
     }
     if (p === this.global && !f.exists) {
@@ -2665,6 +2666,25 @@ export class Analysis {
     if (f.cls) this.lateSetter(f.cls, f.name, x, v);
     if (isBot(s)) this.throws('TypeError'); else if (x.loose && known(x)) this.callBack(s, objOf(x, x.single), [ v ]); else this.invoke(c, i, s, objOf(x, x.single), [ v ]);
   }
+  // p is in unknown hands. its getters, and those above it, get x: what they give. key: null for any
+  handed(p, key, x, seen = new Set()) {
+    let r = BOT;
+    if (seen.has(p) || p.realm) return r;
+    seen.add(p);
+    if (!known(p) && this.mayAccess(key)) this.loosen(x);
+    this.asking(p);
+    if (key === null) { this.ownFields(p); if (this.now) (p.enumerated ??= new Set()).add(this.now); }
+    for (const f of key === null ? [ ...p.fields.values() ] : [ this.field(p, key) ]) {
+      this.read(f);
+      if (!f.accessor || isPrivate(f.name)) continue;
+      const g = this.read(f.getter);
+      if (!isBot(g)) r = join(r, this.callBack(g, objOf(x, x.single), []));
+    }
+    if (key === null || this.wild(p, key)) r = join(r, this.gotAny(p, x));
+    const list = this.protosOf(p);
+    if (list === null) this.loosen(x); else for (const q of list) r = join(r, this.handed(q, key, x, seen));
+    return r;
+  }
   // p's under a name only known at runtime, also in place of what is there
   lateSetter(p, key, x, v) {
     if (!p.anyAccess || !this.wild(p, key)) return;
@@ -2695,15 +2715,15 @@ export class Analysis {
     if (this.fixedSeen !== before) this.readOnly(x);
     return any;
   }
-  // unknown objects can have an accessor of this name, or get another prototype
+  // unknown objects can have an accessor of this name, null for any, or get another prototype
   mayAccess(key) {
     if (this.now) { const l = this.accessUsers.get(key); if (l) l.add(this.now); else this.accessUsers.set(key, new Set([ this.now ])); }
-    return this.accessNames === null || this.accessNames.has(key);
+    return this.accessNames === null || (key === null ? this.accessNames.size > 0 : this.accessNames.has(key));
   }
   accessOn(key) {
     if (this.accessNames === null || key !== null && this.accessNames.has(key)) return;
     if (key === null) this.accessNames = null; else this.accessNames.add(key);
-    for (const l of key === null ? this.accessUsers.values() : [ this.accessUsers.get(key) ?? EMPTY ]) for (const n of l) this.push(n);
+    for (const l of key === null ? this.accessUsers.values() : [ this.accessUsers.get(key) ?? EMPTY, this.accessUsers.get(null) ?? EMPTY ]) for (const n of l) this.push(n);
   }
   // the prototype an unknown object gets
   accessFrom(v, seen = new Set()) {
@@ -2898,7 +2918,7 @@ export class Analysis {
         if (!numbered && !this.wildOn.has(p)) this.seeWild(p);
       } else if (p.loose && !known(p)) {
         if (isTyped(x) && !this.getterless(p)) this.expose(x);
-        r = join(r, this.anything());
+        r = join(r, join(this.anything(), this.handed(p, null, x)));
         lost = true;
         return;
       }
