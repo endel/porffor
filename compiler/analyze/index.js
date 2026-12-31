@@ -1897,8 +1897,8 @@ export class Analysis {
         for (const x of o.o) if (known(x)) {
           this.asking(x);
           if (this.field(x, key ?? '').fixed) { this.expose(x); this.throws('TypeError'); }
-          // reads as undefined in a layout, enough for most programs
-          if (x.kind !== 'object' || !named(key)) this.expose(x);
+          // reads as undefined in a layout, right unless it is inherited
+          if (x.kind !== 'object' || !named(key) || x.proto && (v => v.f !== U || v.o.length)(this.find(x, x.proto, key, c, i, x))) this.expose(x);
           if (x.kind === 'func') for (const n of [ 'name', 'length' ]) if (key === null || key === n) this.redefined(x, n, constAV(n === 'name' ? '' : 0));
           if (x.kind === 'array') this.write(x.elem, UNDEF);
           (x.deleted ??= new Set()).add(key);
