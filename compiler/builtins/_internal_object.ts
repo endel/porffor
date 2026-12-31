@@ -669,11 +669,11 @@ export const __Porffor_object_keyIndex = (obj: any, key: any): i32 => {
   if (Porffor.type(key) == Porffor.TYPES.bytestring) len = Porffor.IR.loadI32(ptr, 0);
     else if (Porffor.type(key) != Porffor.TYPES.symbol) return -1;
   if (keyCache == 0) {
-    keyCache = Porffor.malloc(1024 * 40);
-    Porffor.IR.fill(keyCache, 0, 1024 * 40);
+    keyCache = Porffor.malloc(4096 * 16 + 1024 * 20);
+    Porffor.IR.fill(keyCache, 0, 4096 * 16 + 1024 * 20);
   }
 
-  const p: i32 = keyCache + (((ptr >>> 3) ^ (ptr >>> 12) ^ (shape * 37)) & 1023) * 16;
+  const p: i32 = keyCache + (((ptr >>> 3) ^ (ptr >>> 12) ^ (shape * 37)) & 4095) * 16;
   if (Porffor.fastAnd(Porffor.IR.loadI32(p, 0) == ptr, Porffor.IR.loadI32(p, 4) == len, Porffor.IR.loadI32(p, 8) == shape)) {
     keyCacheHit = 1;
     const known: i32 = Porffor.IR.loadI32(p, 12);
@@ -703,17 +703,18 @@ export const __Porffor_object_numberKey = (key: any): any => {
 };
 
 export const __Porffor_object_knownEntry = (obj: any, key: any): i32 => {
-  if (Porffor.fastOr(Porffor.IR.loadU16(obj, 6) != 0, keyCache == 0, Porffor.type(key) != Porffor.TYPES.bytestring)) return 0;
-  const ptr: i32 = Porffor.IR.ptr(key);
-  const i: i32 = Porffor.IR.loadI32(keyCache + 36864 + (((ptr >>> 3) ^ (ptr >>> 13) ^ (Porffor.IR.ptr(obj) >>> 4)) & 1023) * 4, 0);
-  if (i >= Porffor.IR.loadI32(obj, 0)) return 0;
-  const entryPtr: i32 = Porffor.IR.loadI32(obj, 12) + i * 20;
-  return Porffor.fastAnd(Porffor.IR.loadI32(entryPtr, 4) == ptr, Porffor.IR.loadU8(entryPtr, 18) == Porffor.TYPES.bytestring) ? entryPtr : 0;
+  if (Porffor.fastOr(Porffor.IR.loadU16(obj, 6) != 0, Porffor.type(key) != Porffor.TYPES.bytestring)) return 0;
+  const at: i32 = Porffor.IR.ptr(obj);
+  const name: i32 = Porffor.IR.ptr(key);
+  let entryPtr: i32 = 0;
+  Porffor.c`${entryPtr} = (i32)porf_dict_known((u32)${at}, (u32)${name});`;
+  return entryPtr;
 };
 export const __Porffor_object_learnEntry = (obj: any, key: any, i: i32): void => {
-  if (Porffor.fastOr(keyCache == 0, Porffor.type(key) != Porffor.TYPES.bytestring)) return;
-  const ptr: i32 = Porffor.IR.ptr(key);
-  Porffor.IR.storeI32(keyCache + 36864 + (((ptr >>> 3) ^ (ptr >>> 13) ^ (Porffor.IR.ptr(obj) >>> 4)) & 1023) * 4, 0, i);
+  if (Porffor.type(key) != Porffor.TYPES.bytestring) return;
+  const at: i32 = Porffor.IR.ptr(obj);
+  const name: i32 = Porffor.IR.ptr(key);
+  Porffor.c`porf_text_at[PORF_TEXT_SLOT((u32)${name}, (u32)${at})] = (u32)${i};`;
 };
 
 export const __Porffor_object_keySeen = (): boolean => keyCacheHit == 1;
@@ -728,7 +729,7 @@ export const __Porffor_object_learnAbsent = (obj: any, key: any): void => {
   const shape: i32 = Porffor.IR.loadU16(obj, 6);
   if (Porffor.fastOr(shape == 0, keyCache == 0)) return;
   const ptr: i32 = Porffor.IR.ptr(key);
-  const p: i32 = keyCache + (((ptr >>> 3) ^ (ptr >>> 12) ^ (shape * 37)) & 1023) * 16;
+  const p: i32 = keyCache + (((ptr >>> 3) ^ (ptr >>> 12) ^ (shape * 37)) & 4095) * 16;
   if (Porffor.fastOr(Porffor.IR.loadI32(p, 0) != ptr, Porffor.IR.loadI32(p, 8) != shape, Porffor.IR.loadI32(p, 12) > 0)) return;
   if (__Porffor_object_icFlagChain(obj)) Porffor.IR.storeI32(p, 12, icEpoch | 0x80000000);
 };
@@ -736,7 +737,7 @@ export const __Porffor_object_learnAbsent = (obj: any, key: any): void => {
 export const __Porffor_object_appendKnown = (obj: any, key: any, value: any): boolean => {
   const shape: i32 = Porffor.IR.loadU16(obj, 6);
   const ptr: i32 = Porffor.IR.ptr(key);
-  const p: i32 = keyCache + 16384 + (((ptr >>> 3) ^ (ptr >>> 12) ^ (shape * 37)) & 1023) * 20;
+  const p: i32 = keyCache + 65536 + (((ptr >>> 3) ^ (ptr >>> 12) ^ (shape * 37)) & 1023) * 20;
   if (Porffor.fastOr(Porffor.IR.loadI32(p, 0) != ptr, Porffor.IR.loadI32(p, 8) != shape, Porffor.IR.loadI32(p, 16) != icEpoch, Porffor.IR.loadU8(obj, 4) != 0)) return false;
   if (Porffor.type(key) != Porffor.TYPES.bytestring) return false;
   if (Porffor.IR.loadI32(p, 4) != Porffor.IR.loadI32(ptr, 0)) return false;
@@ -763,7 +764,7 @@ export const __Porffor_object_appendLearn = (obj: any, key: any, hash: i32, shap
   if (!__Porffor_object_icFlagLacking(obj, key, hash)) return;
 
   const ptr: i32 = Porffor.IR.ptr(key);
-  const p: i32 = keyCache + 16384 + (((ptr >>> 3) ^ (ptr >>> 12) ^ (shape * 37)) & 1023) * 20;
+  const p: i32 = keyCache + 65536 + (((ptr >>> 3) ^ (ptr >>> 12) ^ (shape * 37)) & 1023) * 20;
   Porffor.IR.storeI32(p, 0, ptr);
   Porffor.IR.storeI32(p, 4, Porffor.IR.loadI32(ptr, 0));
   Porffor.IR.storeI32(p, 8, shape);

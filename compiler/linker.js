@@ -41,6 +41,8 @@ const describe = () => {
 };
 
 const FLAGS = new Map();
+// runtime functions that ask what is remembered before they call these
+const AHEAD = { __proto__: null, __Porffor_object_get_ic: 'porf_ic_get', __Porffor_get_at: 'porf_get_at', __Porffor_set_at: 'porf_set_at', __Porffor_set_atStrict: 'porf_set_at_strict' };
 export class Linker {
   constructor(mentions, { entryName, modular }) {
     Object.assign(this, describe());
@@ -222,7 +224,7 @@ export class Linker {
     }
     const texts = args.map((x, i) => convert(f.params[i].type, x));
     if (f.async) { const at = n => { const i = f.params.findIndex(p => p.name === n); return i === -1 ? null : args[i]; }; return this.start(f, { self: at('#this'), args: args.filter((x, i) => f.params[i].name[0] !== '#') }); }
-    return piece(f.retType, name === '__Porffor_object_get_ic' ? `porf_ic_get(${texts.join(', ')})` : `\x01F${f.index}\x01(${texts.join(', ')})`);
+    return piece(f.retType, AHEAD[name] ? `${AHEAD[name]}(${texts.join(', ')})` : `\x01F${f.index}\x01(${texts.join(', ')})`);
   }
   // list: an array with all arguments
   start(f, { callee = null, env = null, self = null, target = null, args = [], list = null }) {
