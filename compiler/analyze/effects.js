@@ -387,6 +387,10 @@ const OTHERS = {
     if ([ 'value', 'get', 'set', 'writable', 'enumerable', 'configurable' ].some(x => { const f = a.field(a.ObjectPrototype, x); a.read(f); return f.exists; })) return null;
     const has = key => d.o.some(x => { const f = a.field(x, key); a.read(f); return f.exists; }), at = key => d.o.reduce((r, x) => join(r, a.lookup(x, key)), BOT);
     const key = k.sym ? symbolName(k.sym) : constOf(k)?.v, live = has('get') || has('set'), v = has('value') ? at('value') : UNDEF;
+    // a descriptor put together can have either
+    const both = live && d.o.some(x => [ 'get', 'set' ].every(k => { const f = a.field(x, k); return !f.exists || f.absent; }));
+    // an accessor can come from elsewhere, or be left out
+    const called = name => withFlags(at(name), O | U);
     // elements of arrays have no accessors as far as the analysis goes
     const element = !k.sym && (typeof key !== 'string' || /^\d/.test(key));
     if (key === 'length') for (const x of o.o) if (x.kind === 'array') a.stretch(x, v);
@@ -394,7 +398,7 @@ const OTHERS = {
     if (o.f) { // some unknown object gets it as well
       a.unknown();
       if (live) a.accessOn(typeof key === 'string' ? key : null);
-      for (const x of live ? [ at('get'), at('set') ] : [ v ]) a.escape(x);
+      for (const x of live ? [ at('get'), at('set'), ...both ? [ v ] : [] ] : [ v ]) a.escape(x);
       if (typeof key === 'string') a.writeName(key, live ? ANY : v); else a.renamed(k, live ? ANY : v);
     }
     if (typeof key !== 'string') {
@@ -402,7 +406,8 @@ const OTHERS = {
       if (live) {
         a.renamed(k, ANY);
         plain(a, [ k ]);
-        for (const x of o.o) a.anyAccessor(x, has('get') ? withFlags(at('get'), 0) : BOT, has('set') ? withFlags(at('set'), 0) : BOT);
+        for (const x of o.o) a.anyAccessor(x, has('get') ? called('get') : BOT, has('set') ? called('set') : BOT);
+        if (both) for (const x of o.o) a.setAny(x, v, k);
         expose(a, d);
         a.throws('TypeError');
         return o;
@@ -414,12 +419,13 @@ const OTHERS = {
       if (element && x.kind === 'array') { a.expose(x); a.stretch(x, constAV(Number(key))); a.setAny(x, v, k); continue; }
       const f = a.field(x, key);
       if (x.realm && (live ? !a.holds(x) : x.kind === 'native' && !has('value'))) return null;
-      const fixed = () => { if (!f.ro && (has('writable') ? V.mayFalse(at('writable')) : !f.exists)) { f.ro = f.redefined = true; for (const n of f.readers) a.push(n); } };
+      const fixed = () => { if (!f.ro && (has('writable') ? V.mayFalse(at('writable')) : both || !f.exists)) { f.ro = f.redefined = true; for (const n of f.readers) a.push(n); } };
       if (x.realm && live) { // the runtime calls these
         a.accessor(f);
         f.runtime = true;
         if (!f.exists) { a.there(f); for (const n of f.readers) a.push(n); }
-        for (const [ name, s ] of [ [ 'get', f.getter ], [ 'set', f.setter ] ]) if (has(name)) { const g = withFlags(at(name), 0); expose(a, g); a.write(s, g); }
+        for (const [ name, s ] of [ [ 'get', f.getter ], [ 'set', f.setter ] ]) if (has(name)) { const g = called(name); expose(a, g); a.write(s, g); }
+        if (both) { a.escape(v); a.writeField(f, v); }
         continue;
       }
       if (x.realm) {
@@ -436,8 +442,9 @@ const OTHERS = {
         if (!f.accessor) f.maybe = true; // stores can have come before
         a.accessor(f);
         if (!f.exists) { a.there(f); for (const n of f.readers) a.push(n); }
-        for (const [ name, s ] of [ [ 'get', f.getter ], [ 'set', f.setter ] ]) if (has(name)) a.write(s, withFlags(at(name), 0));
-      } else {
+        a.halves(f, has('get') && called('get'), has('set') && called('set'));
+      }
+      if (!live || both) {
         fixed();
         // without a value it can be one stored under a name only known at runtime
         a.writeField(f, x.kind === 'array' && !has('value') ? join(v, a.read(x.extra)) : v, x.kind === 'object' && !x.late, false);

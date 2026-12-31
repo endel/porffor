@@ -62,6 +62,7 @@ export class Field extends Slot {
     this.accessor = false;
     this.getter = this.setter = null;
     this.maybe = false; // the accessor may not be there: not yet, no more, or not in all objects
+    this.coded = this.lacks = 0; // halves of an accessor, 1 the getter and 2 the setter: those in code, those a definition at runtime leaves out
     this.runtime = this.ro = this.redefined = this.fixed = this.stored = this.late = false;
     this.def = undefined;
     slots?.push(this);
@@ -965,6 +966,7 @@ export class Analysis {
       if (p.e) listed++;
       if (p.get || p.set) {
         this.accessor(f);
+        f.coded |= (p.get ? 1 : 0) | (p.set ? 2 : 0);
         if (p.get) f.getter.av = join(f.getter.av, this.avOf(p.get));
         if (p.set) f.setter.av = join(f.setter.av, this.avOf(p.set));
         for (const x of [ f.getter, f.setter ]) if (x.leaked || c.realm) this.escape(x.av); else if (x.loose) for (const o of x.av.o) this.expose(o);
@@ -2679,7 +2681,9 @@ export class Analysis {
   callSetter(c, i, f, x, v) {
     const s = this.read(f.setter);
     if (f.cls) this.lateSetter(f.cls, f.name, x, v);
-    if (isBot(s)) this.throws('TypeError'); else if (x.loose && known(x)) this.callBack(s, objOf(x, x.single), [ v ]); else this.invoke(c, i, s, objOf(x, x.single), [ v ]);
+    if (isBot(s) || s.f & U) this.throws('TypeError');
+    if (isBot(s)) return;
+    if (x.loose && known(x)) this.callBack(s, objOf(x, x.single), [ v ]); else this.invoke(c, i, s, objOf(x, x.single), [ v ]);
   }
   // p is in unknown hands. its getters, and those above it, get x: what they give. key: null for any
   handed(p, key, x, seen = new Set()) {
@@ -2776,7 +2780,19 @@ export class Analysis {
       if (x.leaked) this.alters(x, key);
       this.accessor(f);
       if (!f.exists) { this.there(f); f.e = e; for (const r of f.readers) this.push(r); } else if (e) this.shows(f);
+      const half = kind === 'get' ? 1 : 2;
+      if (!(f.coded & half)) { f.coded |= half; for (const r of f.readers) this.push(r); }
       this.write(kind === 'get' ? f.getter : f.setter, fn);
+    }
+  }
+  // what a definition leaves out stays as it was, and that can be nothing
+  halves(f, get, set) {
+    this.read(f);
+    f.lacks |= (get ? 0 : 1) | (set ? 0 : 2);
+    const lacks = f.lacks | (f.coded && f.coded ^ 3);
+    for (const [ half, s, by ] of [ [ 1, f.getter, get ], [ 2, f.setter, set ] ]) {
+      if (lacks & half && (by || !isBot(this.read(s)))) this.write(s, UNDEF);
+      if (by) this.write(s, by);
     }
   }
   // [ this, function ] for each kind of receiver
@@ -3571,7 +3587,7 @@ export class Analysis {
     return f.o.reduce((r, x) => {
       if (x.kind === 'native') return join(r, at ? generalCall(this, at.c, at.i, x.native, thisv, taken(x.native, args), false) : ANY);
       return x.bound ? join(r, this.callBound(x, args)) : r;
-    }, this.callKnown(own, thisv, args));
+    }, f.f & U ? join(UNDEF, this.callKnown(own, thisv, args)) : this.callKnown(own, thisv, args));
   }
   // whether what a value has of a class is what the caller gave
   isGiven(c, i, x, seen) {
