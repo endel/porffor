@@ -2862,6 +2862,14 @@ export class Analysis {
     this.asking(p);
     return !!p.anyAccess || [ ...p.single.props ].some(([ k, q ]) => k !== '__proto__' && (q.get || q.set)) || [ ...p.fields.values() ].some(f => f.accessor && f.name !== '__proto__');
   }
+  // nothing from p up can be handed the object that is read. new accessors of a class are left to the runtime, see nameless
+  getterless(p) {
+    for (; p && !p.realm; p = p.proto) {
+      this.asking(p);
+      if (p.accessors || p.anyAccess || p.protoSlot || !known(p) && !(Prefs.names && p.single?.protoOf && !p.moved)) return false;
+    }
+    return !this.sharedAccess();
+  }
   // own: it surely has it itself
   anyProp(x, k, own = false) {
     // what is unknown can be anything but what is still known, so that has to be there beside it
@@ -2883,7 +2891,12 @@ export class Analysis {
         // what this one got that way, functions of the language stand for each other
         if (p.anyName || p.kind === 'native' || p === x) r = join(r, this.wildAt(null));
         if (!numbered && !this.wildOn.has(p)) this.seeWild(p);
-      } else if (p.loose && !known(p)) { r = join(r, this.anything()); lost = true; return; }
+      } else if (p.loose && !known(p)) {
+        if (isTyped(x) && !this.getterless(p)) this.expose(x);
+        r = join(r, this.anything());
+        lost = true;
+        return;
+      }
       if (p.kind === 'array') r = join(r, join(join(this.read(p.elem), this.read(p.extra)), numbered ? BOT : this.read(this.lengths)));
         else if (p.extra) r = join(r, this.read(p.extra));
       if (p.kind === 'func' && !numbered) r = join(r, join(STRING, LENGTH));
