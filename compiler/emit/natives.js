@@ -55,6 +55,8 @@ const rounding = (fn, round) => (b, i, t, args) => {
   return dbl(`${fn}_f64(${x.code})`, out);
 };
 
+// a Map, Set, WeakMap or WeakSet and nothing else
+const tableOf = (b, t) => t.av.f || !t.av.o.length || !t.av.o.every(x => x.kind === 'host' && /^(Weak)?(Map|Set)$/.test(x.type)) ? none() : `(u32)${b.em.conv(t, 'box')}`;
 const owns = (b, o, k) => bool(`${b.em.typedHas()}(${b.em.conv(o, 'box')}, ${b.str(k)})`);
 const table = {
   __proto__: null,
@@ -129,6 +131,8 @@ const table = {
     b.split(t, o => b.dispatch(o.av.o, o.code, c => ({ text: c.kind, v: c.kind }), k => b.line(`${r} = ${b.em.str(`[object ${names[k]}]`)};`)), o => b.genericNative(i, name, o, args, isNew, x => b.line(`${r} = ${b.em.conv(x, 'box')};`)));
     return string(r);
   },
+  'Map.prototype.get': (b, i, t, args) => ({ av: b.full(i), rep: 'jv', code: `porf_map_get(${tableOf(b, t)}, ${b.jv(arg(b, args, 0))})`, effect: true }),
+  'Map.prototype.has': (b, i, t, args) => bool(`(porf_hash_at(${tableOf(b, t)}, ${b.jv(arg(b, args, 0))}) >= 0)`),
   'console.log': (b, i, t, args, isNew, name) => {
     b.genericNative(i, name, b.em.constV(undefined), args.map(x => b.copied(x)), false, () => {});
     return b.em.constV(undefined);
@@ -319,6 +323,8 @@ for (const [ name, op ] of [ [ 'Math.max', '>' ], [ 'Math.min', '<' ] ]) table[n
   }
   return dbl(v.slice(1).reduce((r, x) => `js_${name.slice(5)}(${r}, ${b.f64(x)})`, b.f64(v[0])));
 };
+table['WeakMap.prototype.get'] = table['Map.prototype.get'];
+for (const x of [ 'Set', 'WeakMap', 'WeakSet' ]) table[x + '.prototype.has'] = table['Map.prototype.has'];
 table['Object.prototype.valueOf'] = (b, i, t) => t;
 for (const [ x, f ] of [ [ 'String.prototype.toString', S ], [ 'String.prototype.valueOf', S ], [ 'Number.prototype.valueOf', I | D | NAN | NZ ], [ 'Boolean.prototype.valueOf', T | F ] ]) table[x] = (b, i, t) => t.av.o.length || t.av.f & ~f ? none() : t;
 for (const x of [ 'error', 'warn', 'info', 'debug' ]) table['console.' + x] = table['console.log'];

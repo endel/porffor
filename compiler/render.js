@@ -3364,14 +3364,15 @@ static u32 porf_gc_weakmap_hash(f64 key) {
   return hash;
 }
 
-static void porf_gc_weakmap_insert_bucket(i32 buckets, u32 capacity, f64 key, u32 tag, u32 index) {
+static void porf_gc_weakmap_insert_bucket(i32 buckets, u32 capacity, f64 key, u32 index) {
   if (buckets == 0 || capacity == 0) return;
-  u32 slot = porf_gc_weakmap_hash(key) & (capacity - 1u);
+  const u32 hash = porf_gc_weakmap_hash(key);
+  u32 slot = hash & (capacity - 1u);
   while (1) {
     u32* const bucket = (u32*)(MEM + buckets + (i32)(slot * 8u));
     if (bucket[0] == 0u) {
       bucket[0] = index + 1u;
-      bucket[1] = tag;
+      bucket[1] = hash;
       return;
     }
     slot = (slot + 1u) & (capacity - 1u);
@@ -3464,7 +3465,7 @@ static void porf_gc_sweep_weakmaps(void) {
       if (key_bits == 0xffffffffffffffffull) continue;
       const jsval key = porf_unpack(key_bits);
       if (porf_gc_weak_alive(key)) {
-        if (rebuild) porf_gc_weakmap_insert_bucket(buckets, capacity, key.val, (u32)key_bits, i);
+        if (rebuild) porf_gc_weakmap_insert_bucket(buckets, capacity, key.val, i);
         continue;
       }
       *(jsbits*)(MEM + key_ptr) = 0xffffffffffffffffull;
@@ -5121,49 +5122,194 @@ ${st}u32 porf_arr_of(u32 n, const jsval* v) {
 ${sti}i32 porf_strict_eq(jsval a, jsval b);
 ${st}i32 porf_strict_eq_call(jsval a, jsval b);
 ${st}PORF_NOINLINE i32 porf_str_eq(jsval a, jsval b);
-// -1 when it is not there, see _internal_hashtable.ts
-// strings, BigInts, -0 and NaNs can be equal with other bits
-static inline int porf_hash_deep(jsval key) { return (key.type | 128) == ${TYPES.bytestring} || key.type == ${TYPES.bigint} || (porf_jv_is_num(key) && !(key.val != 0.0)); }
+// the keys of a Map, Set, WeakMap or WeakSet, see _internal_hashtable.ts
+typedef struct { i32 at; u32 tag; } porf_bucket;
+static inline u32 porf_hash_mix(u32 h) {
+  h = (h ^ (h >> 16)) * 0x7feb352du;
+  return h ^ (h >> 15);
+}
+// NaNs and zeros are made one here and where they are added
+static inline u32 porf_hash_num(f64 d) {
+  const u64 b = porf_f64_to_bits(d);
+  return porf_hash_mix((u32)b ^ (u32)(b >> 32) * 0x9e3779b1u);
+}
+// eight letters at a time, the same for a string and a bytestring that are equal. no text has less than 4 bytes of room
+static inline u32 porf_hash_letters(const u8* s, u32 n) {
+  u64 a, b = 0, h = n * 0x9e3779b97f4a7c15ull;
+  if (n < 4u) { u32 w; memcpy(&w, s, 4); a = w & ((1u << n * 8u) - 1u); }
+  else if (n < 8u) { u32 w, v; memcpy(&w, s, 4); memcpy(&v, s + n - 4u, 4); a = (u64)v << 32 | w; }
+  else {
+    for (; n > 16u; n -= 8u, s += 8) { memcpy(&a, s, 8); h = (h ^ a) * 0xbf58476d1ce4e5b9ull; h ^= h >> 32; }
+    memcpy(&a, s, 8); memcpy(&b, s + n - 8u, 8);
+  }
+  h = (h ^ a) * 0xbf58476d1ce4e5b9ull;
+  h = (h ^ h >> 32 ^ b) * 0x94d049bb133111ebull;
+  return (u32)(h ^ h >> 32);
+}
+${st}PORF_NOINLINE u32 porf_hash_wide(u32 p, u32 n) {
+  const u16* s = (const u16*)(MEM + p + 4);
+  for (u32 i = 0; i < n; i++) if (s[i] > 255) return porf_hash_letters((const u8*)s, n * 2u);
+  u8 few[256], *narrow = n <= 256u ? few : malloc(n);
+  if (!narrow) abort();
+  if (n < 4u) memset(few, 0, 4);
+  for (u32 i = 0; i < n; i++) narrow[i] = (u8)s[i];
+  const u32 h = porf_hash_letters(narrow, n);
+  if (narrow != few) free(narrow);
+  return h;
+}
+static inline u32 porf_hash_text(jsval v) {
+  const u32 p = (u32)v.val, n = *(u32*)(MEM + p);
+  return v.type == ${TYPES.string} ? porf_hash_wide(p, n) : porf_hash_letters(MEM + p + 4, n);
+}
+// by its limbs from the highest on, whether they are on the heap or not
+${st}u32 porf_hash_bigint(f64 d) {
+  if (d >= 2251799813685248.0) {
+    const u32* limbs = (const u32*)(MEM + (u32)(d - 2251799813685248.0));
+    u32 h = 0;
+    for (u32 i = limbs[1] + 1u; i > 1u; i--) if (h != 0 || limbs[i] != 0) h = porf_hash_mix(h ^ limbs[i]);
+    return h;
+  }
+  const u64 n = (u64)(d < 0 ? -d : d);
+  const u32 h = n >> 32 ? porf_hash_mix((u32)(n >> 32)) : 0u;
+  return h != 0 || (u32)n != 0 ? porf_hash_mix(h ^ (u32)n) : 0u;
+}
+static inline int porf_hash_plain(jsval key) { return (key.type | 128) != ${TYPES.bytestring} && key.type != ${TYPES.number} && key.type != ${TYPES.bigint}; }
+${st}u32 porf_hash_of(jsval key) {
+  if ((key.type | 128) == ${TYPES.bytestring}) return porf_hash_text(key);
+  if (key.type == ${TYPES.number}) return porf_hash_num(key.val);
+  if (key.type == ${TYPES.bigint}) return porf_hash_bigint(key.val);
+  return porf_hash_mix((u32)key.val >> 3);
+}
+// two bytestrings
+static inline int porf_text_same(u32 p, u32 q) {
+  if (p == q) return 1;
+  const u8 *a = MEM + p, *b = MEM + q;
+  u64 x, y;
+  memcpy(&x, a, 8); memcpy(&y, b, 8);
+  const u32 n = (u32)y;
+  if ((u32)x != n) return 0;
+  if (n <= 4u) return n == 4u ? x == y : (x ^ y) << (32u - n * 8u) == 0;
+  if (x != y) return 0;
+  if (n > 12u) return memcmp(a + 8, b + 8, n - 4u) == 0;
+  memcpy(&x, a + n - 4u, 8); memcpy(&y, b + n - 4u, 8);
+  return x == y;
+}
+// texts
+static inline int porf_key_is(jsbits o, jsbits its) {
+  if (o == its) return 1;
+  if ((o ^ its) >> 43 != 0 || (its >> 43 & 0xff) != ${TYPES.bytestring}) return o != ~0ull && ((o >> 43 | 128) & 0xff) == ${TYPES.bytestring} && (o & JV_PATTERN) == JV_PATTERN && porf_str_eq(porf_unpack(o), porf_unpack(its));
+  return porf_text_same((u32)o, (u32)its);
+}
+// without buckets
 ${st}i32 porf_hash_scan(u32 table, jsval key) {
   const u32 arr = *(u32*)(MEM + table), n = (u32)PORF_ARR_LEN(arr);
   const jsbits* keys = (const jsbits*)(MEM + PORF_ARR_ENT(arr));
   const jsbits bits = porf_arr_pack(key);
   for (u32 i = 0; i < n; i++) if (keys[i] == bits) return (i32)i;
   if ((key.type | 128) == ${TYPES.bytestring}) {
-    const u32 len = *(u32*)(MEM + (u32)key.val);
-    for (u32 i = 0; i < n; i++) {
-      const jsval x = porf_unpack(keys[i]);
-      if (keys[i] != ~0ull && (x.type | 128) == ${TYPES.bytestring} && *(u32*)(MEM + (u32)x.val) == len && porf_strict_eq(x, key)) return (i32)i;
-    }
-  } else if (porf_hash_deep(key)) for (u32 i = 0; i < n; i++) {
-    if (keys[i] == ~0ull) continue;
-    const jsval x = porf_unpack(keys[i]);
-    if (porf_strict_eq(x, key) || (x.val != x.val && key.val != key.val)) return (i32)i;
+    for (u32 i = 0; i < n; i++) if (porf_key_is(keys[i], bits)) return (i32)i;
+  } else if (key.type == ${TYPES.bigint}) {
+    for (u32 i = 0; i < n; i++) if (keys[i] != ~0ull && porf_strict_eq(porf_unpack(keys[i]), key)) return (i32)i;
   }
   return -1;
 }
-// an object, a symbol or a boolean is where its bits are: the place of its entry, -1 without one
-static inline int porf_hash_plain(jsval key) { return (key.type | 128) != ${TYPES.bytestring} && key.type != ${TYPES.number} && key.type != ${TYPES.bigint}; }
-typedef struct { i32 at; u32 tag; } porf_bucket;
-static PORF_ALWAYS_INLINE i32 porf_hash_id(u32 table, jsval key) {
+// a key that is the same only with the same bits
+static PORF_ALWAYS_INLINE i32 porf_hash_same(u32 table, jsbits bits, u32 h) {
   const jsbits* keys = (const jsbits*)(MEM + PORF_ARR_ENT(*(u32*)(MEM + table)));
   const porf_bucket* buckets = (const porf_bucket*)(MEM + *(u32*)(MEM + table + 8));
-  const u32 mask = *(u32*)(MEM + table + 12) - 1u, p = porf_jv_ptr(key) >> 3;
-  const jsbits bits = porf_arr_pack(key);
-  u32 h = (p ^ (p >> 16)) * 0x7feb352du;
-  h ^= h >> 15;
+  const u32 mask = *(u32*)(MEM + table + 12) - 1u;
   // which of the first two it is would be guessed wrong too often for a jump
   const porf_bucket a = buckets[h & mask], b = buckets[(h + 1u) & mask];
-  const i32 near = a.tag == (u32)bits ? a.at : b.at;
-  if (__builtin_expect(((a.tag == (u32)bits) | (b.tag == (u32)bits)) && near > 0 && keys[near - 1] == bits, 1)) return near - 1;
+  const i32 near = a.tag == h ? a.at : b.at;
+  if (__builtin_expect(((a.tag == h) | (b.tag == h)) && near > 0 && keys[near - 1] == bits, 1)) return near - 1;
   if (a.at == 0 || b.at == 0) return -1;
   for (u32 slot = h & mask;; slot = (slot + 1) & mask) {
     const i32 entry = buckets[slot].at;
     if (entry == 0) return -1;
-    if (entry > 0 && keys[entry - 1] == bits) return entry - 1;
+    if (entry > 0 && buckets[slot].tag == h && keys[entry - 1] == bits) return entry - 1;
   }
 }
-// get and has of a map for a key that is an object, a symbol or nothing. of no type when the usual way has to see to it
+// where a text was found last in a table: when the key there is still that text, that is its entry, without a hash or a search.
+// a second place, as texts far apart share the first
+${st}u32 porf_text_at[8192];
+${st}u32 porf_text_at2[4096];
+#define PORF_TEXT_SLOT(p, table) (((p) >> 3 ^ (p) >> 16 ^ (table) * 2654435761u >> 19) & 8191u)
+${st}PORF_NOINLINE i32 porf_text_search(u32 table, jsval key, u32 s, jsbits its) {
+  const u32 arr = *(u32*)(MEM + table), n = (u32)PORF_ARR_LEN(arr), s2 = ((u32)its ^ table) * 2654435761u >> 20, second = porf_text_at2[s2];
+  const jsbits* keys = (const jsbits*)(MEM + PORF_ARR_ENT(arr));
+  if (second < n && keys[second] == its) return (i32)second;
+  const u32 h = porf_hash_text(key), mask = *(u32*)(MEM + table + 12) - 1u;
+  const porf_bucket* buckets = (const porf_bucket*)(MEM + *(u32*)(MEM + table + 8));
+  for (u32 slot = h & mask;; slot = (slot + 1) & mask) {
+    const porf_bucket b = buckets[slot];
+    if (b.at == 0) return -1;
+    if (b.tag != h || b.at < 0 || !porf_key_is(keys[b.at - 1], its)) continue;
+    porf_text_at2[s2] = (u32)b.at - 1u;
+    // another text of this table keeps the place they share
+    const u32 first = porf_text_at[s];
+    const jsbits other = first < n ? keys[first] : 0;
+    if (other == 0 || other == ~0ull || PORF_TEXT_SLOT((u32)other, table) != s) porf_text_at[s] = (u32)b.at - 1u;
+    return b.at - 1;
+  }
+}
+${st}PORF_NOINLINE i32 porf_hash_rare(u32 table, jsval key) {
+  if (*(u32*)(MEM + table + 8) == 0u) return porf_hash_scan(table, key.type == ${TYPES.number} ? porf_box_num(key.val != key.val ? (f64)NAN : key.val + 0.0) : key);
+  const jsbits* keys = (const jsbits*)(MEM + PORF_ARR_ENT(*(u32*)(MEM + table)));
+  const porf_bucket* buckets = (const porf_bucket*)(MEM + *(u32*)(MEM + table + 8));
+  const u32 h = porf_hash_bigint(key.val), mask = *(u32*)(MEM + table + 12) - 1u;
+  for (u32 slot = h & mask;; slot = (slot + 1) & mask) {
+    const porf_bucket b = buckets[slot];
+    if (b.at == 0) return -1;
+    if (b.at > 0 && b.tag == h && keys[b.at - 1] != ~0ull && porf_strict_eq(porf_unpack(keys[b.at - 1]), key)) return b.at - 1;
+  }
+}
+// the entry of a key, -1 without one
+static PORF_ALWAYS_INLINE i32 porf_hash_entry(u32 table, jsval key) {
+  if (__builtin_expect(*(u32*)(MEM + table + 8) == 0u || key.type == ${TYPES.bigint}, 0)) return porf_hash_rare(table, key);
+  if ((key.type | 128) == ${TYPES.bytestring}) {
+    const u32 p = (u32)key.val, s = PORF_TEXT_SLOT(p, table), at = porf_text_at[s], arr = *(u32*)(MEM + table);
+    const jsbits its = porf_pack(key);
+    if (at < (u32)PORF_ARR_LEN(arr) && ((const jsbits*)(MEM + PORF_ARR_ENT(arr)))[at] == its) return (i32)at;
+    return porf_text_search(table, key, s, its);
+  }
+  if (key.type == ${TYPES.number}) {
+    const f64 d = key.val != key.val ? (f64)NAN : key.val + 0.0;
+    return porf_hash_same(table, porf_arr_pack(porf_box_num(d)), porf_hash_num(d));
+  }
+  return porf_hash_same(table, porf_arr_pack(key), porf_hash_mix((u32)key.val >> 3));
+}
+${st}PORF_NOINLINE i32 porf_hash_at(u32 table, jsval key) { return porf_hash_entry(table, key); }
+// get of a Map or a WeakMap
+${st}PORF_NOINLINE jsval porf_map_get(u32 table, jsval key) {
+  const i32 at = porf_hash_entry(table, key);
+  return at < 0 ? JV_UNDEFINED : porf_arr_get(*(u32*)(MEM + table + 4), (u32)at);
+}
+// set of a Map where the key is there already, 0 when it isn't
+${st}PORF_NOINLINE int porf_map_put(u32 table, jsval key, jsval value) {
+  const i32 at = porf_hash_entry(table, key);
+  if (at < 0) return 0;
+  porf_arr_set(*(u32*)(MEM + table + 4), (u32)at, value);
+  return 1;
+}
+${st}void porf_hash_insert(u32 table, u32 hash, u32 index) {
+  porf_bucket* buckets = (porf_bucket*)(MEM + *(u32*)(MEM + table + 8));
+  const u32 mask = *(u32*)(MEM + table + 12) - 1u;
+  u32 slot = hash & mask;
+  while (buckets[slot].at > 0) slot = (slot + 1) & mask;
+  buckets[slot] = (porf_bucket){ (i32)index + 1, hash };
+}
+// into new buckets, by the hashes in the old ones
+${st}void porf_hash_move(u32 table, u32 old, u32 n) {
+  const porf_bucket* from = (const porf_bucket*)(MEM + old);
+  for (u32 i = 0; i < n; i++) if (from[i].at > 0) porf_hash_insert(table, from[i].tag, (u32)from[i].at - 1u);
+}
+// an entry's bucket is free again
+${st}void porf_hash_drop(u32 table, u32 hash, u32 index) {
+  porf_bucket* buckets = (porf_bucket*)(MEM + *(u32*)(MEM + table + 8));
+  const u32 mask = *(u32*)(MEM + table + 12) - 1u;
+  for (u32 slot = hash & mask; buckets[slot].at != 0; slot = (slot + 1) & mask) if (buckets[slot].at == (i32)index + 1) { buckets[slot].at = -1; return; }
+}
+// get and has of a map from anywhere. of no type when the usual way has to see to it
 #define PORF_ASK ((jsval){ 0, 511 })
 static PORF_ALWAYS_INLINE i32 porf_map_place(const u32* t, jsval key, int weak) {
   const u32 p = (u32)key.val, list = t[0];
@@ -5173,52 +5319,38 @@ static PORF_ALWAYS_INLINE i32 porf_map_place(const u32* t, jsval key, int weak) 
     for (i32 i = 0, n = PORF_ARR_LEN(list); i < n; i++) if (keys[i] == bits) return i + 1;
     return 0;
   }
-  u32 h = p >> 3;
-  h = (h ^ (h >> 16)) * 0x7feb352du;
-  h ^= h >> 15;
+  const u32 h = porf_hash_mix(p >> 3);
   const porf_bucket* const buckets = (const porf_bucket*)(MEM + t[2]);
   const u32 mask = t[3] - 1u;
   const porf_bucket a = buckets[h & mask], b = buckets[(h + 1u) & mask];
-  const i32 x = a.tag == p ? a.at : 0, y = b.tag == p ? b.at : 0, at = x | y;
+  const i32 x = a.tag == h ? a.at : 0, y = b.tag == h ? b.at : 0, at = x | y;
   // both: one is of a key that died, whose address the other got
   if (__builtin_expect(at > 0 && (x == 0 || y == 0), 1)) return weak || keys[at - 1] == bits ? at : -1;
   return at == 0 && (a.at == 0 || b.at == 0) ? 0 : -1;
 }
 ${st}PORF_NOINLINE PORF_CC jsval porf_map_get_near(jsval r, jsval key) {
   const u32 m = (u32)r.val;
-  if ((r.type != ${TYPES.weakmap} && r.type != ${TYPES.map}) || !porf_hash_plain(key) || porf_underlying_seen[(m >> 4 ^ m >> 17) & 8191u]) return PORF_ASK;
+  if ((r.type != ${TYPES.weakmap} && r.type != ${TYPES.map}) || porf_underlying_seen[(m >> 4 ^ m >> 17) & 8191u]) return PORF_ASK;
   const u32* const t = (const u32*)(MEM + m);
-  // of a weak map's key the address is enough: what a dead one left behind is undefined
-  const i32 at = porf_map_place(t, key, r.type == ${TYPES.weakmap});
+  i32 at;
+  if (porf_hash_plain(key)) {
+    // of a weak map's key the address is enough: what a dead one left behind is undefined
+    at = porf_map_place(t, key, r.type == ${TYPES.weakmap});
+    if (at < 0) return PORF_ASK;
+  } else {
+    if (r.type == ${TYPES.weakmap}) return PORF_ASK;
+    at = porf_hash_at(m, key) + 1;
+  }
   if (at == 0) return JV_UNDEFINED;
-  if (at < 0) return PORF_ASK;
   const jsbits x = ((const jsbits*)(MEM + PORF_ARR_ENT(t[1])))[at - 1];
   if (x == JV_UNDEFINED_BITS || (x & (JV_PATTERN | 1ull << 42)) == (JV_PATTERN | 1ull << 42)) return PORF_ASK;
   return porf_unpack(x);
 }
 ${st}PORF_NOINLINE PORF_CC jsval porf_map_has_near(jsval r, jsval key) {
   const u32 m = (u32)r.val;
-  if ((r.type != ${TYPES.weakmap} && r.type != ${TYPES.map} && r.type != ${TYPES.weakset} && r.type != ${TYPES.set}) || !porf_hash_plain(key) || porf_underlying_seen[(m >> 4 ^ m >> 17) & 8191u]) return PORF_ASK;
-  const i32 at = porf_map_place((const u32*)(MEM + m), key, 0);
+  if ((r.type != ${TYPES.weakmap} && r.type != ${TYPES.map} && r.type != ${TYPES.weakset} && r.type != ${TYPES.set}) || porf_underlying_seen[(m >> 4 ^ m >> 17) & 8191u]) return PORF_ASK;
+  const i32 at = porf_hash_plain(key) ? porf_map_place((const u32*)(MEM + m), key, 0) : porf_hash_at(m, key) + 1;
   return at < 0 ? PORF_ASK : (jsval){ at > 0, ${TYPES.boolean} };
-}
-${st}i32 porf_hash_find(u32 table, jsval key, u32 hash) {
-  const jsbits* keys = (const jsbits*)(MEM + PORF_ARR_ENT(*(u32*)(MEM + table)));
-  const porf_bucket* buckets = (const porf_bucket*)(MEM + *(u32*)(MEM + table + 8));
-  const u32 mask = *(u32*)(MEM + table + 12) - 1u;
-  const int deep = porf_hash_deep(key);
-  const jsbits bits = porf_arr_pack(key);
-  for (u32 slot = hash & mask;; slot = (slot + 1) & mask) {
-    const i32 entry = buckets[slot].at;
-    if (entry == 0) return -1;
-    if (entry == -1) continue;
-    const jsbits at = keys[entry - 1];
-    if (at == bits) return (i32)slot;
-    if (deep && at != ~0ull) {
-      const jsval x = porf_unpack(at);
-      if (porf_strict_eq(x, key) || (x.val != x.val && key.val != key.val)) return (i32)slot;
-    }
-  }
 }
 // 0 at the end and for everything else, see __Porffor_iterator_step
 ${st}int porf_table_step(u32 rec, jsbits* out) {
