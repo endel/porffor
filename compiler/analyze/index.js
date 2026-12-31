@@ -86,6 +86,7 @@ export class Cls {
     this.anyName = false; // not only names that end in a number
     this.endName = false; // not only numbers
     this.anyText = false;
+    this.puts = null; // what overMethod found
     this.extra = null; // written under names only known at runtime
     this.fn = null;
     this.env = null;
@@ -2584,7 +2585,8 @@ export class Analysis {
       } else {
         if (p === o && p.kind !== 'object' && p.proto?.realm && !p.protoSlot && !f.exists) {
           const q = this.find(o, p.proto, key, c, i, recv);
-          if (q.o.length === 1 && q.f === 0 && q.o[0].kind === 'native') return join(q, this.read(this.nameSlot(key)));
+          this.asking(p);
+          if (q.o.length === 1 && q.f === 0 && q.o[0].kind === 'native') return join(join(q, this.read(this.nameSlot(key))), p.puts ? this.read(p.puts) : BOT);
         }
         const n = f.method ? this.read(this.nameSlot(key)) : null;
         if (n && !(n.f & O)) return join(r, n);
@@ -3152,6 +3154,14 @@ export class Analysis {
     if (k.f & F) out.push('false');
     return out;
   }
+  // a function under a name that can be that of a method the language gives such objects
+  overMethod(x, k, v) {
+    const own = v.o.filter(y => y.kind === 'func' || y.kind === 'native'), names = this.keyStrings(k);
+    if (!own.length || x.kind === 'object' || x.realm || names?.every(n => !this.finds(x, n))) return false;
+    if (!x.puts) { x.puts = new Slot(x.name + '[own ?]'); for (const n of x.askers ?? EMPTY) this.push(n); }
+    this.write(x.puts, V.withFlags(BOT, -1, own));
+    return true;
+  }
   copies(i) {
     if (i.op !== 'setelem') return false;
     const seen = new Set(), from = x => {
@@ -3233,6 +3243,7 @@ export class Analysis {
       if (x.kind === 'array') {
         this.stretch(x, k);
         if (k.f & ~(NUM | NZ | NIL | BOOL) || k.o.length) {
+          if (this.overMethod(x, k, v)) { this.loosen(x); this.escape(k); this.escape(v); continue; }
           this.stretch(x, v);
           if (x.leaked) this.escape(k);
           this.setAny(x, v, k);
@@ -3254,6 +3265,7 @@ export class Analysis {
         if (x.realm && x !== this.global) this.nameAny(x, v, k);
         if (x.realm && x.kind === 'native') { this.escape(k); this.setNative(v, k); continue; }
         this.alters(x, null);
+        this.overMethod(x, k, v);
         this.loosen(x); this.escape(k); this.escape(v);
         continue;
       }
