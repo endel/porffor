@@ -3172,7 +3172,7 @@ export class Analysis {
 
   awaited(o) {
     if (o.value && !this.ownThen(o)) return this.settle(this.read(o.value));
-    if (o.leaked && !o.realm && o.kind === 'object' || o.kind === 'host') { this.unknown(); return ANY; }
+    if (o.leaked && !o.realm && (o.kind === 'object' || o.kind === 'host')) { this.unknown(); return ANY; }
     const t = this.lookup(o, 'then');
     if (t.f === U && !t.o.length) return objOf(o, o.single);
     this.loosen(o);
