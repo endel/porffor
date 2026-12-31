@@ -10,7 +10,7 @@ import { libraryName } from '../library/names.js';
 import ops, { ident, literal, memberAt } from './ops.js';
 import general, { hashOf } from './general.js';
 import { asked } from '../analyze/specialize.js';
-import { tested } from '../analyze/index.js';
+import { tested, isNumberName } from '../analyze/index.js';
 import { PRINTS, regexOf } from '../analyze/natives.js';
 
 const IDENT = /^[A-Za-z_$][\w$]*$/;
@@ -1057,9 +1057,28 @@ export default (Body, Emitter) => {
       const at = name.length << 8 | name.charCodeAt(0) & 0xff, l = starts.get(at);
       if (l) l.push(name); else starts.set(at, [ name ]);
     }
-    b.line(`if ((ts >> 43 & 0xFF) != ${TYPES.symbol}) switch (SLEN(ts) ? SLEN(ts) << 8 | *SCHARS(ts) : 0) {`);
-    for (const [ at, names ] of starts) b.line(`case ${at}: ${names.map(x => `if (str_eq_slow(ts, ${this.str(x)})) return ${ids.get(x)};`).join(' ')} break;`);
-    b.line('}');
+    const look = (on, sets) => {
+      b.line(`if ((ts >> 43 & 0xFF) != ${TYPES.symbol}) switch (${on}) {`);
+      for (const [ at, names ] of sets) b.line(`case ${at}: ${names.map(x => `if (str_eq_slow(ts, ${this.str(x)})) return ${ids.get(x)};`).join(' ')} break;`);
+      b.line('}');
+    };
+    if (ids.size > 32) {
+      let size = 64;
+      while (size < ids.size) size *= 2;
+      const buckets = new Map();
+      for (const [ at, names ] of [ ...starts ]) {
+        const left = names.filter(x => {
+          const h = hashOf(x);
+          if (h === null) return true;
+          const l = buckets.get(h & size - 1);
+          if (l) l.push(x); else buckets.set(h & size - 1, [ x ]);
+          return false;
+        });
+        if (left.length) starts.set(at, left); else starts.delete(at);
+      }
+      look(`(u32)${this.link.call('__Porffor_object_hash', [ piece(C.jsval, 'up_obj(ts)') ]).text} & ${size - 1}u`, buckets);
+    }
+    if (starts.size) look('SLEN(ts) ? SLEN(ts) << 8 | *SCHARS(ts) : 0', starts);
     b.line('return 0;');
     b.end('');
   };
@@ -1069,10 +1088,14 @@ export default (Body, Emitter) => {
       const named = list => {
         if (!list.length) return [];
         const cases = list.map(([ name, code ]) => { if (!ids.has(name)) ids.set(name, ids.size + 1); return `case ${ids.get(name)}: return ${code};`; });
-        return [ `if (!known) { known = 1; name = \x01F${lookup.index}\x01(s); }`, `switch (name) { ${cases.join('\n')} }` ];
+        const numbers = list.filter(([ name ]) => isNumberName(name)), whole = numbers.filter(([ name ]) => /^\d{1,9}$/.test(name));
+        const byText = [ `if (!known) { known = 1; name = \x01F${lookup.index}\x01(s); }`, `switch (name) { ${cases.join('\n')} }` ];
+        if (numbers.length > whole.length) return [ text, ...byText ];
+        return [ ...whole.length ? [ `if (ISNUM(tk)) switch (d2idx(UD(tk))) { ${whole.map(([ name, code ]) => `case ${name}: return ${code};`).join('\n')} }`, 'else {' ] : [ 'if (!ISNUM(tk)) {' ], ...byText, '}' ];
       };
       key(b);
-      b.line(`u32 o = (u32)to, name = 0, known = 0; const u64 s = (tk >> 43 & 0xFF) == ${TYPES.symbol} ? tk : box_str(tk);`);
+      b.line(`u32 o = (u32)to, name = 0, known = 0; u64 s = (tk >> 43 & 0xFF) == ${TYPES.symbol} ? tk : ISNUM(tk) ? 0 : box_str(tk);`);
+      const text = 'if (s == 0) s = box_str(tk);';
       b.line('for (;;) switch (CID(o)) {');
       // classes that are read alike share a case
       const shared = new Map(), protos = new Map();
@@ -1104,6 +1127,7 @@ export default (Body, Emitter) => {
           const g = layout.group(c.more);
           b.line(`const u64 m = M(G${g.id}, o, ${g.off});`);
           b.line('if (m != JV_UNDEFINED_BITS) {');
+          b.line(text);
           const m = { av: OBJECT, rep: 'box', code: 'm' }, k = { av: new AV(S | SYM), rep: 'box', code: 's' };
           const has = b.gen(callOf(ident('__Object_hasOwn'), [ b.operand(m), b.operand(k) ]), BOOLEAN);
           b.line(`if (${this.conv(has, 'b')}) return ${this.conv(b.gen(memberAt(b.operand(m), b.operand(k))), 'box')};`);
@@ -1123,6 +1147,7 @@ export default (Body, Emitter) => {
       b.line('return JV_UNDEFINED_BITS;');
       for (const [ o, n ] of protos) {
         b.line(`P${n}: {`);
+        b.line(text);
         const k = { av: new AV(S | SYM), rep: 'box', code: 's' };
         if (o.native === 'RegExp') this.link.wantAll('RegExp');
         if (o.native === 'RegExp') b.line(`return ${this.conv(b.builtin('__Porffor_object_getWithReceiver', [ b.gen(this.realmNode(o)), k, { av: OBJECT, rep: 'box', code: 'to' } ]), 'box')};`);

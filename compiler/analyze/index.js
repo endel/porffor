@@ -265,7 +265,7 @@ const NUMBERED_NAME = /(\d|NaN|Infinity)$|^(undefined|null|true|false)$/, NUMBER
 
 const isDigit = c => c >= 48 && c <= 57;
 // what a number names as a key
-const isNumberName = k => typeof k === 'string' && (isDigit(k.charCodeAt(0)) || k[0] === '-' || k === 'NaN' || k === 'Infinity') && String(+k) === k;
+export const isNumberName = k => typeof k === 'string' && (isDigit(k.charCodeAt(0)) || k[0] === '-' || k === 'NaN' || k === 'Infinity') && String(+k) === k;
 const named = key => key !== null && !/^\d|^__proto__$/.test(key);
 // primitives with an object for them
 export const WRAPPED = S | NUM | NZ | BOOL | BIG | SYM;
