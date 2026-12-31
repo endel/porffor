@@ -60,6 +60,8 @@ ${Object.values(ELEMENTS).map(({ c }) => c).filter((c, i, l) => l.indexOf(c) ===
 #define CID(o) M(Hdr, o, 0)
 #define LEN(o) M(Len, o, 4)
 #define CAP(o) M(Cap, o, 8)
+// for an append. read as a pair with the length it would wait for the store the last append made there
+#define ROOM(o) (((volatile struct Cap*)P(o, 8))->v)
 #define ELS(a) M(Els, a, 12)
 #define ELKIND(e) M(Kind, e, 0)
 enum { EL4 = 1, ELREF = 2, EL8 = 3, ELBOX = 4 };
