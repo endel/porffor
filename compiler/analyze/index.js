@@ -56,6 +56,7 @@ export class Field extends Slot {
     this.cls = cls;
     this.exists = false; // some instance has it
     this.absent = false; // some instance may not (yet)
+    this.put = false; // came by a store, which an accessor further up would have taken
     this.e = true;
     this.accessor = false;
     this.getter = this.setter = null;
@@ -2631,14 +2632,18 @@ export class Analysis {
       this.lateSetter(x, key, x, v);
       if (x.loose) this.throws('TypeError');
       if (own.ro) { this.readOnly(x); if (x.realm && !own.redefined) continue; } // it can be written before that
-      if (!own.exists || own.absent) {
+      if (!own.exists || own.absent || own.put) {
         const set = this.setterFor(x, key);
         if (set === null) { this.loosen(x); this.escape(v, key); continue; }
         if (set) {
           this.callSetter(c, i, set, x, v);
           if (!own.exists && !set.maybe) continue;
+          // some instances have it from before there was a setter, or it isn't the setter's name
+          this.lacks(own);
+          if (isTyped(x)) this.expose(x);
         }
       }
+      if (!own.exists) own.put = true;
       if (x.realm && !this.holds(x)) this.escape(v, key);
       if (x.realm && x.kind === 'native') for (const s of [ this.onNative(key), this.wildSlot('') ]) this.write(s, v);
       this.writeField(own, v);
