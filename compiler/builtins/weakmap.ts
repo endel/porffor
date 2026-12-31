@@ -12,7 +12,7 @@ export const __WeakMap_prototype_get = function (this: WeakMap, key: any): any {
 };
 
 export const __WeakMap_prototype_set = function (this: WeakMap, key: any, value: any): this {
-  if (!Porffor.object.isObjectOrSymbol(key)) throw new TypeError('Value in WeakMap needs to be an object or symbol');
+  if (!__Porffor_canBeHeldWeakly(key)) throw new TypeError('Value in WeakMap needs to be an object or symbol');
 
   // growing can collect
   Porffor.IR.gcBarrier(this, Porffor.TYPES.weakmap);

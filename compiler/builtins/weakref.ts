@@ -1,7 +1,7 @@
 export const WeakRef = function (target: any): WeakRef {
   if (!new.target) throw new TypeError("Constructor WeakRef requires 'new'");
 
-  if (!Porffor.object.isObjectOrSymbol(target)) throw new TypeError('Target for WeakRef needs to be an object or symbol');
+  if (!__Porffor_canBeHeldWeakly(target)) throw new TypeError('Target for WeakRef needs to be an object or symbol');
 
   // target (cleared by the gc), job it was last kept alive for
   const out: WeakRef = Porffor.malloc(16);

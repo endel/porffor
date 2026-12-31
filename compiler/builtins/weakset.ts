@@ -5,7 +5,7 @@ export const __WeakSet_prototype_has = function (this: WeakSet, value: any): boo
 };
 
 export const __WeakSet_prototype_add = function (this: WeakSet, value: any): this {
-  if (!Porffor.object.isObjectOrSymbol(value)) throw new TypeError('Value in WeakSet needs to be an object or symbol');
+  if (!__Porffor_canBeHeldWeakly(value)) throw new TypeError('Value in WeakSet needs to be an object or symbol');
 
   // growing can collect
   Porffor.IR.gcBarrier(this, Porffor.TYPES.weakset);
