@@ -91,7 +91,7 @@ export default (Body, Emitter) => {
   B.give = function (i, node) {
     if (this.used.has(i) && !this.known(i)) this.assign(i, this.gen(node, this.full(i))); else this.genVoid(node);
   };
-  B.isGeneral = function (i) { return !!i && !!this.c.nodes[i.id]?.general; };
+  B.isGeneral = function (i) { return !!i && !!this.v.nodes[i.id]?.general; };
 
   E.ownName = function (name) { const own = libraryName(name); return this.link.isName(own) ? own : null; };
   E.realmNode = function (o) {
