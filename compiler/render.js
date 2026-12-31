@@ -536,7 +536,7 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
     const callees = f => {
       const out = [];
       for (const { text } of f.body) {
-        if (text.includes('porf_call')) calling.add(f.index);
+        if (/porf_(call|ic_)/.test(text)) calling.add(f.index); // lookups run accessors
         if (text.includes('\x01F')) for (const [ , n ] of text.matchAll(/\x01F(\d+)\x01/g)) out.push(+n);
       }
       if (out.length) calling.add(f.index);
