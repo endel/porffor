@@ -24,6 +24,7 @@ const isAltered = (x, key) => x.altered === null || x.altered !== undefined && x
 const heldAs = s => !s.cls || s === s.cls.elem ? null : s !== s.cls.extra ? s.name : s.cls.anyName || s.cls.anyText ? '*' : s.cls.endName ? '#' : null;
 const EMPTY = [];
 const CODE = new WeakMap(); // of functions, for every analysis of a program
+const FOLLOWS = new WeakMap(); // see follows
 const NONE = new Set();
 const maker = f => f.single ?? f.fn;
 const addReader = (slot, n) => {
@@ -3185,9 +3186,23 @@ export class Analysis {
     const seen = new Set(), from = x => {
       if (seen.has(x)) return true;
       seen.add(x);
-      return x.op === 'phi' ? x.a.every(from) : x.op === 'refine' ? from(x.a[0]) : x.op === 'const' || x.op === 'getelem' && x.a[1] === i.a[1];
+      return x.op === 'phi' ? this.follows(x.b, i.a[1]) && x.a.every(from) : x.op === 'refine' ? from(x.a[0]) : x.op === 'const' || x.op === 'getelem' && x.a[1] === i.a[1];
     };
     return from(i.a[2]);
+  }
+  // whether k is made on every way to b: what comes together there was read under this k, not under the one of the round before
+  follows(b, k) {
+    let r = FOLLOWS.get(k);
+    if (!r) FOLLOWS.set(k, r = new Map());
+    if (r.has(b)) return r.get(b);
+    const seen = new Set([ b, k.b ]), work = b === k.b ? [] : [ b ];
+    let all = b !== k.b;
+    for (let x; all && (x = work.pop());) {
+      all = x.id !== 0;
+      for (const p of x.preds) if (!seen.has(p)) { seen.add(p); work.push(p); }
+    }
+    r.set(b, all);
+    return all;
   }
   // to[k] = from[k]: what is read there when every way to the value uses the same key
   sameKey(c, i) {
@@ -3197,7 +3212,7 @@ export class Analysis {
     const visit = x => {
       if (seen.has(x)) return true;
       seen.add(x);
-      if (x.op === 'phi') return x.a.every((y, n) => !c.edges[x.b.first + n] || visit(y));
+      if (x.op === 'phi') return this.follows(x.b, k) && x.a.every((y, n) => !c.edges[x.b.first + n] || visit(y));
       if (x.op === 'refine' && x.a[0].op !== 'getelem') return visit(x.a[0]);
       if (x.op === 'getelem' && x.a[1] === k) {
         const o = c.vals[x.a[0].id];
