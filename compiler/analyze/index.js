@@ -95,6 +95,7 @@ export class Cls {
     this.leaked = false; // and unknown code has it
     this.realm = false; // part of the language
     this.protoSlot = null; // for prototypes only known at runtime
+    this.straight = null; // what was in it when it was last seen to lead to no circle
     this.owner = null; // the class or version it is only there for
     // all are set here so objects have one shape
     this.linked = this.symbols = this.listed = this.named = this.anything = this.symbolRead = this.anyKey = this.anySymbol = this.resized = this.rewritten = this.stored = this.matched = this.printed = this.opened = this.ctor = this.retired = this.match = this.asked = this.accessors = this.whole = this.strung = this.late = this.moved = this.going = false;
@@ -1141,7 +1142,13 @@ export class Analysis {
   protosOf(c) {
     if (!c.protoSlot) return c.proto ? [ c.proto ] : EMPTY;
     const v = this.read(c.protoSlot);
-    return v.f & O ? null : v.o;
+    if (v.f & O) return null;
+    // what a constructor makes can become its prototype
+    if (c.straight !== v) {
+      if (this.loops(c, v.o)) { this.loosen(c); return null; }
+      c.straight = v;
+    }
+    return v.o;
   }
 
   envOf(env) {
