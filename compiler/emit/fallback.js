@@ -618,9 +618,12 @@ export default (Body, Emitter) => {
   };
   B.otherElem = function (i, o, k) {
     const number = !(k.av.f & ~(NUM | NZ)) && !k.av.o.length && k.rep !== 'box', node = number ? { type: 'Value', v: { av: this.full(i), rep: 'box', code: `${this.em.elemAt()}(${this.em.conv(o, 'box')}, ${this.f64(k)})`, effect: true, done: true } } : memberAt(this.operand(o), this.operand(k)), hidden = this.a.unasked().filter(c => !this.full(i).o.includes(c));
-    if (!hidden.length || !this.used.has(i) || this.known(i)) return number && (!this.used.has(i) || this.known(i)) ? this.line(`(void)${node.v.code};`) : this.give(i, node);
+    const over = this.over(i);
+    if (!hidden.length && !over.of || !this.used.has(i) || this.known(i)) return number && (!this.used.has(i) || this.known(i)) ? this.line(`(void)${node.v.code};`) : this.give(i, node);
+    const r = this.gen(node, this.full(i)), b = this.temp('u64', over(this.em.conv(r, 'box')));
+    if (!hidden.length) return this.assign(i, { ...r, rep: 'box', code: b });
     // nothing says the program makes such a name, calling the result says so
-    const r = this.gen(node, this.full(i)), b = this.temp('u64', this.em.conv(r, 'box')), text = 'Function on a builtin object was looked up by a name made at runtime';
+    const text = 'Function on a builtin object was looked up by a name made at runtime';
     const swap = this.full(i).f & O || this.full(i).o.some(c => c.native === '*');
     this.line(`if (UNLIKELY(ISTYPED(${b})) && (${[ ...new Set(hidden.map(c => c.cid ?? 0)) ].map(c => `CID((u32)${b}) == ${c}`).join(' || ')})) ${swap ? `${b} = ${FUNC_B} | \x01R${this.em.unlisted(text).index}\x01;` : this.throwText('TypeError', text)}`);
     this.assign(i, { ...r, rep: 'box', code: b });
@@ -1211,6 +1214,47 @@ export default (Body, Emitter) => {
       b.line('}');
       b.line('return r;');
     });
+  };
+  const CTOR = 'The constructor of an object was asked for by a name made at runtime, build with --no-names';
+  // puts the refused function in place of a constructor this read passes over, see passedOver
+  B.over = function (i) {
+    const v = this.slow ?? this, of = v.av(i.a[0]) instanceof AV && v.av(i) instanceof AV ? this.a.overs(v.av(i.a[0]), v.av(i.a[1])).filter(x => !v.av(i).o.includes(x)) : [];
+    const f = of.length ? this.em.overFor(of) : null, r = code => f ? `${f}(${code})` : code;
+    r.of = f;
+    return r;
+  };
+  // what is used here when it can be a refused one. all: also where nothing says so
+  B.willing = function (v, all = false) {
+    if (!(v.av instanceof AV) || !v.av.o.some(x => x.refused) && !(all && v.av.f & O)) return v;
+    const av = withFlags(v.av, -1, v.av.o.filter(x => !x.refused)), b = this.temp('u64', this.em.conv(v, 'box'));
+    this.line(`if (UNLIKELY(REFUSED(${b}))) ${this.refusal(CTOR)}`);
+    return !av.f && av.o.length > 0 && av.o.every(isTyped) ? { av, rep: 'ref', code: this.em.conv({ av, rep: 'box', code: b }, 'ref') } : { av, rep: 'box', code: b };
+  };
+  E.overFor = function (list) {
+    list = [ ...new Set(list) ].sort((x, y) => x.id - y.id);
+    const names = this.overNames ??= new Map(), key = list.map(x => x.id).join();
+    if (!names.has(key)) names.set(key, `#over${names.size}`);
+    return this.helper(names.get(key), [ { name: '#v', type: C.u64 } ], C.u64, b => {
+      const to = c => `return ${FUNC_B} | \x01R${this.refusing(c.fn).index}\x01;`, typed = list.filter(isTyped);
+      if (typed.length) {
+        b.line('if (ISTYPED(tv)) switch (CID((u32)tv)) {');
+        for (const c of typed) b.line(`case ${c.cid}: ${to(c)}`);
+        b.line('}');
+      }
+      for (const c of list) if (!isTyped(c)) b.line(`if (tv == ${this.conv(b.constSource(objOf(c, c.single)).v, 'box')}) ${to(c)}`);
+      b.line('return tv;');
+    });
+  };
+  E.refusing = function (fn) {
+    let f = (this.refusals ??= new Map()).get(fn);
+    if (f) return f;
+    this.refusals.set(fn, f = this.link.newFunc({ name: `${fn.name || 'anonymous'}_refused`, jsName: fn.jsName, jsLength: fn.length ?? 0, params: [ { name: '#newtarget', type: C.jsval }, { name: '#this', type: C.jsval } ], retType: C.jsval, constr: true, strict: true, onlyConstr: true, internal: true }));
+    this.link.useFunction(f);
+    const b = this.scratch(f);
+    b.line(b.refusal(CTOR));
+    b.line('return JV_UNDEFINED;');
+    b.end('');
+    return f;
   };
   E.unlisted = function (text) {
     if (this.unlistedFunc) return this.unlistedFunc;

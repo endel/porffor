@@ -104,7 +104,7 @@ export class Cls {
     this.straight = null; // what was in it when it was last seen to lead to no circle
     this.owner = null; // the class or version it is only there for
     // all are set here so objects have one shape
-    this.linked = this.symbols = this.listed = this.named = this.anything = this.symbolRead = this.anyKey = this.anySymbol = this.grown = this.resized = this.rewritten = this.stored = this.matched = this.printed = this.opened = this.ctor = this.retired = this.match = this.asked = this.accessors = this.whole = this.strung = this.late = this.moved = this.going = this.filled = false;
+    this.linked = this.symbols = this.listed = this.named = this.anything = this.symbolRead = this.anyKey = this.anySymbol = this.grown = this.resized = this.rewritten = this.stored = this.matched = this.printed = this.opened = this.ctor = this.retired = this.match = this.asked = this.accessors = this.whole = this.strung = this.late = this.moved = this.going = this.filled = this.refused = false;
     this.key = this.why = this.up = this.askers = this.cid = this.header = this.taken = this.size = this.keys = this.enumerated = this.digits = this.unnamed = this.deleted = undefined;
     this.fieldsOf = this.instsSeen = this.instNames = this.numbered = this.anyAccess = this.altered = this.added = this.lent = this.held = this.kept = this.over = this.within = this.takes = this.accessSeen = undefined;
     this.how = this.callers = this.callable = this.bound = this.calling = this.settles = this.source = this.flags = this.type = this.ctx = this.site = this.by = this.crowd = this.gives = this.body = this.pairsAt = this.more = this.maker = this.value = undefined;
@@ -298,8 +298,8 @@ export class Analysis {
     this.heldBy = new Map();
     this.names = new Map(); // written to each name of loose objects
     this.accessNames = new Set(); // of accessors defined on unknown objects, null for any
-    this.mingled = false; // see getElem
-    this.unmingled = new Set();
+    this.stoodFor = new Set(); // see passedOver, and who looks for one
+    this.sought = new Set();
     this.accessUsers = new Map(); // and what depends on there being none
     this.lengths = new Slot('lengths'); // of arrays of the runtime
     this.lengths.av = LENGTH;
@@ -2294,7 +2294,7 @@ export class Analysis {
   }
 
   // the fast version assumes an object, or a string when only those have the method
-  recv(v, i, k) { return this.assume ? this.likely(v, i, k) : v; }
+  recv(v, i, k) { v = this.willing(v); return this.assume ? this.likely(v, i, k) : v; }
   likely(v, i, k) {
     if (!v.o.length || v.f & O || v.o.some(x => x.loose && !x.realm)) return v;
     const method = i.op === 'callm' ? i.x.key : null;
@@ -2395,6 +2395,7 @@ export class Analysis {
   }
   construct(c, i, f, args, lits, many = false) {
     let r = BOT;
+    f = this.willing(f);
     const natives = !(f.f & O) && f.o.length > 1 && f.o.every(x => x.kind === 'native' && x.native !== '*');
     if (natives) for (const x of f.o) r = join(r, generalCall(this, c, i, x.native, UNDEF, args, true));
       else if (f.f & O || f.o.filter(x => !isTyped(x)).length > 1 || many && f.o.some(x => x.kind === 'func' && !isTyped(x))) {
@@ -2959,15 +2960,11 @@ export class Analysis {
   getElem(c, i, o, k, sure = false, own = false) {
     if (isBot(k) || isBot(o)) return BOT;
     // turned into text again it can be another, and a setter all objects have can have taken it
-    if (own && (k.f & O || k.o.length || this.sharedAccess() || this.mingles())) own = false;
+    if (own && (k.f & O || k.o.length || this.sharedAccess())) own = false;
     k = this.keyOf(c, i, k);
     if (isBot(k)) return BOT;
     this.anySymbol(o, k);
     if (!constOf(k)) for (const x of o.o) if (x.kind !== 'array') this.anyKey(x);
-    if (!this.mingled && o.o.length > 1 && k.f & S && !k.s && new Set(o.o.filter(x => x.kind === 'object' && x.ctor === true && isTyped(x)).map(x => x.proto)).size > 1) {
-      this.mingled = true;
-      for (const n of this.unmingled) this.push(n);
-    }
     let r = BOT;
     if (o.f & O) {
       for (const s of this.keyStrings(k) ?? EMPTY) this.readsGiver(s);
@@ -3037,8 +3034,6 @@ export class Analysis {
       if (p.symbols) this.expose(p);
     });
   }
-  // objects of several classes are read under any name, which gives all their methods: what such an object can hold is
-  // better given away early than followed everywhere
   // storing where a compile-time list had an element can leave a gap once it was shorter in between
   resizes(x) {
     if (x.resized) return;
@@ -3051,7 +3046,6 @@ export class Analysis {
     if (this.now) { this.asking(x); (x.within ??= new Set()).add(this.now); }
     return true;
   }
-  mingles() { if (!this.mingled && this.now) this.unmingled.add(this.now); return this.mingled; }
   // whether every object has an accessor beside __proto__, with which only objects come back as they were stored
   sharedAccess() {
     const p = this.clsOf(this.realm.ObjectPrototype);
@@ -3066,17 +3060,67 @@ export class Analysis {
     }
     return !this.sharedAccess();
   }
+  // a function of the language nobody knows
+  someNative() { return this.keyed('some native', () => { const c = this.newCls('native', this.clsOf(this.realm.FunctionPrototype), 'native'); c.native = '*'; c.realm = c.loose = true; return c; }); }
+  // the constructors a name only made at runtime is taken not to be, of an object that inherits this field: by them everything a
+  // program has would be reached. who reads one all the same gets a function in its place that refuses to be used
+  passedOver(f) { return f.name !== 'constructor' || !f.exists || f.e || f.accessor ? EMPTY : f.av.o.filter(x => x.kind === 'func' && x.single && known(x)); }
+  refused() { return this.keyed('refused', () => { const c = this.newCls('native', this.clsOf(this.realm.FunctionPrototype), 'native'); c.native = '*'; c.realm = c.loose = c.refused = true; return c; }); }
+  standFor(y) {
+    if (this.now) this.asking(y);
+    if (this.stoodFor.has(y)) return;
+    this.stoodFor.add(y);
+    for (const n of this.sought) this.push(n);
+  }
+  // whether a key is a text only known at runtime and none of the program's own can be it
+  madeName(k) {
+    if (!Prefs.names || !(k.f & O) && !k.o.length && !(k.f & S && !k.s)) return false;
+    if (this.now && !this.frozen) { const l = this.methodUsers.get('constructor'); if (l) l.add(this.now); else this.methodUsers.set('constructor', new Set([ this.now ])); }
+    return !this.lost.has('constructor');
+  }
+  // those a read passes over
+  overs(o, k) {
+    const out = new Set();
+    if (this.madeName(k)) for (const x of o.o) if (known(x) && !x.realm) this.upward(x, p => { const f = p === x || p.realm ? null : p.fields.get('constructor'); if (f) for (const y of this.passedOver(f)) out.add(y); });
+    return [ ...out ];
+  }
+  // the classes one of these can be where the other can be what stands for them
+  standing(a, b) {
+    if (!this.stoodFor.size || !(a instanceof AV) || !(b instanceof AV)) return EMPTY;
+    const out = new Set(), one = (x, y) => { if (y.f & O || y.o.some(z => z.refused)) for (const z of x.o) if (this.stoodFor.has(z) && known(z)) out.add(z); };
+    one(a, b);
+    one(b, a);
+    return out.size ? [ ...out ] : EMPTY;
+  }
+  // v with those left out
+  passing(v, over) {
+    if (!over.length) return v;
+    for (const y of over) this.standFor(y);
+    return join(V.withFlags(v, -1, v.o.filter(y => !over.includes(y))), objOf(this.refused()));
+  }
+  // what is used of a value, which a refused function isn't
+  willing(v) {
+    if (!v.o.some(x => x.refused)) return v;
+    this.throws('TypeError');
+    return V.withFlags(v, -1, v.o.filter(x => !x.refused));
+  }
+  // looked for in a list by the library, which can't tell a class from what stands for it
+  itself(v) {
+    if (!Prefs.names) return;
+    if (this.now) this.sought.add(this.now);
+    for (const x of v.o) if (this.stoodFor.has(x)) this.loosen(x);
+  }
   // own: it surely has it itself
   anyProp(x, k, own = false) {
     // what is unknown can be anything but what is still known, so that has to be there beside it
     let r = own ? BOT : UNDEF, lost = false;
-    const numbered = k !== null && (k.f & S) !== 0 && V.numberedKey(k);
+    const numbered = k !== null && (k.f & S) !== 0 && V.numberedKey(k), made = k !== null && this.madeName(k);
     const seen = new Set(), visit = p => {
       if (seen.has(p)) return;
       seen.add(p);
       if (this.now) (p.enumerated ??= new Set()).add(this.now);
       if (p.realm) {
-        if (!numbered) r = join(r, objOf(this.keyed('some native', () => { const c = this.newCls('native', this.clsOf(this.realm.FunctionPrototype), 'native'); c.native = '*'; c.realm = c.loose = true; return c; })));
+        if (!numbered) r = join(r, objOf(this.someNative()));
         if (!numbered && p === x) for (const { v } of p.single?.props.values() ?? []) if (!(v instanceof HObj)) r = join(r, constAV(v)); else if (!v.native) r = join(r, OBJECT);
         if (!p.added) {
           p.added = new Slot(p.name + '[*]');
@@ -3100,7 +3144,7 @@ export class Analysis {
         this.ownFields(p);
         r = join(r, this.gotAny(p, x));
         for (const f of p.fields.values()) if (f.exists && (!numbered || NUMBERED_NAME.test(f.name))) {
-          r = join(r, this.read(f));
+          r = join(r, this.passing(this.read(f), made && p !== x ? this.passedOver(f) : EMPTY));
           if (!f.accessor || isPrivate(f.name)) continue;
           const g = this.read(f.getter);
           if (isTyped(x)) this.expose(x);
@@ -3328,7 +3372,7 @@ export class Analysis {
     if (!list) for (const x of to) x.filled = true;
     for (const n of names) {
       let v = BOT;
-      for (const x of from) v = join(v, this.lookup(x, n, c, i));
+      for (const x of from) v = join(v, n === 'constructor' && !listed ? this.passing(this.lookup(x, n, c, i), this.overs(objOf(x), k)) : this.lookup(x, n, c, i));
       v = this.leftOf(same, c, v);
       for (const x of to) this.setProp(c, i, objOf(x), n, v);
     }
@@ -3746,6 +3790,7 @@ export class Analysis {
   }
   invoke(c, i, f, thisv, args, lits, newt = UNDEF) {
     if (args.some(isBot) || (isBot(thisv))) return BOT;
+    f = this.willing(f);
     let r = BOT;
     const any = this.callsAny(f);
     if (any) {
@@ -3782,6 +3827,7 @@ export class Analysis {
     return t.wraps && v.f & WRAPPED ? join(V.without(v, WRAPPED), OBJECT) : v;
   }
   callBack(f, thisv, args) {
+    f = this.willing(f);
     if (f.f & O || f.o.some(x => x.kind !== 'func' && (x.kind !== 'native' || x.native === '*') && !(x.bound && !x.leaked))) { this.escape(f); return this.callUnknown([ thisv, ...args ]); }
     const own = f.o.filter(x => x.kind === 'func'), at = this.now;
     for (const x of own) this.expose(x);

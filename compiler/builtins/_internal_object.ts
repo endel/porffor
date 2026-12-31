@@ -1266,6 +1266,8 @@ export const __Porffor_object_underlying = (_obj: any): any => {
       }
     }
 
+    // in place of a class, see passedOver in the compiler
+    if (objType == Porffor.TYPES.function) if ((__Porffor_funcLut_flags(_obj) & 0b10100) == 0b10100) __Porffor_object_refuse('The constructor of an object was asked for by a name made at runtime, build with --no-names');
     const objPtr: i32 = Porffor.IR.ptr(_obj);
     Porffor.c`porf_own_props[${objType}] = 1; if (${objType} != 6) porf_underlying_seen[((u32)${objPtr} >> 4 ^ (u32)${objPtr} >> 17) & 8191u] = 1;`;
     // grow the weak store before allocating the underlying object: this malloc

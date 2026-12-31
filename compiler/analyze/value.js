@@ -337,6 +337,8 @@ export const compare = (op, a, b) => {
 };
 // a function of the language found under a name made at runtime can be any of them
 const same = (x, y) => x === y || x.kind === 'native' && y.kind === 'native' && (x.native === '*' || y.native === '*');
+// whether a can be the function in place of a class b can be, see passedOver
+const stands = (a, b) => a.o.some(x => x.refused) && b.o.some(x => x.kind === 'func');
 const equal = (loose, a, b) => {
   const f = a.f | b.f;
   if (f & (O | BIG | SYM)) {
@@ -364,6 +366,7 @@ const equal = (loose, a, b) => {
   }
   if (a.o.length && b.o.length) {
     const ids = new Set(a.o);
+    if (stands(a, b) || stands(b, a)) return null;
     if (b.o.some(x => ids.has(x))) return a.inst && b.inst && a.inst !== b.inst ? false : null;
     if (b.o.some(x => x.kind === 'native' && a.o.some(y => same(x, y)))) return null;
   }
@@ -392,7 +395,7 @@ export const refine = (how, a, b) => {
       const loose = how === '==';
       if ((b.f & ~NIL) === 0 && !b.o.length) return withFlags(a, loose ? NIL : b.f, NO_OBJS);
       if (loose) return a;
-      const objs = b.f & O ? a.o : a.o.filter(x => b.o.includes(x) || x.kind === 'native' && b.o.some(y => same(x, y)));
+      const objs = b.f & O || stands(b, a) ? a.o : a.o.filter(x => b.o.includes(x) || x.refused && stands(a, b) || x.kind === 'native' && b.o.some(y => same(x, y)));
       let keep = b.f & NUM ? b.f | NUM | NZ : b.f;
       if (b.o.length) keep |= O;
       if (!(b.f & NAN)) keep &= ~NAN;

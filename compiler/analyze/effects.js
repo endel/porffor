@@ -124,6 +124,7 @@ const TEXT = {
   split: texts((a, i) => list(a, i, MAYBE_STRING)), search: text(INDEX), match: (a, c, i, t, args) => { plain(a, args); return args[0]?.o.length && args[0].o.every(x => x.kind === 'regexp' && (x.single?.flags ?? '').includes('g')) ? join(list(a, i, STRING), NULL) : matched(a, i, args[0]); }, matchAll: texts((a, i) => { const m = matched(a, i, null); return iterator(a, i, withFlags(m, 0)); }), replace, replaceAll: replace
 };
 const compared = r => (a, c, i, t, args) => {
+  if (args.length) a.itself(args[0]);
   if (t.f || t.o.some(x => x.kind !== 'array')) plain(a, args); else { expose(a, args[0]); plain(a, args.slice(1)); }
   return r;
 };

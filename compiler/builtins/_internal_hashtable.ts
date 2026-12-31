@@ -171,6 +171,8 @@ export const __Porffor_hashtableSet = (container: any, key: any, value: any): vo
     return;
   }
 
+  // in place of a class, which would not be found
+  if (Porffor.type(key) == Porffor.TYPES.function) if ((__Porffor_funcLut_flags(key) & 0b10100) == 0b10100) __Porffor_object_refuse('The constructor of an object was asked for by a name made at runtime, build with --no-names');
   // -0 is kept as 0, and a NaN has the bits lookups expect
   if (Porffor.type(key) == Porffor.TYPES.number) {
     if (key == 0) key = 0;

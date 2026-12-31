@@ -115,6 +115,8 @@ static inline __attribute__((always_inline)) u64 pk_obj(jsval v) { return JV_PAT
 static inline __attribute__((always_inline)) jsval up_obj(u64 b) { return (jsval){ (f64)(u32)b, (b >> 43) & 0xFF }; }
 static inline __attribute__((always_inline)) u64 pk_num(jsval v) { return v.val == v.val ? BD(v.val) : 0x7FF8000000000000ull; }
 static inline __attribute__((always_inline)) jsval up_num(u64 b) { return porf_box_num(UD(b)); }
+// see passedOver: of the language and only for new, which no other is
+#define REFUSED(x) (ISFUNC(x) && (porf_fnflags[*(const u32*)(MEM + (u32)(x))] & 0xA0) == 0xA0)
 static COLD int one_of(u32 x, const u32* l, u32 n) { while (n--) if (*l++ == x) return 1; return 0; }
 static COLD __attribute__((noreturn)) void throw_nil(u64 null, u32 a, u32 b, i32 type) { porf_throw_new(type, null ? a : b); __builtin_unreachable(); }
 static inline __attribute__((always_inline)) int JISTYPED(jsval x) { return x.type == ${TYPES.__porffor_typed}; }

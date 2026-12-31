@@ -1139,6 +1139,17 @@ export class Body {
     const eq = op[0] === '=' || op[0] === '!';
     const { em } = this;
     if (a.rep === 'x' || b.rep === 'x') return '0';
+    const over = eq ? this.a.standing(a.av, b.av) : [];
+    if (over.length) {
+      // a class and what stands for it are the same
+      const [ x, y ] = [ a, b ].map(v => ({ av: v.av, rep: 'box', code: this.temp('u64', em.conv(v, 'box')) })), f = em.overFor(over);
+      return `${op[0] === '!' ? '!' : ''}(${this.compareAll('=' + op.slice(1), x, y)} || (ISTYPED(${x.code}) || ISFUNC(${x.code})) && ${f}(${x.code}) == ${f}(${y.code}))`;
+    }
+    return this.compareAll(op, a, b);
+  }
+  compareAll(op, a, b) {
+    const eq = op[0] === '=' || op[0] === '!';
+    const { em } = this;
     if (!eq) {
       const strs = (a.av.f & S) !== 0 && (b.av.f & S) !== 0;
       if (!strs) {
@@ -1306,6 +1317,7 @@ export class Body {
   }
 
   receiver(i, v = this.val(i.a[0])) {
+    v = this.willing(v);
     const likely = this.fast ? this.a.likely(v.av, i, /elem/.test(i.op) ? this.av(i.a[1]) : undefined) : v.av;
     if (likely !== v.av && !likely.o.length) {
       this.line(`if (UNLIKELY(!ISSTR(${v.code}))) ${this.exit(i)}`);
@@ -1657,7 +1669,7 @@ export class Body {
     if (o.av.f === ARGS) return this.argument(i, k);
     const none = () => this.missing(i);
     const skip = !this.used.has(i) || this.known(i);
-    const any = o => this.assign(i, { av: (this.slow ?? this).av(i), rep: 'box', code: `${this.em.typedGet()}(TYPED_B | ${o.code}, ${this.em.conv(k, 'box')})`, effect: true });
+    const over = this.over(i), any = o => this.assign(i, { av: (this.slow ?? this).av(i), rep: 'box', code: over(`${this.em.typedGet()}(TYPED_B | ${o.code}, ${this.em.conv(k, 'box')})`), effect: true });
     const give = v => { if (!skip) this.assign(i, v); };
     this.split(o, o => {
       if (skip && !this.behind(o.av, k.av)) return;
@@ -1957,6 +1969,8 @@ export class Body {
     done({ av: out, rep, code: em.literal(out, rep) });
   }
   callValue(i, f, thisv, args, done, opts = {}) {
+    const all = f;
+    if ((f = this.willing(f)) !== all && isBot(f.av)) return;
     if (this.a.callsAny(f.av)) return this.callAny(i, f, thisv, args, done, opts);
     const known = f.av.o.filter(x => (x.kind === 'func' || x.kind === 'native') && x.native !== '*');
     const others = f.av.o.filter(x => !known.includes(x));
@@ -2046,8 +2060,9 @@ export class Body {
     });
   }
   construct(i) {
-    const f = this.val(i.a[0]), args = this.args(i, 1);
+    const all = this.val(i.a[0]), f = this.willing(all), args = this.args(i, 1);
     const done = v => this.assign(i, v);
+    if (f !== all && isBot(f.av)) return;
     if (f.av.f & O || f.av.o.some(x => x.kind !== 'func' && x.kind !== 'native') || f.av.o.filter(x => !isTyped(x)).length > 1) return this.genericNew(i, f, args, done);
     if (f.av.f) this.line(`if (UNLIKELY(${f.rep === 'ref' ? `${f.code} < 2` : f.rep === 'box' ? `!ISOBJECT(${f.code})` : '1'})) ${this.throwText('TypeError', 'value is not a constructor')}`);
     if (!f.av.o.length) return;

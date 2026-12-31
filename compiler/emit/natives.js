@@ -1,4 +1,4 @@
-import { AV, U, N, T, F, S, I, D, NAN, NZ, NUM, O, SYM, BIG, ELEMENTS, buffers, UNDEF, STRING, NUMBER, BOOLEAN, LENGTH, join, constOf, isBot, isTyped, int, withFlags, objOf } from '../analyze/value.js';
+import { AV, ANY, U, N, T, F, S, I, D, NAN, NZ, NUM, O, SYM, BIG, ELEMENTS, buffers, UNDEF, STRING, NUMBER, BOOLEAN, LENGTH, join, constOf, isBot, isTyped, int, withFlags, objOf } from '../analyze/value.js';
 import { hintOf, turns, regexOf } from '../analyze/natives.js';
 import { valueRep, SIZE, CTYPE } from './layout.js';
 import { KIND } from './index.js';
@@ -365,7 +365,13 @@ const intoNumbers = (b, i, name, [ , kind, how ], thisv, args, isNew) => {
   return out ? { av: b.full(i), rep: 'box', code: out } : b.em.constV(undefined);
 };
 
+// by which key: the library can't tell a class from what stands for it
+const KEYED = /^(Weak)?(Map|Set)\.prototype\.(get|has|delete)$/, SOUGHT = /^Array\.prototype\.(includes|indexOf|lastIndexOf)$/;
 export const emitNative = (b, i, name, thisv, args, isNew) => {
+  if (b.a.stoodFor.size && args.length) {
+    const held = KEYED.test(name) ? thisv.av.o.map(x => x.held?.av) : SOUGHT.test(name) ? thisv.av.o.map(x => x.elem?.av) : name === 'Object.is' ? args.map(x => x.av) : [];
+    if (held.some(x => x && b.a.standing(x, ANY).length)) args = name === 'Object.is' ? args.map(x => b.willing(x, true)) : [ b.willing(args[0], true), ...args.slice(1) ];
+  }
   const into = args.length && args[0].av.o.some(x => x.kind === 'array' && isTyped(x)) && INTO.exec(name);
   if (into) return intoNumbers(b, i, name, into, thisv, args, isNew);
   const f = b.isGeneral(i) && !b.converting || name.startsWith('String.prototype.') && b.odd(thisv) || isNew && !/^(Array|Object)$/.test(name) ? null : table[name];
