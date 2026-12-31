@@ -22,7 +22,7 @@ ${dynamic ? `        if (Porffor.IR.loadU16(_obj, 6) == 0) __Porffor_object_lear
   if (slot == 0) {
     // builtin-typed values inherit setters and getter-only accessors from their hidden prototype
     let proto: any = trueType == Porffor.TYPES.object ? null : __Porffor_object_getPrototypeWithHidden(obj, trueType);
-${dynamic ? `    if (hash == 212292208) if (Porffor.strcmp(key, '__proto__')) if ((trueType == Porffor.TYPES.object ? __Porffor_object_getPrototype(obj) : proto) !== null) {
+${dynamic ? `    if (hash == 212292208) if (Porffor.strcmp(key, '__proto__')) if (__Porffor_object_hasProto(trueType == Porffor.TYPES.object ? __Porffor_object_getPrototypeWithHidden(obj, trueType) : proto)) {
       if (Porffor.object.isObjectOrNull(value)) __Object_setPrototypeOf(_obj, value);
       return value;
     }

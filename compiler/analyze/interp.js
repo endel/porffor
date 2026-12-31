@@ -160,7 +160,12 @@ export class Interp {
     } else if (o.kind === 'function' && key === 'name' && !o.props.has(key)) {
       return o.fn ? o.fn.jsName : o.native.slice(o.native.lastIndexOf('.') + 1);
     }
-    if (key === '__proto__') stop('__proto__');
+    if (key === '__proto__') {
+      // an accessor of Object.prototype: what doesn't inherit from that has none
+      for (let p = holder; p !== this.realm.ObjectPrototype; p = p.proto) if (!p) return undefined; else if (p.props.has(key)) stop('__proto__');
+      if (this.realm.ObjectPrototype.props.has(key) || !(o instanceof HObj) || o.fn?.generator || o.fn?.async || o.under) stop('__proto__');
+      return o.proto;
+    }
     if (o.kind === 'regexp' && !o.props.has(key)) {
       if (key === 'source' || key === 'flags') return o[key];
       if (FLAGS[key]) return o.flags.includes(FLAGS[key]);

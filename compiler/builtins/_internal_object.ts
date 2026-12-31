@@ -1782,6 +1782,17 @@ export const __Porffor_array_isLengthKey = (key: any): boolean => {
   return Porffor.strcmp(key, 'length');
 };
 
+// __proto__ is an accessor of Object.prototype: whether what has this prototype inherits from that. proxies are taken to
+export const __Porffor_object_hasProto = (proto: any): boolean => {
+  while (proto != null) {
+    if (Porffor.fastOr(Porffor.IR.ptr(proto) == Porffor.IR.ptr(__Object_prototype), Porffor.type(proto) == Porffor.TYPES.proxy)) return true;
+    const next: any = __Porffor_object_getPrototypeWithHidden(proto, Porffor.type(proto));
+    if (Porffor.IR.ptr(next) == Porffor.IR.ptr(proto)) return true;
+    proto = next;
+  }
+  return false;
+};
+
 // own is null or holds _obj's properties. dynamic: 1 can be __proto__, 2 known not own
 export const __Porffor_object_getWith = (_obj: any, own: any, key: any, hash: i32, dynamic: i32): any => {
   const trueType: i32 = Porffor.type(_obj);
@@ -1800,7 +1811,7 @@ export const __Porffor_object_getWith = (_obj: any, own: any, key: any, hash: i3
     if (dynamic) {
       if (obj == null) return undefined;
       // todo/opt: put this behind comptime flag if only __proto__ is used
-      if (hash == 212292208) if (Porffor.strcmp(key, '__proto__')) return obj;
+      if (hash == 212292208) if (Porffor.strcmp(key, '__proto__')) return __Porffor_object_hasProto(obj) ? obj : undefined;
     }
 
     if (Porffor.comptime.flag`hasFunc.Proxy`) {
