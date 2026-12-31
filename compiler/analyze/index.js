@@ -1994,7 +1994,7 @@ export class Analysis {
         for (const o of v.o) {
           if (o.kind !== 'array' && o.kind !== 'object') this.expose(o);
           (o.enumerated ??= new Set()).add(this.now);
-          const named = o.kind === 'array' && !o.loose && [ ...o.fields.values() ].some(f => f.exists && f.e !== false && !isPrivate(f.name) && !isSymbolName(f.name));
+          const named = o.kind === 'array' && !o.loose && (o.match || !isBot(this.read(o.extra)) || [ ...o.fields.values() ].some(f => f.exists && f.e !== false && !isPrivate(f.name) && !isSymbolName(f.name)));
           if (o.loose || o.kind === 'array') { this.write(cls.elem, STRING); if (!o.loose && (named || this.keysOf(o.proto) === null)) this.expose(o); continue; }
           const keys = this.keysOf(o, [], i.x._own);
           if (keys) for (const k of keys) this.write(cls.elem, constAV(k));
