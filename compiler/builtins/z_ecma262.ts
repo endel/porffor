@@ -203,11 +203,10 @@ export const __Porffor_looseEq = (x: any, y: any): i32 => {
   if (Porffor.type(x) == Porffor.TYPES.boolean) return __Porffor_looseEq(x ? 1 : 0, y);
   if (Porffor.type(y) == Porffor.TYPES.boolean) return __Porffor_looseEq(x, y ? 1 : 0);
 
-  // Dates default to the string hint
   const ox: boolean = Porffor.object.isObject(x), oy: boolean = Porffor.object.isObject(y);
   if (ox && oy) return x === y ? 1 : 0;
-  if (ox) return __Porffor_looseEq(Porffor.type(x) == Porffor.TYPES.date ? __ecma262_ToPrimitive_String(x) : __ecma262_ToPrimitive_Number(x), y);
-  if (oy) return __Porffor_looseEq(x, Porffor.type(y) == Porffor.TYPES.date ? __ecma262_ToPrimitive_String(y) : __ecma262_ToPrimitive_Number(y));
+  if (ox) return __Porffor_looseEq(__ecma262_ToPrimitive(x, 'default'), y);
+  if (oy) return __Porffor_looseEq(x, __ecma262_ToPrimitive(y, 'default'));
 
   const tx: i32 = Porffor.type(x), ty: i32 = Porffor.type(y);
   const sx: boolean = (tx | 0b10000000) == Porffor.TYPES.bytestring;
