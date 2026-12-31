@@ -789,6 +789,43 @@ export class Body {
     this.set(i, this.em.conv(raw, rep, av));
   }
 
+  // try blocks nothing can be thrown in
+  findHarmless() {
+    const set = this.harmless = new Set();
+    if (!this.tries || this.c.fn.async || this.c.fn.generator) return;
+    const plain = x => { const av = this.av(x); return !(av.f & (S | O | ARGS | BIG | SYM | TDZ)) && !av.o.length; };
+    const safe = i => {
+      switch (i.op) {
+        case 'const': case 'phi': case 'env': case 'param': case 'this': case 'jmp': case 'br': case 'refine': case 'typeof': case 'getvar': case 'setvar': case 'getmem': case 'setmem': case 'trypop': return true;
+        case 'trypush': return check(i);
+        case 'toprim': { const av = this.av(i.a[0]); return !(av.f & (O | ARGS)) && !av.o.length; }
+        case 'un': return i.x === '!' || plain(i.a[0]);
+        case 'bin': return /^[!=]==$/.test(i.x) || !/^in/.test(i.x) && i.a.every(plain);
+      }
+      return false;
+    };
+    const known = new Map();
+    const check = push => {
+      if (known.has(push.x)) return known.get(push.x);
+      known.set(push.x, false);
+      const seen = new Set(), work = [ push.b.succs[0] ];
+      while (work.length) {
+        const b = work.pop();
+        if (seen.has(b) || !this.v.reach[b.id]) continue;
+        seen.add(b);
+        let left = false;
+        for (const i of b.ins) {
+          if (i.op === 'trypop' && i.x === push.x) { left = true; break; }
+          if (!safe(i)) return false;
+        }
+        if (!left) work.push(...b.last()?.op === 'trypush' ? [ b.succs[0] ] : b.succs);
+      }
+      known.set(push.x, true);
+      set.add(push.x);
+      return true;
+    };
+    for (const b of this.c.ssa.blocks) if (this.v.reach[b.id] && b.last()?.op === 'trypush') check(b.last());
+  }
   findLoops() {
     const { blocks } = this.c.ssa, reach = b => this.v.reach[b.id];
     const loops = this.loops = new Map();
@@ -2424,6 +2461,7 @@ export class Body {
           break;
         }
         case 'trypush': {
+          if (this.harmless.has(i.x)) { this.line(this.jump(b, b.succs[0])); break; }
           const n = i.x.n;
           this.line(`tf${n} = porf_try_depth++;`);
           this.line(`if (_setjmp(porf_try_ensure()[tf${n}]) == 0) ${this.jump(b, b.succs[0])}`);
@@ -2434,7 +2472,7 @@ export class Body {
           this.line(this.jump(b, b.succs[1]));
           break;
         }
-        case 'trypop': this.line(`porf_try_depth = tf${i.x.n};`); break;
+        case 'trypop': if (!this.harmless.has(i.x)) this.line(`porf_try_depth = tf${i.x.n};`); break;
         default: {
           this.line('{');
           const at = this.count, from = this.lines.length;
@@ -2461,6 +2499,7 @@ export class Body {
     let n = 0;
     if (this.c.ssa.ops.has('trypush')) for (const i of this.c.ssa.instrs) if (i.op === 'trypush') i.x.n = n++;
     this.tries = n;
+    this.findHarmless();
     this.findLoops();
     this.findViews();
     this.findSums();
