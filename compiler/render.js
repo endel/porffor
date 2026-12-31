@@ -5388,6 +5388,50 @@ ${st}int porf_table_step(u32 rec, jsbits* out) {
   *out = porf_pack(porf_box(porf_arr_of(2, both), ${TYPES.array}));
   return 1;
 }
+// a Map or Set gone through without a record: the table, its keys as they were seen last and the next entry. 0 for one that can have an
+// iterator of its own
+static PORF_ALWAYS_INLINE int porf_table_open(jsval of, u32* table, u32* seen, u32* at) {
+  const u32 t = (u32)of.val;
+  if ((of.type != ${TYPES.map} && of.type != ${TYPES.set}) || porf_underlying_seen[(t >> 4 ^ t >> 17) & 8191u]) return 0;
+  *table = t;
+  *seen = *(const u32*)(MEM + t);
+  *at = *(const u32*)(MEM + t + 20);
+  return 1;
+}
+// the same place in the keys of now, see __Porffor_hashtableForward
+${st}PORF_NOINLINE u32 porf_table_forward(u32 table, u32 keys, u32 at) {
+  while (keys != *(const u32*)(MEM + table)) {
+    const jsbits* const l = (const jsbits*)(MEM + PORF_ARR_ENT(keys));
+    const u32 last = (u32)PORF_ARR_LEN(keys) - 1u;
+    u32 live = 0;
+    if (at > last) at = last;
+    for (u32 i = 0; i < at; i++) if (l[i] != ~0ull) live++;
+    at = live;
+    keys = (u32)porf_unpack(l[last]).val;
+  }
+  return at;
+}
+// -1 after the last
+static PORF_ALWAYS_INLINE i32 porf_table_next(u32 table, u32* seen, u32* at) {
+  const u32 keys = *(const u32*)(MEM + table);
+  if (__builtin_expect(keys != *seen, 0)) { *at = porf_table_forward(table, *seen, *at); *seen = keys; }
+  const jsbits* const l = (const jsbits*)(MEM + PORF_ARR_ENT(keys));
+  const u32 n = (u32)PORF_ARR_LEN(keys);
+  u32 i = *at;
+  while (i < n && l[i] == ~0ull) i++;
+  *at = i + 1u;
+  return i < n ? (i32)i : -1;
+}
+static PORF_ALWAYS_INLINE jsbits porf_table_key(u32 table, i32 i) { return ((const jsbits*)(MEM + PORF_ARR_ENT(*(const u32*)(MEM + table))))[i]; }
+static PORF_ALWAYS_INLINE jsbits porf_table_value(u32 table, i32 i) {
+  const u32 list = *(const u32*)(MEM + table + 4);
+  const jsbits v = ((const jsbits*)(MEM + PORF_ARR_ENT(list)))[i];
+  return __builtin_expect((v & PORF_ROPE_BITS) == PORF_ROPE_BITS, 0) ? porf_pack(porf_arr_get(list, (u32)i)) : v;
+}
+${st}PORF_NOINLINE jsbits porf_table_pair(u32 table, i32 i) {
+  const jsval both[2] = { porf_unpack(porf_table_key(table, i)), porf_unpack(porf_table_value(table, i)) };
+  return porf_pack(porf_box(porf_arr_of(2, both), ${TYPES.array}));
+}
 // patterns a finite automaton can do: no lookaround, backreferences or counted groups
 // next holds the row to go to per char and for the end
 #define PORF_DFA_ROW 257u

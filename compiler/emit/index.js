@@ -2518,7 +2518,7 @@ export class Body {
       if (i.op === 'getmem' || i.op === 'setmem') touch(i.x, i);
       if (i.op === 'trypush' || i.op === 'trypop' || i.op === 'catch') touch(i.x, i);
       if (i.op === 'rawc' || i.op === 'rt' && i.x.name === 'rawout') touch('raw' + (i.op === 'rawc' ? i.id : i.a[0].id), i);
-      for (const x of [ i, i.a[0] ]) if (x?.op === 'rt' && /^(get|async)iter$/.test(x.x.name)) touch('iter' + x.id, i);
+      for (const x of [ i, i.a[0], i.a[0]?.a[0] ]) if (x?.op === 'rt' && /^(get|async)iter$/.test(x.x.name)) touch('iter' + x.id, i);
     }
     for (const r of range.values()) if (r[1] > r[0]) busy.push(r);
     busy.sort((x, y) => x[0] - y[0]);

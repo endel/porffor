@@ -105,12 +105,33 @@ export default B => {
     const laid = v.av.o.some(x => isTyped(x) && x.kind !== 'array'), rest = v.av.o.filter(x => !isTyped(x));
     return { typed: v.av.o.some(x => isTyped(x) && x.kind === 'array'), laid, array: (v.av.f & O) !== 0 || rest.some(x => x.kind === 'array'), str: (v.av.f & (S | O)) !== 0, other: laid || (v.av.f & O) !== 0 || rest.some(x => x.kind !== 'array'), bad: v.av.f & ~(S | O) };
   };
+  // walks: what a Map or Set is gone through by, without a record, where nothing asks again after the last. gives: its keys and values
+  // for a pattern that takes them apart, which has pair
+  B.iterParts = function (i, av) {
+    const outer = i.x.name === 'getiter' && i.a[0].op === 'rt' && i.a[0].x.name === 'itervalue' && i.a[0].x.apart ? i.a[0].a[0] : null;
+    const table = x => (x.x.walk || x.x.name === 'pushall') && !this.link.ownArrayIterator(), map = (av, of) => (av.f & O) !== 0 || av.o.some(x => x.kind === 'host' && of.test(x.type));
+    const r = { walks: null, gives: null, pair: null, map: (av.f & O) !== 0 || av.o.some(x => !(x.kind === 'host' && x.type === 'Map')) ? null : true };
+    if (table(i) && map(av, /^(Map|Set)$/)) r.walks = [ `it${i.id}`, `is${i.id}` ];
+    if (r.walks && i.x.walk && this.takenApart(i)) r.gives = [ `ip${i.id}`, `iw${i.id}` ];
+    if (outer && table(outer) && map(this.val(outer.a[0]).av, /^Map$/)) r.pair = [ `ip${outer.id}`, `iw${outer.id}` ];
+    return r;
+  };
+  // whether a loop's values only go to a pattern
+  B.takenApart = function (it) {
+    if (!this.aparts) {
+      this.aparts = new Set();
+      for (const b of this.c.ssa.blocks) for (const i of b.ins) if (i.op === 'rt' && i.x.name === 'itervalue' && i.x.apart) this.aparts.add(i.a[0]);
+    }
+    return this.aparts.has(it);
+  };
   B.iterStart = function (i, v) {
-    const { id } = i, it = { v, k: kinds(v), kind: this.variableOf('int', `ik${id}`), of: this.variableOf('u64', `io${id}`), at: this.variableOf('u32', `ii${id}`), val: this.variableOf('u64', `iv${id}`), av: v.av };
+    const { id } = i, it = { v, k: kinds(v), kind: this.variableOf('int', `ik${id}`), of: this.variableOf('u64', `io${id}`), at: this.variableOf('u32', `ii${id}`), val: this.variableOf('u64', `iv${id}`), av: v.av, ...this.iterParts(i, v.av) };
+    for (const x of it.walks ?? []) this.variableOf('u32', x);
+    for (const x of it.gives ?? []) this.variableOf('u64', x);
     this.line(`${it.at} = 0; ${it.of} = ${this.em.conv(v, 'box')};`);
     const { typed, array, str, other } = it.k, b = it.of;
     if (typed && !array && !str && !other && !it.k.bad) { this.line(`${it.kind} = 0;`); return it; }
-    const tests = [];
+    const tests = it.pair ? [ [ `${b} == 0`, 4 ] ] : [];
     if (it.k.laid) {
       // the runtime can't ask these for their iterator
       this.line(`if (ISTYPED(${b})) {`);
@@ -126,6 +147,7 @@ export default B => {
     } else if (typed) tests.push([ `ISTYPED(${b})`, 0 ]);
     if (array && !this.link.ownArrayIterator()) tests.push([ `(${b} >> 43 & 0xFF) == ${TYPES.array}`, 1 ]);
     if (str) tests.push([ `ISSTR(${b})`, 2 ]);
+    if (it.walks) tests.push([ `porf_table_open(porf_unpack(${b}), &${it.walks[0]}, &${it.walks[1]}, &${it.at})`, 5 ]);
     this.line(tests.map(([ t, k ]) => `if (${t}) ${it.kind} = ${k}; else`).join(' ') + ' {');
     if (!(v.av.f & O) && !other && !array) this.line(this.throwText('TypeError', 'value is not iterable'));
       else {
@@ -142,6 +164,13 @@ export default B => {
     const parts = [];
     if (typed) parts.push([ 0, () => this.line(`${t} = ${it.at} >= LEN((u32)${it.of}); if (!${t}) ${it.at}++;`) ]);
     if (array) parts.push([ 1, () => this.line(`${t} = ${it.at} >= SLEN(${it.of}); if (!${t}) { ${it.val} = arr_bits((u32)${it.of}, ${it.at}++); if (UNLIKELY(${it.val} == JV_UNDEFINED_BITS)) ${it.val} = ${this.em.iterHole()}(${it.of}, ${it.at} - 1); }`) ]);
+    if (it.pair) parts.push([ 4, () => this.line(`${t} = ${it.at} > 1; if (!${t}) ${it.val} = ${it.at}++ ? ${it.pair[1]} : ${it.pair[0]};`) ]);
+    if (it.walks) parts.push([ 5, () => {
+      const n = 'x' + this.temps++, [ table, seen ] = it.walks;
+      this.line(`const i32 ${n} = porf_table_next(${table}, &${seen}, &${it.at}); ${t} = ${n} < 0;`);
+      const map = it.gives ? `${it.val} = 0; ${it.gives[0]} = porf_table_key(${table}, ${n}); ${it.gives[1]} = porf_table_value(${table}, ${n});` : `${it.val} = porf_table_pair(${table}, ${n});`;
+      this.line(it.map ? `if (!${t}) { ${map} }` : `if (!${t}) { if ((${it.of} >> 43 & 0xFF) == ${TYPES.map}) { ${map} } else ${it.val} = porf_table_key(${table}, ${n}); }`);
+    } ]);
     if (str) parts.push([ 2, () => this.line(`${t} = ${it.at} >= SLEN(${it.of}); if (!${t}) { ${it.val} = str_point_at(${it.of}, ${it.at}); ${it.at} += SLEN(${it.val}); }`) ]);
     if (other || array) parts.push([ 3, () => {
       this.line(`if (porf_table_step((u32)${it.of}, &${it.val})) ${t} = 0; else { ${it.val} = ${this.em.iterNext()}(${it.of}); ${t} = ${recordDone(it)}; }`);
@@ -181,7 +210,7 @@ export default B => {
   B.iterOf = function (i) { return (this.iters ??= new Map()).get(i.a[0]) ?? this.iters.set(i.a[0], this.iterInfo(i.a[0])).get(i.a[0]); };
   B.iterInfo = function (i) {
     const v = this.val(i.a[0]), id = i.id;
-    return { v, k: kinds(v), kind: `ik${id}`, of: `io${id}`, at: `ii${id}`, val: `iv${id}`, av: v.av };
+    return { v, k: kinds(v), kind: `ik${id}`, of: `io${id}`, at: `ii${id}`, val: `iv${id}`, av: v.av, ...this.iterParts(i, v.av) };
   };
   // how the elements are kept when a spread takes a known list's as they are, null otherwise. The same in a slow copy as in
   // the fast one that leaves into it

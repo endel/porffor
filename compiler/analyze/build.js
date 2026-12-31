@@ -1224,13 +1224,15 @@ export default (fn, body, rootScope) => {
         const head = block(), body = block(), update = block(), end = block(), exit = block();
         if (node.type === 'ForOfStatement') {
           const wait = !!node.await;
-          const it = rt(wait ? 'asynciter' : 'getiter', [ o ]);
+          const it = rt(wait ? 'asynciter' : 'getiter', [ o ], { walk: true });
           jump(head); start(head);
           const done = wait ? rt('asyncdone', [ it, await_(rt('asyncnext', [ it ])) ]) : rt('iterstep', [ it ]);
           branch(done, exit, body);
           start(exit); jump(end);
           start(body);
-          const v = rt('itervalue', [ it ]);
+          // nobody but the pattern sees a value that is taken apart at once
+          const to = skip(node.left.type === 'VariableDeclaration' ? node.left.declarations[0].id : node.left);
+          const v = rt('itervalue', [ it ], { apart: to.type === 'ArrayPattern' && to.elements.at(-1)?.type !== 'RestElement' });
           const entered = enterScope(node._scope);
           targets.push({ kind: 'loop', labels, cont: update, end, it, wait });
           bind(v);
