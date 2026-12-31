@@ -4096,6 +4096,8 @@ const sameNames = (x, y) => x.size === y.size && x.mixed === y.mixed && x.may.si
 // kept with the fields that can be missing, for a kind whose objects have their names in different orders
 const ORDER = '\0order';
 
+// where a function goes back to its caller before its end
+const LATER = new Set([ 'await', 'yield', 'yieldstar', 'genstart' ]);
 // finds fields and variables that can be read before they are set
 const checkInit = a => {
   const found = new Set();
@@ -4124,19 +4126,69 @@ const checkInit = a => {
     return run.after;
   };
   const absent = (cls, k) => found.add(cls.key + '.' + k);
+  const gives = new Set(), other = new Set(); // functions that give back the object they were called on, that can give something else
   const escape = (cls, set) => { for (const [ k, f ] of cls.fields) if (f.exists && set !== all && !set.has(k)) absent(cls, k); };
 
+  // the version of a function that runs, null when none did. general: it is one of several unknown ones
+  const version = (f, thisv, args, lits, c, x, general = false) => {
+    const t = general ? a.cloneFor(f, ANY, 0, null, true) : a.cloneFor(f, thisv, args.length, lits, false, args, a.noted(c, x));
+    return t.reach[0] ? t : null;
+  };
+  // the functions behind a name that is read or set, and whether their general version runs. null with them when there can be none.
+  // false: not known. there: whether it has a field of its own yet
+  const accessors = (p, key, get, there = true, out = new Map(), seen = new Set()) => {
+    if (seen.has(p)) return out;
+    if (p.realm) return out.set(null);
+    seen.add(p);
+    const f = p.fields.get(key), list = a.protosOf(p), late = p.anyAccess && a.wild(p, key);
+    for (const g of [ f?.exists && f.accessor && f, late && p.anyAccess ]) if (g) {
+      const v = (get ? g.getter : g.setter).av;
+      if (v.f & O || v.o.some(y => y.kind !== 'func')) return false;
+      const any = a.callsAny(v);
+      for (const y of v.o) out.set(y, any && !isTyped(y));
+      if (v.f || !v.o.length) out.set(null);
+    }
+    if (late || f?.exists && !f.accessor) out.set(null);
+    if (f?.exists && !f.absent && !(f.accessor ? f.maybe : !there)) return out;
+    if (list === null) return false;
+    if (!list.length) out.set(null);
+    return list.every(q => accessors(q, key, get, true, out, seen)) && out;
+  };
+
+  // a version for objects of several kinds does for each of them
+  const runsOn = (t, cls) => t.custom === cls || t.generic;
   // closures with the object can read it any time
   const construct = (list, cls, before) => {
-    if (list.some(t => t.custom !== cls && (t.fn.usesThis || t.fn.kind === 'derived') || (t.fn.kind === 'derived' ? t.fn.thisBinding.captured || t.fn.thisBinding.inTry : t.fn.thisBinding))) { escape(cls, before); return before; }
-    return list.map(t => t.custom === cls ? analyze(t, cls, before) : before).reduce(meet);
+    if (list.some(t => !t || !runsOn(t, cls) && (t.fn.usesThis || t.fn.kind === 'derived') || (t.fn.kind === 'derived' ? t.fn.thisBinding.captured || t.fn.thisBinding.inTry : t.fn.thisBinding))) { escape(cls, before); return before; }
+    return list.map(t => runsOn(t, cls) ? analyze(t, cls, before) : before).reduce(meet);
   };
 
   const body = (c, cls, before) => {
     const ssa = c.ssa, out = new Array(ssa.blocks.length).fill(undefined);
-    let after = all;
-    const isThis = new Set(), caught = new Set(ssa.instrs.filter(x => x.op === 'trypush').map(x => x.b.succs[1]));
-    for (const x of ssa.instrs) if (x.op === 'this' || x.op === 'super' || x.op === 'superspread' || (x.op === 'refine' || x.op === 'tdz') && isThis.has(x.a[0])) isThis.add(x);
+    let after = c.fn.async ? before : all; // what throws in one doesn't get to the caller
+    const isThis = new Set(), caught = new Set(ssa.instrs.filter(x => x.op === 'trypush').map(x => x.b.succs[1])), key = c.id + ':' + cls.id;
+    // what can be the object, and what is it for sure
+    const gave = new Set(), unsure = new Set(), sure = new Set();
+    const find = () => {
+      sure.clear();
+      for (const x of ssa.instrs) {
+        const same = (x.op === 'refine' || x.op === 'tdz') && x.a[0];
+        if (x.op !== 'this' && x.op !== 'super' && x.op !== 'superspread' && !gave.has(x) && !isThis.has(same)) continue;
+        isThis.add(x);
+        if (!unsure.has(x) && (!same || sure.has(same))) sure.add(x);
+      }
+    };
+    find();
+    let more = false;
+    const note = (set, x) => { if (set.has(x)) return; set.add(x); if (gave.has(x)) { find(); more = true; } };
+    const run = (t, x, s) => {
+      const r = analyze(t, cls, bare(s)), k = t.id + ':' + cls.id;
+      if (gives.has(k)) note(gave, x);
+      if (!gives.has(k) || other.has(k)) note(unsure, x);
+      return r;
+    };
+    const certain = x => x.a.every(y => !isThis.has(y) || sure.has(y));
+    const says = set => { if (!set.has(key)) { set.add(key); if (runs.has(key)) runs.get(key).again = true; } };
     for (let changed = true, first = true; changed; first = false) {
       changed = false;
       for (const b of ssa.blocks) {
@@ -4152,33 +4204,53 @@ const checkInit = a => {
         for (const p of b.phis) if (p.a.some(x => isThis.has(x))) escape(cls, s);
         for (const x of b.ins) {
           const uses = x.a.some(y => isThis.has(y));
+          if (LATER.has(x.op)) after = meet(after, s);
           if (x.op === 'super' || x.op === 'superspread') {
             const parent = c.vals[x.a[0].id], made = c.vals[x.id], list = x.op === 'superspread' ? c.vals[x.a[2].id] : null;
-            if (parent.f || made.f || made.o.length !== 1 || made.o[0] !== cls || !parent.o.every(f => f.kind === 'func' && f.fn.constructs) || list && !list.o.every(isTyped)) { escape(cls, s); continue; }
+            if (parent.f || made.f && !c.generic || !made.o.includes(cls) || made.o.length > 1 && !c.generic || !parent.o.every(f => f.kind === 'func' && f.fn.constructs) || list && !list.o.every(isTyped)) { escape(cls, s); continue; }
             const args = list ? a.manyArgs(parent, list.o.reduce((r, y) => join(r, a.read(y.elem)), UNDEF)) : x.a.slice(2).map(y => c.vals[y.id]);
-            s = construct(parent.o.map(f => a.cloneFor(f, made, args.length, null, false, args, a.noted(c, x))), cls, s);
+            s = construct(parent.o.map(f => version(f, made, args, null, c, x)), cls, s);
             continue;
           }
-          if (x.op === 'ret') { after = meet(after, s); if (uses) continue; }
+          if (x.op === 'ret') {
+            after = meet(after, s);
+            if (!sure.has(x.a[0])) says(other);
+            if (uses) { says(gives); continue; }
+          }
           if (!uses) continue;
           switch (x.op) {
             case 'refine': case 'tdz': case 'typeof': case 'instanceof': case 'br': case 'un': continue;
             case 'rt': if (x.x.name === 'ctorret') continue; break;
             case 'bin': if (x.x.length > 1 && x.x[1] === '=') continue; break;
-            case 'getprop': if (s !== all && !s.has(x.x)) absent(cls, x.x); continue;
-            case 'setprop':
-              if (isThis.has(x.a[1])) escape(cls, s);
-              if (isThis.has(x.a[0])) s = put(s, x.x);
+            case 'getprop': case 'setprop': {
+              const get = x.op === 'getprop', args = get ? [] : [ c.vals[x.a[1].id] ];
+              if (get) { if (s !== all && !s.has(x.x)) absent(cls, x.x); } else if (isThis.has(x.a[1])) escape(cls, s);
+              if (!isThis.has(x.a[0])) continue;
+              // an accessor runs with the object as it is
+              const there = s === all || s.has(x.x), list = accessors(cls, x.x, get, there);
+              let r = undefined;
+              if (!list) escape(cls, s); else if (list.size > 1 || !list.has(null)) for (const [ f, any ] of list) {
+                const t = f && version(f, objOf(cls, cls.single), args, undefined, c, x, cls.loose || any);
+                if (f && !there) absent(cls, x.x);
+                if (f && !t) escape(cls, s);
+                const q = t ? run(t, x, s) : bare(s);
+                if (!t) note(unsure, x);
+                r = r === undefined ? q : meet(r, q);
+              }
+              if (!sure.has(x.a[0])) continue;
+              if (r !== undefined && r !== all) s = putAll(s, r);
+              if (!get) s = put(s, x.x);
               continue;
+            }
             // declared fields
             case 'defprop':
               if (isThis.has(x.a[1])) escape(cls, s);
-              if (isThis.has(x.a[0])) s = put(s, x.x);
+              if (sure.has(x.a[0])) s = put(s, x.x);
               continue;
             case 'callm': case 'call': {
               const { defines } = c.nodes[x.id] ?? EMPTY;
               if (defines && !c.nodes[x.id].general && isThis.has(x.a[1])) {
-                for (const k of defines) s = put(s, k);
+                if (sure.has(x.a[1])) for (const k of defines) s = put(s, k);
                 continue;
               }
               const from = x.op === 'callm' ? 0 : 1;
@@ -4186,6 +4258,7 @@ const checkInit = a => {
               const args = x.a.slice(from + 1).map(y => c.vals[y.id]);
               const passed = x.a.slice(from + 1).map(y => isThis.has(y)), literal = x.a.slice(from + 1).map(litOf);
               const add = (f, thisv, own, args, passed, lits) => {
+                const any = a.callsAny(f);
                 for (const t of f.o) {
                   if (t.kind === 'native') {
                     if (t.native === 'Function.prototype.call') add(thisv, args[0] ?? UNDEF, passed[0], args.slice(1), passed.slice(1), lits.slice(1));
@@ -4200,7 +4273,7 @@ const checkInit = a => {
                   if (passed.includes(true)) ok = false;
                   if (own) {
                     if (thisv.o.length !== 1 || thisv.f || t.fn.thisBinding) ok = false;
-                      else targets.push(a.cloneFor(t, thisv, args.length, lits, false, args, a.noted(c, x)));
+                      else targets.push(version(t, thisv, args, lits, c, x, any && !isTyped(t)));
                   }
                 }
               };
@@ -4209,13 +4282,13 @@ const checkInit = a => {
                 if (isThis.has(x.a[0]) && s !== all && !s.has(x.x.key) && a.field(cls, x.x.key).exists) absent(cls, x.x.key);
                 for (const [ recv, f ] of a.methods(c, o, x.x.key)) add(f, recv, isThis.has(x.a[0]), args, passed, literal);
               } else add(o, c.vals[x.a[1].id], isThis.has(x.a[1]), args, passed, literal);
-              if (!ok || isThis.has(x.a[0]) && x.op === 'call') { escape(cls, s); continue; }
+              if (!ok || targets.includes(null) || isThis.has(x.a[0]) && x.op === 'call') { escape(cls, s); continue; }
               let r = undefined;
               for (const t of targets) {
-                const q = analyze(t, cls, bare(s));
+                const q = run(t, x, s);
                 r = r === undefined ? q : meet(r, q);
               }
-              if (targets.length && r !== undefined && r !== all) s = putAll(s, r);
+              if (targets.length && r !== undefined && r !== all && certain(x)) s = putAll(s, r);
               continue;
             }
           }
@@ -4224,6 +4297,7 @@ const checkInit = a => {
         const old = out[b.id];
         if (old === undefined || !same(old, s)) { out[b.id] = s; changed = true; }
       }
+      if (more) { changed = true; more = false; }
       if (first && !changed) break;
     }
     return after;
@@ -4235,19 +4309,22 @@ const checkInit = a => {
     const names = set.mixed ? null : shown(c, set), had = orders.get(c);
     orders.set(c, had === undefined || had !== null && had.join('\0') === names?.join('\0') ? names : null);
   };
-  for (const c of a.clones.values()) for (const x of c.ssa.makes ??= c.ssa.instrs.filter(x => x.op === 'new' || x.op === 'object')) {
+  for (const c of a.clones.values()) for (const x of c.ssa.makes ??= c.ssa.instrs.filter(x => x.op === 'new' || x.op === 'newspread' || x.op === 'object')) {
     if (!c.reach[x.b.id]) continue;
     a.at = c;
-    if (x.op === 'new') {
-      for (const f of c.vals[x.a[0].id].o) {
+    if (x.op !== 'object') {
+      const list = x.op === 'newspread' ? c.vals[x.a[1].id] : null;
+      if (list && isBot(list)) continue;
+      const args = list ? a.manyArgs(c.vals[x.a[0].id], list.o.reduce((r, y) => join(r, a.read(y.elem)), UNDEF)) : x.a.slice(1).map(y => c.vals[y.id]);
+      const of = c.vals[x.a[0].id], many = of.f & O || of.o.filter(f => !isTyped(f)).length > 1;
+      for (const f of of.o) {
         if (f.kind !== 'func' || !f.fn.constructs) continue;
         const cls = a.constructed(f, c, x);
         if (cls.leaked) continue;
-        const t = a.cloneFor(f, objOf(cls), x.a.length - 1, x.a.slice(1).map(litOf), false, x.a.slice(1).map(y => c.vals[y.id]), a.noted(c, x));
-        const after = construct([ t ], cls, new Names());
+        const after = construct([ version(f, objOf(cls), args, list ? null : x.a.slice(1).map(litOf), c, x, (many || list) && !isTyped(f)) ], cls, new Names());
         if (after !== all) { escape(cls, after); ordered(cls, after); }
       }
-    } else if (x.op === 'object') {
+    } else {
       const cls = a.siteCls('object', x.x.node, a.realm.ObjectPrototype), keys = new Names(x.x.keys);
       if (cls.leaked) continue;
       if (x.uses.some(u => u.op === 'rt' && u.x.name === 'objspread' && u.a[0] === x)) { spreads.push([ c, x, cls ]); continue; }
