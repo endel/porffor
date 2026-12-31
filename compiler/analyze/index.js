@@ -60,7 +60,7 @@ export class Field extends Slot {
     this.e = true;
     this.accessor = false;
     this.getter = this.setter = null;
-    this.given = false; // an object got the accessor later, others can have a value
+    this.maybe = false; // the accessor may not be there: not yet, no more, or not in all objects
     this.runtime = this.ro = this.redefined = this.fixed = this.stored = this.late = false;
     this.def = undefined;
     slots?.push(this);
@@ -1013,8 +1013,8 @@ export class Analysis {
   }
   maybeGone(f) {
     const { deleted } = f.cls;
-    if (!deleted || f.absent || !deleted.has(null) && !deleted.has(f.name)) return;
-    f.absent = true;
+    if (!deleted || f.absent && f.maybe || !deleted.has(null) && !deleted.has(f.name)) return;
+    f.absent = f.maybe = true;
     for (const r of f.readers) this.push(r);
   }
   defines(name) {
@@ -1462,6 +1462,7 @@ export class Analysis {
   writeField(f, av, defined = false) {
     if (this.frozen) return;
     if (this.now) f.runtime = true;
+    if (f.accessor && !f.maybe) { f.maybe = true; for (const r of f.readers) this.push(r); } // the value takes its place
     if (!f.exists) {
       this.there(f);
       if (f.cls.enumerated) for (const n of f.cls.enumerated) this.push(n);
@@ -2471,7 +2472,7 @@ export class Analysis {
     if (this.nameless(p, null, f)) return true;
     if (!known(p) || !p.single || p.extra || p.anyAccess || p.protoSlot) return false;
     if (!f.exists) return true;
-    if (f.absent) return false;
+    if (f.absent || f.accessor && f.maybe) return false;
     return f.accessor ? isBot(r) && [ f.getter, f.setter ].every(s => !s || (x => isBot(x) || V.isStatic(x))(this.read(s))) : isBot(r) || V.isStatic(r);
   }
   find(o, p, key, c, i, recv) {
@@ -2528,7 +2529,7 @@ export class Analysis {
         if (!c) r = ANY;
           else r = join(r, isBot(g) ? UNDEF : recv.loose && (known(recv) || recv.realm) || o !== recv && o.loose ? this.callBack(g, objOf(recv, recv.single), []) : this.invoke(c, i, g, objOf(recv, recv.single), []));
       }
-      if (!f.absent) return join(r, late);
+      if (!f.absent && !(f.accessor && f.maybe)) return join(r, late);
     } else if (!p.realm) r = this.wild(p, key) ? this.read(p.extra) : BOT;
     r = join(r, late);
     const list = this.protosOf(p);
@@ -2628,18 +2629,18 @@ export class Analysis {
       this.read(own);
       if (own.accessor) {
         this.callSetter(c, i, own, x, v);
-        if (own.given) this.writeField(own, v); // not all of the class need have it
-        continue;
+        if (!own.maybe) continue;
       }
       this.lateSetter(x, key, x, v);
       if (x.loose) this.throws('TypeError');
       if (own.ro) { this.readOnly(x); if (x.realm && !own.redefined) continue; } // it can be written before that
-      if (!own.exists || own.absent || own.put) {
-        const set = this.setterFor(x, key);
-        if (set === null) { this.loosen(x); this.escape(v, key); continue; }
-        if (set) {
-          this.callSetter(c, i, set, x, v);
-          if (!own.exists && !set.maybe) continue;
+      if (!own.exists || own.absent || own.put || own.accessor) {
+        const sets = [], open = this.settersFor(x, key, sets);
+        if (open === null) { this.loosen(x); this.escape(v, key); continue; }
+        for (const f of sets) this.callSetter(c, i, f, x, v);
+        if (sets.length > 1 && isTyped(x)) this.expose(x);
+        if (sets.length) {
+          if (!own.exists && !open) continue;
           // some instances have it from before there was a setter, or it isn't the setter's name
           this.lacks(own);
           if (isTyped(x)) this.expose(x);
@@ -2692,29 +2693,32 @@ export class Analysis {
     const f = this.read(p.anyAccess.setter);
     if (!isBot(f)) this.callBack(f, objOf(x, x.single), [ v ]);
   }
-  // false for none, null when unknown. of: what is stored into
-  setterFor(x, key, seen = new Set(), of = x) {
+  // whether what is stored can end up in the object itself, null when unknown. sets: the accessors that can take it, of: what is stored into
+  settersFor(x, key, sets, seen = new Set(), of = x) {
     // a class can stand for several objects of one chain
     if (seen.has(x)) return false;
     seen.add(x);
     const list = this.protosOf(x);
     if (list === null) return null;
-    let any = false;
+    let open = !list.length || !!x.protoSlot && (x.protoSlot.av.f & N) !== 0;
     const before = this.fixedSeen;
     for (const p of list) {
-      const f = this.field(p, key);
+      const f = this.field(p, key), any = p.anyAccess && this.wild(p, key), n = sets.length;
       this.read(f);
       if (p.loose && !p.realm && !known(p) && (p.anyAccess || this.mayAccess(key))) return null;
       if (f.ro) this.fixedSeen++;
-      const r = f.accessor ? f : p.anyAccess && this.wild(p, key) ? p.anyAccess : f.exists && !f.absent ? false : this.setterFor(p, key, seen, of);
-      if (r === null) return null;
-      if (!r) continue;
-      any = r;
+      if (f.accessor) sets.push(f);
+      if (any) sets.push(p.anyAccess);
+      if (f.accessor ? f.maybe : !f.exists || f.absent) {
+        const up = this.settersFor(p, key, sets, seen, of);
+        if (up === null) return null;
+        open ||= up || f.exists && !(f.accessor && isBot(this.read(f))); // where there's a value
+      } else if (!f.accessor) open = true;
       // as when it is read
-      if (p.loose && !p.realm && !of.realm && !this.stays(p, f, this.read(f))) this.expose(of);
+      if (sets.length > n && p.loose && !p.realm && !of.realm && !this.stays(p, f, this.read(f))) this.expose(of);
     }
     if (this.fixedSeen !== before) this.readOnly(x);
-    return any;
+    return open;
   }
   // unknown objects can have an accessor of this name, null for any, or get another prototype
   mayAccess(key) {
@@ -2986,7 +2990,7 @@ export class Analysis {
     this.expose(x);
     if (x.lends) this.accessOn(null);
     if (!x.anyAccess) {
-      x.anyAccess = { getter: new Slot(x.name + '[get ?]'), setter: new Slot(x.name + '[set ?]'), maybe: true };
+      x.anyAccess = { getter: new Slot(x.name + '[get ?]'), setter: new Slot(x.name + '[set ?]') };
       for (const l of [ x.askers, x.enumerated ]) for (const n of l ?? EMPTY) this.push(n);
       for (const f of x.fields.values()) for (const n of f.readers) this.push(n);
       for (const s of [ x.anyAccess.getter, x.anyAccess.setter ]) { s.loose = s.keep = s.deep = true; s.leaked = x.leaked; }

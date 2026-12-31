@@ -249,7 +249,7 @@ const OTHERS = {
     const to = args[0];
     if (!to || to.f || !to.o.length) return null;
     // setters run
-    const sets = x => { a.asking(x); for (let p = x; p && !p.realm; p = p.proto) if (p.accessors || p.protoSlot) return true; return false; };
+    const sets = x => { for (let p = x; p && !p.realm; p = p.proto) { a.asking(p); if (p.accessors || p.protoSlot) return true; } return false; };
     const own = withFlags(to, 0, to.o.filter(x => x.realm || sets(x))), rest = withFlags(to, 0, to.o.filter(x => !own.o.includes(x)));
     for (const x of own.o) if (!x.realm) a.expose(x);
     for (const from of args.slice(1)) {
@@ -432,14 +432,14 @@ const OTHERS = {
       if (!f.exists && x.kind === 'func' && (key === 'name' || key === 'length')) f.late = true;
       if (!f.exists) f.e = has('enumerable') && V.mayTrue(at('enumerable'));
       if (live) {
+        if (!f.accessor) f.maybe = true; // stores can have come before
         a.accessor(f);
-        if (!x.single) f.given = true;
         if (!f.exists) { a.there(f); for (const n of f.readers) a.push(n); }
         for (const [ name, s ] of [ [ 'get', f.getter ], [ 'set', f.setter ] ]) if (has(name)) a.write(s, withFlags(at(name), 0));
       } else {
         fixed();
         // without a value it can be one stored under a name only known at runtime
-        a.writeField(f, x.kind === 'array' && !has('value') ? join(v, a.read(x.extra)) : v, x.kind === 'object');
+        a.writeField(f, x.kind === 'array' && !has('value') ? join(v, a.read(x.extra)) : v, x.kind === 'object' && !x.late);
       }
       a.expose(x);
     }
