@@ -96,7 +96,7 @@ export class Cls {
     // all are set here so objects have one shape
     this.linked = this.symbols = this.listed = this.named = this.anything = this.symbolRead = this.anyKey = this.anySymbol = this.resized = this.rewritten = this.stored = this.printed = this.opened = this.ctor = this.retired = this.match = this.asked = this.accessors = this.whole = this.strung = this.late = this.moved = this.going = false;
     this.key = this.why = this.up = this.askers = this.cid = this.header = this.taken = this.size = this.keys = this.enumerated = this.digits = this.unnamed = this.deleted = undefined;
-    this.fieldsOf = this.instsSeen = this.instNames = this.numbered = this.anyAccess = this.altered = this.added = this.lent = this.held = this.kept = this.over = this.takes = undefined;
+    this.fieldsOf = this.instsSeen = this.instNames = this.numbered = this.anyAccess = this.altered = this.added = this.lent = this.held = this.kept = this.over = this.within = this.takes = undefined;
     this.how = this.callers = this.callable = this.bound = this.calling = this.settles = this.source = this.flags = this.type = this.ctx = this.site = this.by = this.crowd = this.gives = this.body = this.pairsAt = this.more = this.maker = this.value = undefined;
   }
 }
@@ -2609,7 +2609,7 @@ export class Analysis {
       if (x.kind === 'array' && key === 'length' && (v.f & ~(NUM | NZ) || v.o.length)) this.loosen(x);
       if (x.kind === 'array' && key === 'length') {
         this.stretch(x, v);
-        x.resized = true; this.write(x.elem, UNDEF); this.escape(v); continue; }
+        this.resizes(x); this.write(x.elem, UNDEF); this.escape(v); continue; }
       if (key === '__proto__') this.loosen(x);
       if (x.loose && !x.realm && !known(x)) {
         const f = this.field(x, key);
@@ -2849,6 +2849,12 @@ export class Analysis {
   }
   // objects of several classes are read under any name, which gives all their methods: what such an object can hold is
   // better given away early than followed everywhere
+  // storing where a compile-time list had an element can leave a gap once it was shorter in between
+  resizes(x) {
+    if (x.resized) return;
+    x.resized = true;
+    for (const n of x.within ?? EMPTY) this.push(n);
+  }
   mingles() { if (!this.mingled && this.now) this.unmingled.add(this.now); return this.mingled; }
   // whether every object has an accessor beside __proto__, with which only objects come back as they were stored
   sharedAccess() {
@@ -3088,7 +3094,7 @@ export class Analysis {
         if (k.f & ~(I | NZ) || k.lo < 0 || k.hi >= 2 ** 32 - 1) this.write(x.extra, v);
         if (!(k.f & NUM)) continue;
         this.write(x.elem, v);
-        if (i.x !== 'sure' && (!x.single || x.resized || !(k.hi < x.single.elems.length))) this.write(x.elem, UNDEF);
+        if (i.x !== 'sure') { if (!x.single || x.resized || !(k.hi < x.single.elems.length)) this.write(x.elem, UNDEF); else if (this.now) (x.within ??= new Set()).add(this.now); }
         x.stored = true;
         continue;
       }

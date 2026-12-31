@@ -280,6 +280,7 @@ const moved = (a, name, thisv) => {
   if (name.startsWith('Array.prototype.') && MUTATING.has(name.slice(16))) for (const x of thisv.o) if (x.kind === 'array') {
     a.mix(x);
     if (!name.endsWith('.push') && !a.frozen) x.rewritten = true;
+    if (/\.(pop|shift|splice)$/.test(name) && !a.frozen) a.resizes(x);
   }
 };
 // accessors and unknown names that come this way
