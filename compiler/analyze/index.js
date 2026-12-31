@@ -2189,6 +2189,9 @@ export class Analysis {
           r = all.reduce((x, y) => join(x, y), r);
           list = list.filter(x => !rest.includes(x));
         }
+        // general code calls them all in one go, so they are followed together. call and apply run what they are asked on
+        const [ first, ...more ] = list.filter(([ v ]) => v.o.length && !isTyped(v.o[0]));
+        if (more.length) list = [ ...list.filter(x => x !== first && !more.includes(x)), more.reduce((x, y) => [ join(x[0], y[0]), join(x[1], y[1]) ], first) ];
         for (const [ recv, f ] of list) r = join(r, this.invoke(c, i, f, recv, args, i.a.slice(1).map(litOf)));
         // which of the language's functions it can be is not told apart at runtime
         if (!this.frozen && this.node(c, i).named && this.node(c, i).others) this.callUnknown(args);
