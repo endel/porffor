@@ -1723,11 +1723,12 @@ static u64 porf_heap_committed = 0;
 // from 1MB, doubles while collections come fast and halves once they slow (porf_gc_cycle)
 static u32 porf_gc_nursery_bytes = 1048576u;
 
-static const u16 porf_gc_cls_size[PORF_GC_NCLASSES] = { ${classes.join(', ')} };
+// without a size, so every unit has them and an allocation of a fixed size knows its class (splitRuntime)
+static const u16 porf_gc_cls_size[] = { ${classes.join(', ')} };
 static const u8 porf_gc_cls_pages[PORF_GC_NCLASSES] = { ${chunkPages.join(', ')} };
 static const u16 porf_gc_cls_slots[PORF_GC_NCLASSES] = { ${classes.map((c, i) => Math.floor(chunkPages[i] * 8192 / c)).join(', ')} };
 static const u16 porf_gc_cls_end_gran[PORF_GC_NCLASSES] = { ${classes.map((c, i) => Math.floor(chunkPages[i] * 8192 / c) * (c >> 4)).join(', ')} };
-static const u8 porf_gc_cls_lut[1025] = { ${lut.join(',')} };
+static const u8 porf_gc_cls_lut[] = { ${lut.join(',')} };
 // slot start bits of each 64-granule word in a chunk, per class with stride <= 64
 static const u64 porf_gc_word_masks[] = { ${wordMasks.join(', ')} };
 static const u16 porf_gc_word_mask_at[PORF_GC_NCLASSES] = { ${wordMaskAt.join(', ')} };
@@ -1779,8 +1780,15 @@ static u32 porf_gc_free_page_count = 0;
 #define porf_gc_bit_set(plane, g) (porf_gc_meta[porf_gc_widx(g) + (plane)] |= 1ull << ((g) & 63u))
 #define porf_gc_bit_clear(plane, g) (porf_gc_meta[porf_gc_widx(g) + (plane)] &= ~(1ull << ((g) & 63u)))
 
-struct porf_gc_window { u32 cur, end, lo; };
+// An integer stored and read again through the same register costs an Apple CPU nothing, through another one 7 cycles, and
+// so does one read as half of a pair: hence cur and end lie apart, and PORF_GC_ONE_REG keeps a window's address in a register
+struct porf_gc_window { u32 cur, lo, end; };
 static struct porf_gc_window porf_gc_active[PORF_GC_NCLASSES];
+#if defined(__aarch64__) && !defined(__TINYC__)
+#define PORF_GC_ONE_REG(w) __asm__("" : "+r"(w))
+#else
+#define PORF_GC_ONE_REG(w) ((void)0)
+#endif
 static u32 porf_gc_partial[PORF_GC_NCLASSES];
 
 static u64 porf_gc_last_live_bytes = 0;
@@ -2296,6 +2304,7 @@ static int porf_gc_refill_window(i32 ci) {
 ${st}u32 porf_alloc_slow(u32 bytes, u32 typeId);
 ${sti}u32 porf_alloc_window(u32 ci, u32 typeId) {
   struct porf_gc_window* w = &porf_gc_active[ci];
+  PORF_GC_ONE_REG(w);
   const u32 cur = w->cur;
   if (cur < w->end) {
     w->cur = cur + porf_gc_cls_size[ci];
