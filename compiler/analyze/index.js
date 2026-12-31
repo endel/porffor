@@ -2529,7 +2529,7 @@ export class Analysis {
     } else if (!p.realm) r = this.wild(p, key) ? this.read(p.extra) : BOT;
     r = join(r, late);
     const list = this.protosOf(p);
-    if (list === null) { this.unknown(); return this.anything(key); }
+    if (list === null) { this.unknown(); return join(r, this.anything(key)); }
     if (p.protoSlot && !list.length) return p.protoSlot.av.f & N ? join(r, UNDEF) : r;
     let up = list.length ? BOT : UNDEF;
     for (const q of list) up = join(up, this.find(o, q, key, c, i, recv));
@@ -2864,10 +2864,11 @@ export class Analysis {
   }
   // own: it surely has it itself
   anyProp(x, k, own = false) {
-    let r = own ? BOT : UNDEF;
+    // what is unknown can be anything but what is still known, so that has to be there beside it
+    let r = own ? BOT : UNDEF, lost = false;
     const numbered = k !== null && (k.f & S) !== 0 && V.numberedKey(k);
     const seen = new Set(), visit = p => {
-      if (seen.has(p) || r.f & O) return;
+      if (seen.has(p)) return;
       seen.add(p);
       if (this.now) (p.enumerated ??= new Set()).add(this.now);
       if (p.realm) {
@@ -2882,7 +2883,7 @@ export class Analysis {
         // what this one got that way, functions of the language stand for each other
         if (p.anyName || p.kind === 'native' || p === x) r = join(r, this.wildAt(null));
         if (!numbered && !this.wildOn.has(p)) this.seeWild(p);
-      } else if (p.loose && !known(p)) { r = this.anything(); return; }
+      } else if (p.loose && !known(p)) { r = join(r, this.anything()); lost = true; return; }
       if (p.kind === 'array') r = join(r, join(join(this.read(p.elem), this.read(p.extra)), numbered ? BOT : this.read(this.lengths)));
         else if (p.extra) r = join(r, this.read(p.extra));
       if (p.kind === 'func' && !numbered) r = join(r, join(STRING, LENGTH));
@@ -2898,10 +2899,10 @@ export class Analysis {
         }
       }
       const list = own ? EMPTY : this.protosOf(p);
-      if (list === null) r = ANY; else for (const q of list) visit(q);
+      if (list === null) { r = join(r, ANY); lost = true; } else for (const q of list) visit(q);
     };
     visit(x);
-    if (r === ANY) this.unknown();
+    if (lost) this.unknown();
     return r;
   }
   // what accessors under names only known at runtime give, those p has when x is asked
@@ -3338,7 +3339,7 @@ export class Analysis {
         }
         for (const h of home.o) {
           const list = this.protosOf(h);
-          if (list === null || h.leaked && !h.fn?.cls && !h.late) { this.escape(self); this.unknown(); return ANY; }
+          if (list === null || h.leaked && !h.fn?.cls && !h.late) { this.escape(self); this.unknown(); r = join(r, ANY); continue; }
           for (const p of list) { this.asking(p); if (p.leaked && !p.realm && !this.field(p, String(s.v)).method) this.escape(self); for (const x of self.o) r = join(r, this.find(p, p, String(s.v), c, i, x)); }
         }
         return r;
