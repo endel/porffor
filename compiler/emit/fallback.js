@@ -216,8 +216,8 @@ export default (Body, Emitter) => {
         case 'toprim': return plain(this.av(i.a[0]));
         case 'un': return i.x === '!' || plain(this.av(i.a[0]));
         case 'bin': return /^[!=]==$/.test(i.x) || i.a.every(x => plain(this.av(x)));
-        case 'getprop': return kept(i.a[0]) && !this.accessible(this.av(i.a[0]), i.x);
-        case 'setprop': return i.x !== 'length' && kept(i.a[0]) && !this.accessible(this.av(i.a[0]), i.x);
+        case 'getprop': return kept(i.a[0]) && !this.runs(this.av(i.a[0]), i.x);
+        case 'setprop': return i.x !== 'length' && kept(i.a[0]) && !this.runs(this.av(i.a[0]), i.x);
         case 'getelem': case 'setelem': return isNumber(this.av(i.a[1])) && (arraysOnly(this.av(i.a[0])) || buffers(this.av(i.a[0])) !== null && (i.op === 'getelem' || plain(this.av(i.a[2]))));
       }
       return false;

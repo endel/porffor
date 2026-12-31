@@ -866,8 +866,8 @@ export class Body {
         case 'global': return this.isConst(i) && this.a.realm.globals.has(i.x.name ?? i.x);
         case 'un': return i.x === '!' || primitive(this.av(i.a[0]));
         case 'bin': return /^[!=]==$/.test(i.x) || i.a.every(x => primitive(this.av(x)));
-        case 'getprop': if (i.x === 'length' && buffers(this.av(i.a[0]))) return true; return typed(this.av(i.a[0])) && !this.accessible(this.av(i.a[0]), i.x);
-        case 'setprop': return typed(this.av(i.a[0])) && !this.accessible(this.av(i.a[0]), i.x) && !this.arrays(this.av(i.a[0])).length;
+        case 'getprop': if (i.x === 'length' && buffers(this.av(i.a[0]))) return true; return typed(this.av(i.a[0])) && !this.runs(this.av(i.a[0]), i.x);
+        case 'setprop': return typed(this.av(i.a[0])) && !this.runs(this.av(i.a[0]), i.x) && !this.arrays(this.av(i.a[0])).length;
         case 'getelem': case 'setelem': { if (set && hopes(i, set)) return true; const v = this.av(i.a[0]); if (buffers(v)) return !((k => k.f & ~(NUM | NZ | U) || k.o.length)(this.av(i.a[1]))) && (i.op === 'getelem' || primitive(this.av(i.a[2]))); return !(v.f & S) && typed(v) && v.o.every(x => x.kind === 'array' && (isBot(x.extra.av) || (k => !(k.f & ~(NUM | NZ)) && !k.o.length)(this.av(i.a[1])))) && simple(this.av(i.a[1])); }
         case 'callm': {
           const o = this.av(i.a[0]);
@@ -1306,6 +1306,8 @@ export class Body {
     return null;
   }
   accessible(av, key) { return typeof key === 'string' && av.o.some(x => isTyped(x) && this.accessor(x, key)); }
+  // whether a getter or setter is run, also one the program gave strings or numbers
+  runs(av, key) { return this.accessible(av, key) || !(key === 'length' && !(av.f & ~(S | NIL))) && this.a.primitiveProto(av.f).some(p => (this.a.lookup(p, key).f & O) !== 0); }
   // classes extending RegExp, which its accessors refuse
   legacy(av) { return av.o.some(x => { while (x && !x.realm) x = x.proto; return x?.single?.native === 'RegExp'; }); }
   found(i, v, classes, o, done) {
