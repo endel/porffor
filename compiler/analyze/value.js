@@ -96,6 +96,9 @@ export const symbolName = s => {
 export const isSymbolName = key => typeof key === 'string' && key[0] === '\0' && key[1] === '@' && namedSymbols.has(key);
 export const nameOf = key => !isSymbolName(key) ? key : symbolOf(key).description ? `[${symbolOf(key).description}]` : '';
 export const symbolOf = key => namedSymbols.get(key);
+// how many elements such a list always has: as many as every one was made with, unless something shortens one
+const leastOf = x => x.resized ? 0 : x.single ? x.single.elems.length : x.least;
+export const inside = (x, k) => x.kind === 'array' && isTyped(x) && !(k.f & ~(I | NZ)) && !k.o.length && k.lo >= 0 && k.hi < leastOf(x);
 export const isTyped = c => !c.loose && !c.realm && c.kind !== 'native' && c.kind !== 'host' && c.kind !== 'error';
 const unseen = c => !c.leaked && !c.realm;
 const apart = o => o.every(unseen) ? o : o.filter(unseen);

@@ -2,7 +2,7 @@
 import { known, litOf, NoClone, WRAPPED, SOME } from '../analyze/index.js';
 import { HObj, HOLE } from '../analyze/interp.js';
 import { bindsFirst } from './ops.js';
-import { ELEMENTS, C_TYPES, buffers, AV, ANY, BOT, U, N, T, F, S, I, NAN, NZ, ARGS, O, BIG, SYM, TDZ, BOOL, BOOLEAN, NUM, NIL, UNDEF, STRING, OBJECT, join, constAV, constOf, isBot, isTyped, isPrivate, isSymbolName, symbolName, toNumber, withFlags, objOf, LENGTH, NUMBER, isStatic, mayTrue, mayFalse } from '../analyze/value.js';
+import { ELEMENTS, C_TYPES, buffers, AV, ANY, BOT, U, N, T, F, S, I, NAN, NZ, ARGS, O, BIG, SYM, TDZ, BOOL, BOOLEAN, NUM, NIL, UNDEF, STRING, OBJECT, join, constAV, constOf, isBot, isTyped, inside, isPrivate, isSymbolName, symbolName, toNumber, withFlags, objOf, LENGTH, NUMBER, isStatic, mayTrue, mayFalse } from '../analyze/value.js';
 import { valueRep, slotRep, SIZE, CTYPE } from './layout.js';
 import specialize, { intish } from '../analyze/specialize.js';
 import { TYPES } from '../types.js';
@@ -1712,7 +1712,7 @@ export class Body {
     const at = this.place(this.index(k));
     const load = { av: e, rep, code: `M(G${g.id}, ELS(${o.code}), 8 + ${at} * ${SIZE[rep]})` };
     const extra = arrays.some(x => !isBot(x.extra.av)) && (k.av.f & ~(I | NZ) || k.av.lo < 0);
-    const reached = this.reached(i);
+    const reached = this.reached(i) || arrays.every(x => inside(x, k.av));
     if (reached || this.fast && this.v.checks.has(i)) {
       if (!reached) this.line(`if (UNLIKELY((u64)${at} >= LEN(${o.code}))) ${this.exit(i)}`);
       this.assign(i, load);
@@ -1802,7 +1802,7 @@ export class Body {
         this.line(`${this.em.typedSet()}(TYPED_B | ${o.code}, ${b}, ${this.em.conv(v, 'box')});`);
       };
       const array = arrays => this.byKey(k, k => {
-        if (arrays.every(x => isBot(x.extra.av)) || !(k.av.f & ~(I | NZ)) && k.av.lo >= 0) return this.putelem(o.code, arrays, this.index(k), v, false, this.reached(i));
+        if (arrays.every(x => isBot(x.extra.av)) || !(k.av.f & ~(I | NZ)) && k.av.lo >= 0) return this.putelem(o.code, arrays, this.index(k), v, false, this.reached(i) || arrays.every(x => inside(x, k.av)));
         this.line(`if (UNLIKELY(${this.index(k)} < 0)) {`);
         any();
         this.line('} else {');

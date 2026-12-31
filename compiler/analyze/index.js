@@ -84,6 +84,7 @@ export class Cls {
     this.elem = null;
     this.at = null; // what each element can be, for small arrays never changed
     this.changed = false;
+    this.least = -1; // the fewest elements a list was made with, -1 when not known
     this.anyName = false; // not only names that end in a number
     this.endName = false; // not only numbers
     this.anyText = false;
@@ -458,6 +459,7 @@ export class Analysis {
     for (const g of by.values()) if (g.length > CONTEXTS) {
       const [ o ] = g, c = this.newCls(o.kind, null, o.kind);
       c.insts = g;
+      if (o.kind === 'array') c.least = Math.min(...g.map(x => x.elems.length));
       for (const x of g) this.byObj.set(x, c);
       c.proto = o.proto ? this.clsOf(o.proto) : null;
       const inside = o.kind === 'array' ? [ g.flatMap(x => x.elems) ] : [ ...o.props.keys() ].map(k => g.map(x => x.props.get(k).v));
@@ -2054,6 +2056,7 @@ export class Analysis {
       case 'array': {
         const cls = this.arrayAt(i.x);
         cls.elem.of = cls;
+        cls.least = cls.least === -1 ? i.a.length : Math.min(cls.least, i.a.length); // a kind can be of several places, see mergeSites
         if (i.a.length > 8 || !i.a.length || cls.at && cls.at.length !== i.a.length || i.a.some(x => x.x === HOLE)) this.mix(cls);
         if (!cls.changed) cls.at ??= i.a.map((_, n) => { const s = new Slot(`${cls.name}[${n}]`); s.part = cls.elem; return s; });
         for (let n = 0; n < i.a.length; n++) {
@@ -2986,7 +2989,11 @@ export class Analysis {
     for (const x of o.o) {
       if (x.kind === 'array') {
         const own = numeric ? this.nth(x, k) : null;
-        if (own) r = join(r, own); else if (numeric) r = join(r, sure && !x.loose ? this.read(x.elem) : join(this.read(x.elem), this.gapOf()));
+        if (own) r = join(r, own); else if (numeric) {
+          const v = this.read(x.elem);
+          r = join(r, v);
+          if (!(sure && !x.loose) && (v.f & U || !this.inside(x, k))) r = join(r, this.gapOf());
+        }
         if (named) r = join(r, join(this.read(x.extra), UNDEF));
         if (other || k.f & S && !(k.s && k.s.every(s => !/^\d/.test(s)))) { this.escape(k); r = join(r, this.anyProp(x, k)); }
           else if (k.f & S) for (const s of k.s) r = join(r, this.lookup(x, s, c, i));
@@ -3033,6 +3040,12 @@ export class Analysis {
     if (x.resized) return;
     x.resized = true;
     for (const n of x.within ?? EMPTY) this.push(n);
+  }
+  // whether every such list has an element there
+  inside(x, k) {
+    if (!V.inside(x, k)) return false;
+    if (this.now) { this.asking(x); (x.within ??= new Set()).add(this.now); }
+    return true;
   }
   mingles() { if (!this.mingled && this.now) this.unmingled.add(this.now); return this.mingled; }
   // whether every object has an accessor beside __proto__, with which only objects come back as they were stored
@@ -3154,6 +3167,7 @@ export class Analysis {
     if (x.kind === 'array') {
       if (!x.anyText) { x.anyText = true; for (const n of x.extra.readers) this.push(n); }
       this.write(x.elem, join(v, UNDEF)); this.write(x.extra, v);
+      if (!V.numberedKey(k)) this.resizes(x); // can be its length
       return;
     }
     // the first version already handles the known names
@@ -3330,7 +3344,7 @@ export class Analysis {
         if (k.f & ~(I | NZ) || k.lo < 0 || k.hi >= 2 ** 32 - 1) this.write(x.extra, v);
         if (!(k.f & NUM)) continue;
         this.write(x.elem, v);
-        if (i.x !== 'sure') { if (!x.single || x.resized || !(k.hi < x.single.elems.length)) this.write(x.elem, UNDEF); else if (this.now) (x.within ??= new Set()).add(this.now); }
+        if (i.x !== 'sure' && !this.inside(x, k)) this.write(x.elem, UNDEF);
         x.stored = true;
         continue;
       }
@@ -3880,7 +3894,7 @@ export class Analysis {
     if (this.frozen) return;
     const by = new Map();
     for (const x of list) if (x.alloc && known(x) && !x.insts.length && !x.match && !x.protoSlot && !x.accessors && (x.kind === 'array' && (!isBot(x.elem.av) || list.length > URGENT) || x.kind === 'object' && x.keys !== undefined && !x.ctor && !x.late)) {
-      const k = (x.loose ? '~' : '') + (x.kind === 'array' ? `${x.changed || !x.at ? '' : x.at.length} ${sortOf(x.elem.av)}` : `${x.proto?.id} ${x.keys.map(k => `${k}:${sortOf(x.fields.get(k)?.av ?? BOT)}`).join()}`), l = by.get(k);
+      const k = (x.loose ? '~' : '') + (x.kind === 'array' ? `${x.changed || !x.at ? '' : x.at.length} ${x.resized || x.grown ? '' : x.least} ${sortOf(x.elem.av)}` : `${x.proto?.id} ${x.keys.map(k => `${k}:${sortOf(x.fields.get(k)?.av ?? BOT)}`).join()}`), l = by.get(k);
       if (l) l.push(x); else by.set(k, [ x ]);
     }
     for (const l of by.values()) {
@@ -3920,6 +3934,8 @@ export class Analysis {
       if (x.leaked) this.loosen(y); else if (x.loose) this.expose(y);
       if (x.opened) this.open(y);
       if (x.resized) y.resized = true;
+      y.least = Math.max(0, Math.min(x.least, y.least));
+      for (const z of [ x, y ]) for (const n of z.within ?? EMPTY) this.push(n);
       if (x.grown) y.grown = true;
       if (x.rewritten) y.rewritten = true;
       if (x.stored) y.stored = true;

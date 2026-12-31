@@ -1,6 +1,6 @@
 // operations the analysis knows too little about, as syntax over values that exist
 import { HObj, HOLE } from '../analyze/interp.js';
-import { LENGTH, AV, ARGS, U, S, I, buffers, NZ, O, BIG, SYM, BOOL, NUM, NIL, ANY, OBJECT, STRING, NUMBER, BOOLEAN, PRIMITIVE, SYMBOL, join, constAV, constOf, isBot, isTyped, isPrivate, isSymbolName, symbolOf, symbolName, withFlags, objOf, isStatic, TDZ } from '../analyze/value.js';
+import { LENGTH, AV, ARGS, U, S, I, buffers, NZ, O, BIG, SYM, BOOL, NUM, NIL, ANY, OBJECT, STRING, NUMBER, BOOLEAN, PRIMITIVE, SYMBOL, join, constAV, constOf, isBot, isTyped, inside, isPrivate, isSymbolName, symbolOf, symbolName, withFlags, objOf, isStatic, TDZ } from '../analyze/value.js';
 import { valueRep, SIZE, CTYPE } from './layout.js';
 import { TYPES } from '../types.js';
 import { C, piece, num32 } from './c.js';
@@ -226,7 +226,8 @@ export default (Body, Emitter) => {
     const placeOf = i => {
       if (i.op === 'getelem' ? !i.uses.length || i.x === 'sure' || isBot(this.av(i)) || this.isConst(i) || (isNumber(withFlags(this.av(i), ~U)) ? asked(i) : tested(i)) : i.op !== 'setelem') return -1;
       if (this.c.appends?.get(i) || !arraysOnly(this.av(i.a[0])) || i.a.some(x => isBot(this.av(x)))) return -1;
-      const k = constOf(this.av(i.a[1]))?.v;
+      const k = constOf(this.av(i.a[1]))?.v, { f, o } = this.av(i.a[0]);
+      if (!f && o.every(x => inside(x, this.av(i.a[1])))) return -1;
       return Number.isInteger(k) && k >= 0 && k < ROW ? k : -1;
     };
     this.rows = new Map();

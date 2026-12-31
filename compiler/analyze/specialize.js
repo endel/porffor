@@ -1,7 +1,7 @@
 // a second version of a function that assumes the likely: integers stay integers, indexes are in bounds
 // where that fails it carries on in the general version
 import { Clone, NoClone, added, tested, isTyped } from './index.js';
-import { buffers, ELEMENTS, AV, U, N, S, O, T, F, I, D, NAN, NZ, NUM, BIG, NUMBER, STRING, MAX_INT, constOf, join, without } from './value.js';
+import { buffers, ELEMENTS, AV, U, N, S, O, T, F, I, D, NAN, NZ, NUM, BIG, NUMBER, STRING, MAX_INT, constOf, join, without, inside } from './value.js';
 
 const LOADS = new Set([ 'getprop', 'getelem', 'getvar', 'param', 'call', 'callm' ]);
 const MIN32 = -(2 ** 31), MAX32 = 2 ** 31 - 1;
@@ -62,6 +62,7 @@ const rowed = c => {
     if (i.op !== 'getelem' && i.op !== 'setelem' || i.x === 'sure' || !constOf(c.vals[i.a[1].id])) continue;
     const v = c.vals[i.a[0].id], base = under(i.a[0]);
     if (v.f & ~(U | N) || !v.o.length || !v.o.every(x => x.kind === 'array' && isTyped(x))) continue;
+    if (!v.f && v.o.every(x => inside(x, c.vals[i.a[1].id]))) continue; // nothing to ask
     if (i.b !== block) { block = i.b; seen = new Set(); }
     if (seen.has(base)) n++; else seen.add(base);
   }
