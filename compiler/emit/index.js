@@ -2,7 +2,7 @@
 import { known, litOf, NoClone, WRAPPED, SOME } from '../analyze/index.js';
 import { HObj, HOLE } from '../analyze/interp.js';
 import { bindsFirst } from './ops.js';
-import { ELEMENTS, C_TYPES, buffers, AV, ANY, BOT, U, N, S, I, NAN, NZ, ARGS, O, BIG, SYM, TDZ, BOOL, BOOLEAN, NUM, NIL, UNDEF, STRING, OBJECT, join, constAV, constOf, isBot, isTyped, isPrivate, isSymbolName, symbolName, toNumber, withFlags, objOf, LENGTH, NUMBER, isStatic, mayTrue, mayFalse } from '../analyze/value.js';
+import { ELEMENTS, C_TYPES, buffers, AV, ANY, BOT, U, N, T, F, S, I, NAN, NZ, ARGS, O, BIG, SYM, TDZ, BOOL, BOOLEAN, NUM, NIL, UNDEF, STRING, OBJECT, join, constAV, constOf, isBot, isTyped, isPrivate, isSymbolName, symbolName, toNumber, withFlags, objOf, LENGTH, NUMBER, isStatic, mayTrue, mayFalse } from '../analyze/value.js';
 import { valueRep, slotRep, SIZE, CTYPE } from './layout.js';
 import specialize, { intish } from '../analyze/specialize.js';
 import { TYPES } from '../types.js';
@@ -1619,11 +1619,10 @@ export class Body {
         const all = names.includes(null) ? null : [ ...new Set(names.flat()) ];
         // getters are only called where they are asked for by name
         if (all === null || all.length > 8 && o.av.o.every(x => x.whole && !all.some(s => this.a.gotten(x, s)))) return any(o);
-        const b = this.em.conv(k, 'box'), numeric = (k.av.f & NUM) !== 0 && !constOf(k.av);
+        const b = this.em.conv(k, 'box');
         if (all.length === 1 && constOf(k.av)) return this.dispatch(o.av.o, o.code, c => this.source(c, all[0], o.code), (v, l) => this.found(i, v, l, o, give));
         for (const s of all) {
-          const n = String(Number(s)) === s && numeric, lit = n ? this.em.constV(Number(s)) : this.keyV(s, k.av);
-          this.line(`if (${this.compare('===', { ...k, rep: 'box', code: b }, lit)}) {`);
+          this.line(`if (${this.isKey(k, b, s)}) {`);
           this.dispatch(o.av.o, o.code, c => this.source(c, s, o.code), (v, l) => this.found(i, v, l, o, give));
           this.line('} else');
         }
@@ -1655,10 +1654,13 @@ export class Body {
       this.genericElem(i, o, k);
     });
   }
-  keyV(s, av) {
-    if (av.f & S && (!av.s || av.s.some(x => x === s))) return this.em.constV(s);
-    if (av.f & NUM && !/^[a-z]/.test(s)) return this.em.constV(Number(s));
-    return this.em.constV({ undefined: undefined, null: null, true: true, false: false }[s]);
+  // whether a key names s, as the text or as what turns into it
+  isKey(k, code, s) {
+    const { f, s: texts } = k.av, out = [];
+    if (f & S && (!texts || texts.includes(s))) out.push(s);
+    if (f & NUM && String(Number(s)) === s) out.push(Number(s));
+    for (const [ flag, v ] of [ [ U, undefined ], [ N, null ], [ T, true ], [ F, false ] ]) if (f & flag && String(v) === s) out.push(v);
+    return out.map(v => v !== v ? `(ISNUM(${code}) && UD(${code}) != UD(${code}))` : this.compare('===', { ...k, rep: 'box', code }, this.em.constV(v))).join(' || ') || '0';
   }
   element(i, o, k, arrays) {
     const slot = arrays[0].elem, g = this.layout.group(slot), rep = this.layout.repOf(g);
@@ -1766,7 +1768,7 @@ export class Body {
         if (names.length === 1) return this.setprop(i, names[0], v, to);
         const b = this.em.conv(k, 'box');
         for (const s of names) {
-          this.line(`if (${this.compare('===', { ...k, rep: 'box', code: b }, this.keyV(s, k.av))}) {`);
+          this.line(`if (${this.isKey(k, b, s)}) {`);
           this.setprop(i, s, v, to);
           this.line('} else');
         }

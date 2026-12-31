@@ -248,6 +248,8 @@ export class NoClone extends Error {}
 const NUMBERED_NAME = /(\d|NaN|Infinity)$|^(undefined|null|true|false)$/, NUMBER_NAME = /^(-?(\d+(\.\d+)?(e[+-]\d+)?|Infinity)|NaN|undefined|null|true|false)$/;
 
 const isDigit = c => c >= 48 && c <= 57;
+// what a number names as a key
+const isNumberName = k => typeof k === 'string' && (isDigit(k.charCodeAt(0)) || k[0] === '-' || k === 'NaN' || k === 'Infinity') && String(+k) === k;
 const named = key => key !== null && !/^\d|^__proto__$/.test(key);
 // primitives with an object for them
 export const WRAPPED = S | NUM | NZ | BOOL | BIG | SYM;
@@ -963,7 +965,7 @@ export class Analysis {
     if (c.kind === 'func' && (key === 'caller' || key === 'arguments')) this.loosen(c);
     if (c.kind === 'func' && key === 'prototype' && c.fn?.generator) this.loosen(c);
     if (c.kind === 'regexp' && key === 'lastIndex') f.e = false; // its own, but not listed
-    if (typeof key === 'string' && isDigit(key.charCodeAt(0)) && String(+key) === key) (c.digits ??= []).push(f);
+    if (isNumberName(key)) (c.digits ??= []).push(f);
     let has = 0, listed = 0;
     for (const o of c.insts) {
       const p = o.props.get(key);
@@ -1517,7 +1519,7 @@ export class Analysis {
     if (!f.exists) {
       this.there(f);
       if (f.cls.enumerated) for (const n of f.cls.enumerated) this.push(n);
-      if (/^\d/.test(f.name)) for (const n of f.cls.numbered ?? []) this.push(n);
+      if (isNumberName(f.name)) for (const n of f.cls.numbered ?? []) this.push(n);
       if (f.cls.single || !defined && (f.cls.kind !== 'object' || f.cls.late)) f.absent = true;
       for (const r of f.readers) this.push(r);
     }
@@ -3055,7 +3057,7 @@ export class Analysis {
       if (p.instsSeen !== p.insts.length) {
         p.instsSeen = p.insts.length;
         p.instNames = [];
-        for (const o of p.insts) for (const n of o.props.keys()) if (typeof n === 'string' && isDigit(n.charCodeAt(0)) && String(+n) === n) p.instNames.push(n);
+        for (const o of p.insts) for (const n of o.props.keys()) if (isNumberName(n)) p.instNames.push(n);
       }
       for (const n of p.instNames) out.add(n);
       if (p.digits) for (const f of p.digits) if (f.exists) out.add(f.name);
