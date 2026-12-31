@@ -97,7 +97,7 @@ export class Cls {
     this.protoSlot = null; // for prototypes only known at runtime
     this.owner = null; // the class or version it is only there for
     // all are set here so objects have one shape
-    this.linked = this.symbols = this.listed = this.named = this.anything = this.symbolRead = this.anyKey = this.anySymbol = this.resized = this.rewritten = this.stored = this.printed = this.opened = this.ctor = this.retired = this.match = this.asked = this.accessors = this.whole = this.strung = this.late = this.moved = this.going = false;
+    this.linked = this.symbols = this.listed = this.named = this.anything = this.symbolRead = this.anyKey = this.anySymbol = this.resized = this.rewritten = this.stored = this.matched = this.printed = this.opened = this.ctor = this.retired = this.match = this.asked = this.accessors = this.whole = this.strung = this.late = this.moved = this.going = false;
     this.key = this.why = this.up = this.askers = this.cid = this.header = this.taken = this.size = this.keys = this.enumerated = this.digits = this.unnamed = this.deleted = undefined;
     this.fieldsOf = this.instsSeen = this.instNames = this.numbered = this.anyAccess = this.altered = this.added = this.lent = this.held = this.kept = this.over = this.within = this.takes = undefined;
     this.how = this.callers = this.callable = this.bound = this.calling = this.settles = this.source = this.flags = this.type = this.ctx = this.site = this.by = this.crowd = this.gives = this.body = this.pairsAt = this.more = this.maker = this.value = undefined;
@@ -2443,7 +2443,17 @@ export class Analysis {
       if (f.late) return join(own, this.find(o, o, key, c, i, recv));
     }
     if (key === '__proto__') { this.loosen(o); return ANY; }
-    if (o.match && !o.leaked && (key === 'index' || key === 'input')) { o.asked = true; return key === 'index' ? LENGTH : STRING; }
+    if (o.match && !o.leaked && (key === 'index' || key === 'input')) {
+      o.asked = true;
+      this.asking(o);
+      const f = this.field(o, key), own = key === 'index' ? LENGTH : STRING;
+      this.read(f);
+      if (!f.exists && !o.deleted) return own;
+      if (o.matched) return this.find(o, o, key, c, i, recv);
+      // a layout has no room for another one
+      this.expose(o);
+      return join(join(own, UNDEF), this.find(o, o, key, c, i, recv));
+    }
     if (o.match && isTyped(o)) {
       if (key === 'groups' && !o.named && this.now) (o.unnamed ??= new Set()).add(this.now);
       if (key === 'indices' || key === 'groups' && !o.named) return UNDEF;

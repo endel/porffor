@@ -31,7 +31,7 @@ export const pairs = (a, node, key, value) => {
 };
 const matched = (a, i, by) => {
   const r = list(a, i, MAYBE_STRING, 'match'), [ c ] = r.o, groups = a.siteCls('object', i.x.node, a.realm.ObjectPrototype, 'groups');
-  c.match = true;
+  c.match = c.matched = true;
   if (!c.named) { c.named = true; for (const n of c.unnamed ?? []) a.push(n); }
   a.expose(groups);
   a.setAny(groups, MAYBE_STRING, STRING);
