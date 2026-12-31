@@ -1624,7 +1624,7 @@ export class Analysis {
     const { ArrayPrototype, ObjectPrototype } = this.realm;
     if ([ ArrayPrototype, ObjectPrototype ].some(o => this.clsOf(o).anyName || [ ...o.props.keys() ].some(k => /^\d+$/.test(k)) || this.clsOf(o).digits?.some(f => f.exists)) || this.lookup(this.clsOf(ArrayPrototype), 'join').o.some(x => x.native !== 'Array.prototype.join'))
       for (const c of this.classes) if (c.kind === 'array' && !c.realm) this.loosen(c);
-    for (const c of this.classes) if (isTyped(c) && c.listed && (c.extra && !isBot(c.extra.av) || [ ...c.fields.values() ].some(f => f.exists && f.absent && f.e !== false && !isPrivate(f.name) && !isSymbolName(f.name)))) this.expose(c);
+    for (const c of this.classes) if (isTyped(c) && c.listed && (c.extra && !isBot(c.extra.av) || this.absent.has(c.key + '.' + ORDER) || [ ...c.fields.values() ].some(f => f.exists && f.absent && f.e !== false && !isPrivate(f.name) && !isSymbolName(f.name)))) this.expose(c);
     this.now = null;
   }
   // finds the prototype at runtime, false when it can't
@@ -2355,6 +2355,7 @@ export class Analysis {
   keysOf(o, out = [], own = false, hidden = new Set()) {
     this.anyKey(o);
     if (o === this.watched) throw SHARED;
+    if (o.insts.length > 1) this.ownFields(o); // one can lack what another has
     const from = out.length;
     const hides = k => out.includes(k) || hidden.has(k) || isPrivate(k) || isSymbolName(k);
     for (const x of o.insts) for (const [ k, q ] of x.props) if ((q.e || own === 'all') && !hides(k)) { if (q.at) return null; out.push(k); }
@@ -4003,20 +4004,59 @@ export class Analysis {
   }
 }
 
+// names of fields in the order they are set
+class Names extends Set {
+  static none = new Map();
+  may = Names.none; // those only some path has set, and at which place. -1 when that differs
+  mixed = false; // not in one order on all paths
+}
+const put = (s, k) => {
+  if (s === null || s.has(k)) return s;
+  const r = new Names(s), at = s.may.get(k);
+  r.mixed = s.mixed || at !== undefined && at !== s.size;
+  if (at === undefined) r.may = s.may; else { r.may = new Map(s.may); r.may.delete(k); }
+  return r.add(k);
+};
+// with what a call sets
+const putAll = (s, r) => {
+  let q = s ?? new Names();
+  for (const k of r) q = put(q, k);
+  const may = [ ...r.may.keys() ].filter(k => !q.has(k));
+  if (!may.length && (q.mixed || !r.mixed)) return q;
+  const t = new Names(q);
+  t.mixed = q.mixed || r.mixed;
+  t.may = new Map([ ...q.may, ...may.map(k => [ k, -1 ]) ]);
+  return t;
+};
+const inBoth = (x, y) => {
+  const r = new Names([ ...x ].filter(k => y.has(k))), other = [ ...y ].filter(k => x.has(k));
+  r.mixed = x.mixed || y.mixed || [ ...r ].some((k, n) => k !== other[n]);
+  if (r.size === x.size && r.size === y.size && !x.may.size && !y.may.size) return r;
+  r.may = new Map();
+  const may = (k, n) => { if (!r.has(k)) r.may.set(k, (r.may.get(k) ?? n) === n ? n : -1); };
+  for (const s of [ x, y ]) { [ ...s ].forEach(may); s.may.forEach((n, k) => may(k, n)); }
+  return r;
+};
+// just the names, for a function that others call too
+const bare = s => s === null || !s.mixed && !s.may.size ? s : new Names(s);
+const sameNames = (x, y) => x.size === y.size && x.mixed === y.mixed && x.may.size === y.may.size && [ ...x.may ].every(([ k, n ]) => y.may.get(k) === n);
+// kept with the fields that can be missing, for a kind whose objects have their names in different orders
+const ORDER = '\0order';
+
 // finds fields and variables that can be read before they are set
 const checkInit = a => {
   const found = new Set();
   const runs = new Map();
   const all = null; // every field set
-  const meet = (x, y) => x === all ? y : y === all ? x : new Set([ ...x ].filter(k => y.has(k)));
-  const same = (x, y) => x === y || (x !== all && y !== all && x.size === y.size);
+  const meet = (x, y) => x === all || x === y ? y : y === all ? x : inBoth(x, y);
+  const same = (x, y) => x === y || (x !== all && y !== all && sameNames(x, y));
 
   // how a function leaves the fields of the this it constructs
   const analyze = (c, cls, before) => {
     const key = c.id + ':' + cls.id;
     let run = runs.get(key);
     if (run) {
-      const m = meet(run.before, before);
+      const m = bare(meet(run.before, before));
       if (same(m, run.before) && (run.done || run.active)) return run.after;
       run.before = m;
       if (run.active) { run.again = true; return run.after; }
@@ -4042,7 +4082,7 @@ const checkInit = a => {
   const body = (c, cls, before) => {
     const ssa = c.ssa, out = new Array(ssa.blocks.length).fill(undefined);
     let after = all;
-    const isThis = new Set();
+    const isThis = new Set(), caught = new Set(ssa.instrs.filter(x => x.op === 'trypush').map(x => x.b.succs[1]));
     for (const x of ssa.instrs) if (x.op === 'this' || x.op === 'super' || x.op === 'superspread' || (x.op === 'refine' || x.op === 'tdz') && isThis.has(x.a[0])) isThis.add(x);
     for (let changed = true, first = true; changed; first = false) {
       changed = false;
@@ -4054,6 +4094,8 @@ const checkInit = a => {
           s = s === undefined ? out[p.id] : meet(s, out[p.id]);
         });
         if (s === undefined) continue;
+        // what was tried can have set any before it was left
+        if (s !== all && caught.has(b)) { s = new Names(s); s.may = new Map([ ...cls.fields.keys() ].filter(k => !s.has(k)).map(k => [ k, -1 ])); }
         for (const p of b.phis) if (p.a.some(x => isThis.has(x))) escape(cls, s);
         for (const x of b.ins) {
           const uses = x.a.some(y => isThis.has(y));
@@ -4073,17 +4115,17 @@ const checkInit = a => {
             case 'getprop': if (s !== all && !s.has(x.x)) absent(cls, x.x); continue;
             case 'setprop':
               if (isThis.has(x.a[1])) escape(cls, s);
-              if (isThis.has(x.a[0]) && s !== all && !s.has(x.x)) s = new Set(s).add(x.x);
+              if (isThis.has(x.a[0])) s = put(s, x.x);
               continue;
             // declared fields
             case 'defprop':
               if (isThis.has(x.a[1])) escape(cls, s);
-              if (isThis.has(x.a[0]) && s !== all && !s.has(x.x)) s = new Set(s).add(x.x);
+              if (isThis.has(x.a[0])) s = put(s, x.x);
               continue;
             case 'callm': case 'call': {
               const { defines } = c.nodes[x.id] ?? EMPTY;
               if (defines && !c.nodes[x.id].general && isThis.has(x.a[1])) {
-                if (s !== all) s = new Set([ ...s, ...defines ]);
+                for (const k of defines) s = put(s, k);
                 continue;
               }
               const from = x.op === 'callm' ? 0 : 1;
@@ -4117,10 +4159,10 @@ const checkInit = a => {
               if (!ok || isThis.has(x.a[0]) && x.op === 'call') { escape(cls, s); continue; }
               let r = undefined;
               for (const t of targets) {
-                const q = analyze(t, cls, s);
+                const q = analyze(t, cls, bare(s));
                 r = r === undefined ? q : meet(r, q);
               }
-              if (targets.length && r !== undefined) s = r === all ? s : new Set([ ...(s ?? []), ...r ]);
+              if (targets.length && r !== undefined && r !== all) s = putAll(s, r);
               continue;
             }
           }
@@ -4134,6 +4176,12 @@ const checkInit = a => {
     return after;
   };
 
+  // the names a listing of c shows, but for numbers, which always come first
+  const shown = (c, names) => [ ...names ].filter(k => { const f = c.fields.get(k); return f?.exists && f.e !== false && !isPrivate(k) && !isSymbolName(k) && !/^\d+$/.test(k); });
+  const orders = new Map(), spreads = [], ordered = (c, set) => {
+    const names = set.mixed ? null : shown(c, set), had = orders.get(c);
+    orders.set(c, had === undefined || had !== null && had.join('\0') === names?.join('\0') ? names : null);
+  };
   for (const c of a.clones.values()) for (const x of c.ssa.makes ??= c.ssa.instrs.filter(x => x.op === 'new' || x.op === 'object')) {
     if (!c.reach[x.b.id]) continue;
     a.at = c;
@@ -4143,19 +4191,57 @@ const checkInit = a => {
         const cls = a.constructed(f, c, x);
         if (cls.leaked) continue;
         const t = a.cloneFor(f, objOf(cls), x.a.length - 1, x.a.slice(1).map(litOf), false, x.a.slice(1).map(y => c.vals[y.id]), a.noted(c, x));
-        const after = construct([ t ], cls, new Set());
-        if (after !== all) escape(cls, after);
+        const after = construct([ t ], cls, new Names());
+        if (after !== all) { escape(cls, after); ordered(cls, after); }
       }
     } else if (x.op === 'object') {
-      const cls = a.siteCls('object', x.x.node, a.realm.ObjectPrototype), keys = new Set(x.x.keys);
-      for (const u of x.uses) {
-        const from = u.op === 'rt' && u.x.name === 'objspread' && u.a[0] === x && u.b === x.b ? c.vals[u.a[1].id] : null;
-        if (from && !from.f && from.o.length) for (const f of from.o[0].fields.values()) if (from.o.every(y => { const g = y.fields.get(f.name); return g?.exists && !g.absent && g.e !== false; })) keys.add(f.name);
-      }
-      if (!cls.leaked) escape(cls, keys);
+      const cls = a.siteCls('object', x.x.node, a.realm.ObjectPrototype), keys = new Names(x.x.keys);
+      if (cls.leaked) continue;
+      if (x.uses.some(u => u.op === 'rt' && u.x.name === 'objspread' && u.a[0] === x)) { spreads.push([ c, x, cls ]); continue; }
+      escape(cls, keys);
+      ordered(cls, keys);
     }
   }
   for (const c of a.classes) if (c.kind === 'object' && !c.leaked && c.key?.startsWith('object ') && !c.ctor && !c.keys) escape(c, new Set());
+  // those known from the start
+  for (const c of a.classes) if (c.kind === 'object' && isTyped(c)) for (const o of c.insts) ordered(c, new Names([ ...o.props ].filter(([ , q ]) => q.e).map(([ k ]) => k)));
+  // fields are found in any order, names are listed in this one
+  const arrange = () => {
+    let moved = false;
+    for (const [ c, names ] of orders) {
+      const set = new Set(names);
+      if (names === null || [ ...c.fields.keys() ].filter(k => set.has(k)).join('\0') === names.join('\0')) continue;
+      for (const k of names) { const f = c.fields.get(k); c.fields.delete(k); c.fields.set(k, f); }
+      moved = true;
+    }
+    return moved;
+  };
+  arrange();
+  // a copy has the order of what it is a copy of, which can be a copy too
+  const others = new Map(orders);
+  for (let left = spreads.length + 1, moved = true; moved; ) {
+    if (left-- === 0) { for (const [ , , cls ] of spreads) orders.set(cls, null); break; }
+    for (const [ , , cls ] of spreads) if (others.has(cls)) orders.set(cls, others.get(cls)); else orders.delete(cls);
+    for (const [ c, x, cls ] of spreads) {
+      const sure = new Set(x.x.keys);
+      let keys = new Names(sure);
+      for (const u of [ ...x.uses ].sort((p, q) => p.id - q.id)) if (u.a[0] === x && u.b === x.b) {
+        if (u.op === 'defprop') keys = put(keys, u.x);
+        if (u.op !== 'rt') continue;
+        const from = u.x.name === 'objspread' ? c.vals[u.a[1].id] : null;
+        if (!from) { if (/^def/.test(u.x.name)) keys.mixed = true; continue; }
+        if (from.f || !from.o.length) continue;
+        const lists = from.o.map(y => shown(y, y.fields.keys()));
+        if (lists.some(l => l.join('\0') !== lists[0].join('\0'))) keys.mixed = true;
+        for (const k of lists[0]) keys = put(keys, k);
+        for (const [ k ] of from.o[0].fields) if (from.o.every(y => { const f = y.fields.get(k); return f?.exists && !f.absent && f.e !== false; })) sure.add(k);
+      }
+      escape(cls, sure);
+      ordered(cls, keys);
+    }
+    moved = arrange();
+  }
+  for (const [ c, names ] of orders) if (names === null && c.listed && isTyped(c)) absent(c, ORDER);
 
   return found;
 };
