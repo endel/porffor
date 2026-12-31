@@ -117,7 +117,7 @@ export default (a, c) => {
     if (!(e instanceof NoClone)) throw e;
     return null;
   } finally {
-    a.assume = a.only = null;
+    a.assume = a.only = a.now = null;
   }
 };
 const LARGE = 100;
@@ -152,7 +152,8 @@ const specialize = (a, c) => {
   a.enter(f);
   a.run();
   if (f.reach.some((x, k) => x && !c.reach[k])) return null;
-  if (f.vals.some(v => v instanceof AV && v.o.some(x => isTyped(x) && x.cid === undefined))) return null;
+  // what was given away in the general version is that in every copy
+  if (f.vals.some((v, k) => v instanceof AV && v.o.some(x => isTyped(x) && (x.cid === undefined || !(c.vals[k] instanceof AV) || !c.vals[k].o.includes(x))))) return null;
   // too many classes are just some object
   if (f.vals.some((v, k) => v instanceof AV && v.f & O && !(c.vals[k].f & O))) return null;
   f.checks = new Set();
