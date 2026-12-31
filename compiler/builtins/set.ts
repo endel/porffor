@@ -34,10 +34,16 @@ export const __Set_prototype_clear = function (this: Set): void {
   __Porffor_hashtableClear(this);
 };
 
+// what the set itself holds, its class or prototype can bring another iterator
+export const __Porffor_set_held = (set: Set): any[] => __Porffor_iterator_inPlaceRecord(set, 0);
+
 export const __Set_prototype_forEach = function (this: Set, callbackFn: any, thisArg: any = undefined): void {
   if (Porffor.type(callbackFn) != Porffor.TYPES.function) throw new TypeError('callbackFn is not a function');
 
-  for (const x of this) {
+  const held: any[] = __Porffor_set_held(this);
+  while (true) {
+    const x: any = __Porffor_iterator_step(held);
+    if (held[2]) break;
     callbackFn.call(thisArg, x, x, this);
   }
 };
@@ -126,7 +132,12 @@ export const __Porffor_set_close = (iter: any[]): void => {
 export const __Porffor_set_copy = (set: Set): Set => {
   const out: Set = __Porffor_hashtableNew(false);
   Porffor.IR.gcBarrier(out, Porffor.TYPES.set);
-  for (const x of set) Porffor.callThis(__Set_prototype_add, out, x);
+  const held: any[] = __Porffor_set_held(set);
+  while (true) {
+    const x: any = __Porffor_iterator_step(held);
+    if (held[2]) break;
+    Porffor.callThis(__Set_prototype_add, out, x);
+  }
   return out;
 };
 
@@ -147,7 +158,10 @@ export const __Set_prototype_intersection = function (this: Set, other: any): Se
   const out: Set = __Porffor_hashtableNew(false);
   Porffor.IR.gcBarrier(out, Porffor.TYPES.set);
   if (Porffor.callThis(__Set_prototype_size$get, this) <= rec[1]) {
-    for (const x of this) {
+    const held: any[] = __Porffor_set_held(this);
+    while (true) {
+      const x: any = __Porffor_iterator_step(held);
+      if (held[2]) break;
       if (__Porffor_set_has(rec, x)) Porffor.callThis(__Set_prototype_add, out, x);
     }
   } else {
@@ -166,7 +180,10 @@ export const __Set_prototype_difference = function (this: Set, other: any): Set 
 
   const out: Set = __Porffor_set_copy(this);
   if (Porffor.callThis(__Set_prototype_size$get, this) <= rec[1]) {
-    for (const x of this) {
+    const held: any[] = __Porffor_set_held(this);
+    while (true) {
+      const x: any = __Porffor_iterator_step(held);
+      if (held[2]) break;
       if (__Porffor_set_has(rec, x)) Porffor.callThis(__Set_prototype_delete, out, x);
     }
   } else {
@@ -197,7 +214,10 @@ export const __Set_prototype_isSubsetOf = function (this: Set, other: any): bool
   const rec: any[] = __Porffor_set_record(other);
   if (Porffor.callThis(__Set_prototype_size$get, this) > rec[1]) return false;
 
-  for (const x of this) {
+  const held: any[] = __Porffor_set_held(this);
+  while (true) {
+    const x: any = __Porffor_iterator_step(held);
+    if (held[2]) break;
     if (!__Porffor_set_has(rec, x)) return false;
   }
 
@@ -224,7 +244,10 @@ export const __Set_prototype_isDisjointFrom = function (this: Set, other: any): 
   const rec: any[] = __Porffor_set_record(other);
 
   if (Porffor.callThis(__Set_prototype_size$get, this) <= rec[1]) {
-    for (const x of this) {
+    const held: any[] = __Porffor_set_held(this);
+    while (true) {
+      const x: any = __Porffor_iterator_step(held);
+      if (held[2]) break;
       if (__Porffor_set_has(rec, x)) return false;
     }
   } else {

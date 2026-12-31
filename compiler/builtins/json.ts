@@ -374,7 +374,8 @@ export const __Porffor_json_serialize = (_buffer: i32, value: any, depth: i32, s
     depth += 1;
 
     let i: i32 = 0;
-    for (const stored of (value as any[])) {
+    // by its places, its class can bring another iterator
+    for (const stored of (Porffor.comptime.flag`hasFunc.__Porffor_array_iteratorPatched` ? __Porffor_ArrayIterator_new(value, 0) : value as any[])) {
       // has a getter, can't be changed or is inherited
       const item: any = Porffor.type(stored) == Porffor.TYPES.undefined ? __Porffor_array_undefinedGet(value as any[], i) : stored;
       const x: any = __Porffor_json_toJSON(item, i++);

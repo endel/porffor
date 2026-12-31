@@ -985,7 +985,7 @@ export class Analysis {
       if (p.fixed) f.fixed = true;
     }
     if (has) {
-      if (c.realm) { f.exists = true; this.indexed(f); } else this.there(f);
+      if (c.realm) { f.exists = true; this.indexed(f); if (key === this.ITERATOR && c.kind !== 'native') this.walks(c); } else this.there(f);
       f.e = listed > 0;
       if (listed && listed < has) f.absent = true; // from some lists
     }
@@ -1013,11 +1013,17 @@ export class Analysis {
   }
   there(f) {
     f.exists = true;
+    if (f.name === this.ITERATOR) this.walks(f.cls);
     // a name only known at runtime can have been this one
     if (!f.cls.realm && this.wild(f.cls, f.name)) { f.absent = true; f.av = join(f.av, f.cls.extra.av); }
     this.indexed(f);
     this.maybeGone(f);
     if (f.cls.realm ? this.now : f.cls.leaked) this.defines(f.name);
+  }
+  // an iterator on or below one of these: the runtime has to ask for it
+  walks(c) {
+    if (this.ownIterators) return;
+    this.upward(c, p => { if (p.realm && [ 'ArrayPrototype', 'MapPrototype', 'SetPrototype' ].some(x => this.realm[x] === p.single)) this.ownIterators = true; });
   }
   gone(c, key) {
     (c.deleted ??= new Set()).add(key);
@@ -3307,7 +3313,7 @@ export class Analysis {
     if (v.f & S) r = join(r, STRING);
     if (v.f & ~(S | O)) this.throws('TypeError');
     for (const o of v.o) {
-      if (o.kind === 'array' && this.goneOver(o)) { this.loosen(o); this.unknown(); r = join(r, ANY); }
+      if ((o.kind === 'array' || o.kind === 'host' && (o.type === 'Map' || o.type === 'Set')) && this.goneOver(o)) { this.loosen(o); this.unknown(); r = join(r, ANY); }
         else if (o.kind === 'array') r = join(r, this.read(o.elem));
         else if (o.kind === 'host' && o.type === 'Set' && !o.loose) { this.asking(o); r = join(r, this.read(o.held)); }
         else if (o.kind === 'host' && o.type === 'Map' && !o.loose) { this.asking(o); r = join(r, pairs(this, o.pairsAt ??= { _site: undefined }, this.read(o.held), this.read(o.kept))); }
@@ -3332,8 +3338,9 @@ export class Analysis {
     const all = there ? this.invoke(c, i, f, objOf(o, o.single), []) : this.callBack(f, objOf(o, o.single), []);
     return all.f || !all.o.every(x => x.gives && !x.leaked) ? null : all.o.reduce((r, x) => { this.asking(x); return join(r, this.read(x.gives)); }, BOT);
   }
+  // whether what is walked here, an array, a Map or a Set, brings an iterator of its own
   goneOver(o) {
-    const all = this.field(this.clsOf(this.realm.ArrayPrototype), this.ITERATOR);
+    const all = this.field(this.clsOf(this.realm[o.kind === 'array' ? 'ArrayPrototype' : o.type + 'Prototype']), this.ITERATOR);
     this.read(all);
     if (!this.has(o, this.ITERATOR) && !all.exists && !this.noIterator) return false;
     this.ownIterators = true;

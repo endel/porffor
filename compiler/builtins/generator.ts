@@ -49,7 +49,16 @@ export const __Porffor_iterator_inPlace = (t: i32): boolean => {
 
 export const __Porffor_iterator_get = (obj: any): any[] => {
   let iter: any = obj;
-  if (!__Porffor_iterator_inPlace(Porffor.type(obj))) {
+  const type: i32 = Porffor.type(obj);
+  let inPlace: boolean = __Porffor_iterator_inPlace(type);
+  // a class extending one of these can bring its own iterator
+  if (Porffor.fastOr(type == Porffor.TYPES.set, type == Porffor.TYPES.map, Porffor.fastAnd(type >= Porffor.TYPES.uint8clampedarray, type <= Porffor.TYPES.float64array))) {
+    inPlace = __Porffor_object_underlyingIfAny(obj) == null;
+    if (Porffor.comptime.flag`hasFunc.__Porffor_array_iteratorPatched`) {
+      inPlace = false;
+    }
+  }
+  if (!inPlace) {
     const method: any = obj[Symbol.iterator];
     if (Porffor.type(method) != Porffor.TYPES.function) throw new TypeError('Object is not iterable');
     iter = method.call(obj);

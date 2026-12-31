@@ -157,7 +157,7 @@ const IN_CONTEXT = '__Porffor_AsyncLocalStorage.prototype.';
 export const COLLECTIONS = new Set([ ...Object.keys(NEW), ...NUMERIC ]);
 
 // without the program seeing it
-const goneOver = v => !v.f && v.o.length > 0 && v.o.every(x => x.kind === 'array' ? known(x) : x.kind === 'host' && !x.leaked && (x.gives && !x.body || (x.type === 'Set' || x.type === 'Map') && !x.loose));
+const goneOver = (a, v) => !v.f && v.o.length > 0 && v.o.every(x => x.kind === 'array' ? known(x) && !a.goneOver(x) : x.kind === 'host' && !x.leaked && (x.gives && !x.body || (x.type === 'Set' || x.type === 'Map') && !x.loose && !a.goneOver(x)));
 const justLength = (a, x) => isTyped(x) && x.kind === 'object' && a.listing(x) && !x.extra && !x.accessors && !x.insts.some(o => o.props.size > 1) && [ ...x.fields.values() ].every(f => !f.exists || f.name === 'length') && !a.has(x, a.ITERATOR) && !a.finds(x, a.ITERATOR) &&
   (l => (l.f & NUM) !== 0 && !(l.f & ~(NUM | NZ)) && !l.o.length)(a.lookup(x, 'length'));
 const typed = (v, kinds) => v.o.every(x => isTyped(x) && kinds.includes(x.kind));
@@ -186,10 +186,10 @@ export const covers = (a, name, thisv, args, c, i) => {
     if (name.endsWith('.from') && (thisv.f || thisv.o.length !== 1 || thisv.o[0].native !== name.slice(0, -5))) return false;
     return args.length === 1 && !args[0].f && args[0].o.length > 0 && args[0].o.every(x => { if (x.kind !== 'array' || !isTyped(x) || a.goneOver(x)) return false; const e = a.read(x.elem); return !(e.f & ~(NUM | NZ | U | BOOL)) && !e.o.length; });
   }
-  if (COLLECTIONS.has(name)) return args.length === 1 && a.lookup(a.clsOf(a.realm[name + 'Prototype']), name.endsWith('Map') ? 'set' : 'add').o[0]?.native !== undefined && !a.gotten(a.clsOf(a.realm[name + 'Prototype']), name.endsWith('Map') ? 'set' : 'add') && !(args[0].f & ~NIL) && goneOver(withFlags(args[0], 0));
+  if (COLLECTIONS.has(name)) return args.length === 1 && a.lookup(a.clsOf(a.realm[name + 'Prototype']), name.endsWith('Map') ? 'set' : 'add').o[0]?.native !== undefined && !a.gotten(a.clsOf(a.realm[name + 'Prototype']), name.endsWith('Map') ? 'set' : 'add') && !(args[0].f & ~NIL) && goneOver(a, withFlags(args[0], 0));
   if (name === 'Array.from') {
     if (thisv.f || !thisv.o.length || !args.length || thisv.o.some(x => x !== a.clsOf(a.realm.globals.get('Array'))) || args.length > 1 && !callable(a, args[1])) return false;
-    return goneOver(args[0]) ? 'Array.from over' : !args[0].f && args[0].o.length > 0 && args[0].o.every(x => justLength(a, x)) && 'Array.from length';
+    return goneOver(a, args[0]) ? 'Array.from over' : !args[0].f && args[0].o.length > 0 && args[0].o.every(x => justLength(a, x)) && 'Array.from length';
   }
   if (name.startsWith(IN_CONTEXT)) return Object.hasOwn(CONTEXT, name.slice(IN_CONTEXT.length)) && !thisv.f && thisv.o.length > 0 && thisv.o.every(x => x.type === '__Porffor_AsyncLocalStorage' && !x.loose) && callable(a, args[name.endsWith('run') ? 1 : 0]);
   if (name === 'spread') return !args[0].f && plain(args[0]) && !(args[1].f & ~(NIL | NUM)) && plain(args[1]);
