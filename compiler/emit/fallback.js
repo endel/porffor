@@ -1134,7 +1134,7 @@ export default (Body, Emitter) => {
       key(b);
       b.line(`const u32 o = (u32)to; const u64 s = (tk >> 43 & 0xFF) == ${TYPES.symbol} ? tk : box_str(tk);`);
       b.line('switch (CID(o)) {');
-      for (const c of layout.types) if (c.more) {
+      for (const c of layout.types) if (c.more || c.filled) {
         b.line(`case ${c.cid}: {`);
         const v = av => ({ av, rep: 'box', code: 'tv' });
         if (c.kind === 'array') {
@@ -1150,6 +1150,7 @@ export default (Body, Emitter) => {
           b.line('return; }');
         }
         if (c.kind === 'func') b.line(`if (str_eq(s, ${this.str('prototype')})) ${b.throwText('TypeError', "Cannot assign to read only property 'prototype' of a function")}`);
+        if (!c.more) { b.line('return; }'); continue; }
         const g = layout.group(c.more);
         b.line(`if (M(G${g.id}, o, ${g.off}) == JV_UNDEFINED_BITS) {`);
         const made = b.gen({ type: 'ObjectExpression', properties: [] });
