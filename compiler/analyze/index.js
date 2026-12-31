@@ -2364,7 +2364,7 @@ export class Analysis {
     if (o.realm && isSymbolName(key) && !o.single?.ownSymbols) return null;
     if (o === this.global && this.realm.globals.has(key) && !o.deleted?.has(key)) return true;
     if (o === this.global && this.realm.lacks(key)) return null;
-    if (this.wild(o, key)) return null;
+    if (this.wild(o, key) || this.inExtra(o, key)) return null;
     if (o.realm) this.asking(o);
     if (o.realm && (o.anyName || !isBot(this.read(this.nameSlot(key))))) return null;
     const list = this.protosOf(o);
