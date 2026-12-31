@@ -1006,6 +1006,8 @@ export class Analysis {
   }
   there(f) {
     f.exists = true;
+    // a name only known at runtime can have been this one
+    if (!f.cls.realm && this.wild(f.cls, f.name)) { f.absent = true; f.av = join(f.av, f.cls.extra.av); }
     this.indexed(f);
     this.maybeGone(f);
     if (f.cls.realm ? this.now : f.cls.leaked) this.defines(f.name);
