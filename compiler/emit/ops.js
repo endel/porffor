@@ -64,7 +64,9 @@ export default B => {
       if (!x.fn?.constructs) return this.line(this.throwText('TypeError', 'Super constructor is not a constructor'));
       const list = spread ? this.val(i.a[2]) : null;
       if (spread && !list.av.o.every(isTyped)) return general(f);
-      this.callTarget(i, x, f, self, spread ? [] : this.args(i, 2), result, { isSuper: true, newt: target, ...(spread ? { list } : {}) });
+      // the analysis makes no versions for constants given to super
+      const args = spread ? [] : this.args(i, 2).map(x => ({ ...x, lit: null }));
+      this.callTarget(i, x, f, self, args, result, { isSuper: true, newt: target, ...(spread ? { list } : {}) });
     };
     const general = f => {
       const b = any(this.temp('u64', this.em.conv(f, 'box')), f.av);
