@@ -19,6 +19,7 @@ import strings, { findAppends } from './strings.js';
 
 export const KIND = { __proto__: null, ref: 'ELREF', box: 'ELBOX', i32: 'EL4', b: 'EL4', i64: 'EL8', f64: 'EL8', ti: 'EL8' };
 const newArray = (c, kind, n) => {
+  if (c.near) return n > 4 ? `near_new(${c.cid}, ${kind}, ${n})` : `near${n}_${kind}(${c.cid})`;
   const wide = /8|BOX/.test(kind), room = n + (wide ? 0 : n & 1);
   if (n > 4) return `arr_new(${c.cid}, ${c.size}, ${kind}, ${n}, ${room})`;
   // vectors: whether more of them fit into the cache shows
@@ -99,7 +100,7 @@ class Image {
     if (p !== undefined) return p;
     const { a, layout } = this.em, c = a.clsOf(o);
     if (!isTyped(c)) throw new Error('static layout of ' + c.name);
-    p = this.alloc(c.size);
+    p = this.alloc(c.near ? 24 + o.elems.length * SIZE[layout.repOf(layout.group(c.elem))] : c.size);
     this.objs.set(o, p);
     this.queue.push(() => {
       this.set(p, c.cid);
@@ -109,16 +110,15 @@ class Image {
         this.put(p + g.off, q ? q.v : f.absent ? this.valueOf(f.def) : undefined, layout.repOf(g));
       }
       if (c.kind === 'array') {
-        const e = this.elements(o.elems, layout.repOf(layout.group(c.elem))), n = o.elems.length;
+        const e = this.elements(o.elems, layout.repOf(layout.group(c.elem)), c.near ? p + 16 : undefined), n = o.elems.length;
         this.set(p + 4, n); this.set(p + 8, n);
         this.relocs.push([ p + 12, 0, this.seg, false, e ]);
-        this.roots.push(p + 12);
+        if (!c.near) this.roots.push(p + 12);
       }
     });
     return p;
   }
-  elements(list, rep) {
-    const e = this.alloc(8 + list.length * SIZE[rep]);
+  elements(list, rep, e = this.alloc(8 + list.length * SIZE[rep])) {
     this.set(e, (ELS_TAG | EL[rep] | (rep === 'ti' && list.every(isInt32) ? INTS : 0) | (list.includes(HOLE) ? GAPS : 0)) >>> 0);
     this.set(e + 4, list.length);
     list.forEach((v, i) => this.put(e + 8 + i * SIZE[rep], v, rep));
@@ -207,6 +207,11 @@ export class Emitter {
   }
 
   rep(slot) { return this.layout.repOf(this.layout.group(slot)); }
+  // where an element of one of these lists is
+  elem(arrays, code, at) {
+    const { elem } = arrays[0], near = arrays.every(x => x.near);
+    return `M(${this.struct(elem)}, ${near ? `NEAR(${code})` : `ELS(${code})`}, ${near ? 24 : 8} + ${at} * ${SIZE[this.rep(elem)]})`;
+  }
   struct(slot) { return 'G' + this.layout.group(slot).id; }
 
   recorded(f, o) {
@@ -496,7 +501,8 @@ export class Emitter {
     const last = library?.layout ?? layout, groups = library ? [ ...layout.groups, ...last.groups ] : layout.groups;
     for (const c of layout.types) {
       const l = layout.fieldsOf(c).map(f => [ layout.group(f).off, layout.repOf(layout.group(f)) ]);
-      if (c.kind === 'array') l.push([ 12, 'ref' ]);
+      if (c.near && /^(ref|box)$/.test(layout.repOf(layout.group(c.elem)))) { types[c.cid] = '{2,0,0}'; continue; }
+      if (c.kind === 'array' && !c.near) l.push([ 12, 'ref' ]);
       if (c.match && c.asked) l.push([ 24, 'box' ]);
       if (c.kind === 'func') l.push([ 4, 'ref' ]);
       types[c.cid] = mask(l);
@@ -1563,7 +1569,7 @@ export class Body {
       if (arrays.length && arrays.length === o.av.o.length && !o.av.f) {
         const g = this.layout.group(arrays[0].elem), rep = this.layout.repOf(g);
         const at = this.index(this.val(i.a[1])), e = arrays.reduce((r, x) => join(r, x.elem.av), BOT);
-        return this.assign(i, { av: e, rep, code: view ? `((struct G${g.id}*)(${view.p} + (i64)(${at}) * ${SIZE[rep]}))->v` : `M(G${g.id}, ELS(${this.em.conv(o, 'ref')}), 8 + (i64)(${at}) * ${SIZE[rep]})` });
+        return this.assign(i, { av: e, rep, code: view ? `((struct G${g.id}*)(${view.p} + (i64)(${at}) * ${SIZE[rep]}))->v` : this.em.elem(arrays, this.em.conv(o, 'ref'), `(i64)(${at})`) });
       }
     }
     if (view && this.used.has(i) && !this.known(i)) {
@@ -1710,7 +1716,7 @@ export class Body {
     const slot = arrays[0].elem, g = this.layout.group(slot), rep = this.layout.repOf(g);
     const e = arrays.reduce((r, x) => join(r, x.elem.av), BOT);
     const at = this.place(this.index(k));
-    const load = { av: e, rep, code: `M(G${g.id}, ELS(${o.code}), 8 + ${at} * ${SIZE[rep]})` };
+    const load = { av: e, rep, code: this.em.elem(arrays, o.code, at) };
     const extra = arrays.some(x => !isBot(x.extra.av)) && (k.av.f & ~(I | NZ) || k.av.lo < 0);
     const reached = this.reached(i) || arrays.every(x => inside(x, k.av));
     if (reached || this.fast && this.v.checks.has(i)) {
@@ -1842,10 +1848,10 @@ export class Body {
     const s = this.temp(CTYPE[rep], this.em.conv(v, rep, this.layout.group(slot).av));
     if (append) this.line(`if (LIKELY(${at} < ROOM(${obj}))) LEN(${obj}) = (u32)${at} + 1; else arr_grow(${obj}, ${KIND[rep]}, ${at});`);
       else if (!there) this.line(`if (UNLIKELY((u64)${at} >= LEN(${obj}))) arr_grow(${obj}, ${KIND[rep]}, ${at});`);
-    const e = this.temp('u32', `ELS(${obj})`);
-    this.line(`M(${this.em.struct(slot)}, ${e}, 8 + ${at} * ${SIZE[rep]}) = ${s};`);
-    this.notInts(rep, v, s, e);
-    if (this.heapValue(v) && (rep === 'ref' || rep === 'box')) this.line(`${this.unlessNumber(v, rep, s)}WB(${e}, 8 + (u32)${at} * ${SIZE[rep]}, 0);`);
+    const near = arrays.every(x => x.near), e = near ? obj : this.temp('u32', `ELS(${obj})`), first = near ? 24 : 8;
+    this.line(`${near ? this.em.elem(arrays, obj, at) : `M(${this.em.struct(slot)}, ${e}, 8 + ${at} * ${SIZE[rep]})`} = ${s};`);
+    this.notInts(rep, v, s, near ? `(${obj} + 16)` : e);
+    if (this.heapValue(v) && (rep === 'ref' || rep === 'box')) this.line(`${this.unlessNumber(v, rep, s)}WB(${e}, ${first} + (u32)${at} * ${SIZE[rep]}, 0);`);
     this.line('}');
   }
 
@@ -1970,7 +1976,7 @@ export class Body {
     const n = this.a.manyArgs(f, e).length;
     const arep = slotRep(e), code = this.em.conv(v, 'ref');
     for (let k = 0; k < n; k++) {
-      const t = this.temp(CTYPE[arep], `LEN(${code}) > ${k} ? ${this.em.conv({ av: any, rep, code: `M(G${g.id}, ELS(${code}), ${8 + k * SIZE[rep]})` }, arep, e)} : ${this.em.conv(this.em.constV(undefined), arep, e)}`);
+      const t = this.temp(CTYPE[arep], `LEN(${code}) > ${k} ? ${this.em.conv({ av: any, rep, code: this.em.elem(arrays, code, k) }, arep, e)} : ${this.em.conv(this.em.constV(undefined), arep, e)}`);
       out.push({ av: e, rep: arep, code: t });
     }
     return out;
@@ -2300,7 +2306,7 @@ export class Body {
         const g = this.layout.group(c.elem), rep = this.layout.repOf(g), n = i.a.length;
         const values = i.a.map(x => x.x === HOLE && x.op === 'const' ? em.constV(undefined) : this.val(x));
         const fixed = v => this.layout.isConst(v.av) && !v.av.sym && (constOf(v.av) || isTyped(v.av.o[0]));
-        if (n && !c.stored && !c.resized && !c.rewritten && values.every(fixed)) {
+        if (n && !c.near && !c.stored && !c.resized && !c.rewritten && values.every(fixed)) {
           // elements that never change are shared
           const e = em.image.elements(values.map(v => em.image.valueOf(v.av)), rep);
           this.line(`v${i.id} = ALLOC(${c.size}); CID(v${i.id}) = ${c.cid}; LEN(v${i.id}) = ${n}; CAP(v${i.id}) = 0; ELS(v${i.id}) = IMG + ${e};`);
@@ -2339,9 +2345,9 @@ export class Body {
     this.general(i);
   }
   fill(c, arr, values) {
-    const g = this.layout.group(c.elem), rep = this.layout.repOf(g), e = this.temp('u32', `ELS(${arr})`);
-    values.forEach((v, k) => this.store(c.elem, e, 8 + k * SIZE[rep], v, values.length <= 64));
-    if (rep === 'ti' && values.some(v => !this.whole(v.av))) this.line(`ELKIND(${e}) &= ~INTS;`);
+    const rep = this.em.rep(c.elem), e = c.near ? arr : this.temp('u32', `ELS(${arr})`);
+    values.forEach((v, k) => this.store(c.elem, e, (c.near ? 24 : 8) + k * SIZE[rep], v, values.length <= 64));
+    if (rep === 'ti' && values.some(v => !this.whole(v.av))) this.line(`ELKIND(${c.near ? `${arr} + 16` : e}) &= ~INTS;`);
   }
   initMore(c, obj) { if (c.more) this.line(`M(${this.em.struct(c.more)}, ${obj}, ${this.layout.group(c.more).off}) = JV_UNDEFINED_BITS;`); }
   typedArray(c, values) {

@@ -63,6 +63,11 @@ ${Object.values(ELEMENTS).map(({ c }) => c).filter((c, i, l) => l.indexOf(c) ===
 // for an append. read as a pair with the length it would wait for the store the last append made there
 #define ROOM(o) (((volatile struct Cap*)P(o, 8))->v)
 #define ELS(a) M(Els, a, 12)
+#ifdef PORF_CHECK_NEAR
+#define NEAR(a) porf_near(a)
+#else
+#define NEAR(a) (a) // of lists with their elements right behind
+#endif
 #define ELKIND(e) M(Kind, e, 0)
 enum { EL4 = 1, ELREF = 2, EL8 = 3, ELBOX = 4 };
 #define ELS_TAG ${ELS_TAG}u
@@ -171,7 +176,7 @@ static inline __attribute__((always_inline)) u32 ALLOC(u32 size) { return size >
 #define WB(o, off, x) do { const u32 _o = (u32)(o); if (porf_gc_old_block(_o)) porf_gc_cards[(_o + (u32)(off)) >> 9] = 1; } while (0)
 #endif
 
-struct type { u32 slots; u64 refs, boxes; }; // of slots: from where in typed_slots, how many
+struct type { u32 slots; u64 refs, boxes; }; // of slots: from where in typed_slots, how many. 2: elements right behind the header
 static const struct type typed_types[${types.length}] = {${types.join(',')}};
 static const u16 typed_slots[${slots.length}] = {${slots.join(',')}}; // word, high bit for values in one word, the next for two
 static const u32 typed_roots[${roots.length}] = {${roots.join(',')}}; // low bits are for packed values and those in two words
@@ -181,7 +186,8 @@ static inline __attribute__((always_inline)) void GC_BITS(u64 x) {
   if (ISTYPED(x)) porf_gc_mark_typed((u32)x); else if ((x & JV_PATTERN) == JV_PATTERN) porf_gc_mark_jsbits(x);
 }
 static void porf_gc_scan_typed(u32 p, u32 from, u32 to) {
-  const u32 h = M(Raw, p, 0);
+  u32 h = M(Raw, p, 0);
+  if (!(h & ELS_TAG) && typed_types[h].slots == 2) h = M(Raw, p += 16, 0);
   if (h & ELS_TAG) {
     const u32 kind = h & 7, w = kind == ELREF ? 4 : 8;
     if (kind != ELREF && kind != ELBOX) return;
@@ -505,6 +511,17 @@ static inline __attribute__((always_inline)) u32 els_make(u32 kind, u32 cap, u32
   return p;
 }
 static u32 els_new(u32 kind, u32 cap, u32 set) { return els_make(kind, cap, set); }
+// header and elements in one block. the caller writes the elements before anything is allocated again
+static inline __attribute__((always_inline)) u32 near_make(u32 cid, u32 kind, u32 len) {
+  const u32 w = kind == EL4 || kind == ELREF ? 4 : 8, a = ALLOC((24 + len * w + 7) & ~7u);
+  CID(a) = cid; LEN(a) = len; CAP(a) = len; ELS(a) = a + 16;
+  M(Raw, a, 16) = ELS_TAG | kind; M(Raw, a, 20) = len;
+  if (kind == ELREF) for (u32 i = 0; i < len; i++) M(Raw, a, 24 + i * 4) = UNDEF;
+  if (kind == ELBOX) for (u32 i = 0; i < len; i++) M(Raw8, a, 24 + i * 8) = JV_UNDEFINED_BITS;
+  return a;
+}
+static u32 near_new(u32 cid, u32 kind, u32 len) { return near_make(cid, kind, len); }
+${[ 'EL8', 'EL4', 'ELREF', 'ELBOX' ].map(k => [ 1, 2, 3, 4 ].map(n => `static u32 near${n}_${k}(u32 cid) { return near_make(cid, ${k}, ${n}); }`).join('\n')).join('\n')}
 // size: more than four words when it has properties
 static inline __attribute__((always_inline)) u32 arr_make(u32 cid, u32 size, u32 kind, u32 len, u32 cap) {
   const u32 e = els_make(kind, cap, 0);
@@ -549,6 +566,9 @@ static NOINLINE u32 arr_ints_slow(u32 e, u32 n) {
   M(Raw, e, 0) |= INTS;
   return n;
 }
+#ifdef PORF_CHECK_NEAR
+static NOINLINE u32 porf_near(u32 a) { if (ELS(a) != a + 16) { fprintf(stderr, "NOT NEAR: kind %u, length %u\\n", CID(a), LEN(a)); fflush(stderr); abort(); } return a; }
+#endif
 static inline __attribute__((always_inline)) u32 arr_ints(u32 e, u32 n) { return LIKELY(ELKIND(e) & INTS) ? n : arr_ints_slow(e, n); }
 static void arr_clear(u32 a, u32 kind, u32 from, u32 to) {
   const u32 e = ELS(a);

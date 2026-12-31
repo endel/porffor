@@ -85,6 +85,9 @@ export class Cls {
     this.at = null; // what each element can be, for small arrays never changed
     this.changed = false;
     this.least = -1; // the fewest elements a list was made with, -1 when not known
+    this.most = 0;
+    this.beyond = false; // stored where maybe nothing was
+    this.near = false; // see place in emit/layout.js
     this.anyName = false; // not only names that end in a number
     this.endName = false; // not only numbers
     this.anyText = false;
@@ -2056,6 +2059,7 @@ export class Analysis {
       case 'array': {
         const cls = this.arrayAt(i.x);
         cls.elem.of = cls;
+        cls.most = Math.max(cls.most, i.a.length);
         cls.least = cls.least === -1 ? i.a.length : Math.min(cls.least, i.a.length); // a kind can be of several places, see mergeSites
         if (i.a.length > 8 || !i.a.length || cls.at && cls.at.length !== i.a.length || i.a.some(x => x.x === HOLE)) this.mix(cls);
         if (!cls.changed) cls.at ??= i.a.map((_, n) => { const s = new Slot(`${cls.name}[${n}]`); s.part = cls.elem; return s; });
@@ -3167,6 +3171,7 @@ export class Analysis {
     if (x.kind === 'array') {
       if (!x.anyText) { x.anyText = true; for (const n of x.extra.readers) this.push(n); }
       this.write(x.elem, join(v, UNDEF)); this.write(x.extra, v);
+      x.beyond = true;
       if (!V.numberedKey(k)) this.resizes(x); // can be its length
       return;
     }
@@ -3333,6 +3338,8 @@ export class Analysis {
     for (const x of o.o) {
       if (x.kind === 'array') {
         this.stretch(x, k);
+        const here = this.inside(x, k);
+        if (!here) x.beyond = true;
         if (k.f & ~(NUM | NZ | NIL | BOOL) || k.o.length) {
           if (this.overMethod(x, k, v)) { this.loosen(x); this.escape(k); this.escape(v); continue; }
           this.stretch(x, v);
@@ -3344,7 +3351,7 @@ export class Analysis {
         if (k.f & ~(I | NZ) || k.lo < 0 || k.hi >= 2 ** 32 - 1) this.write(x.extra, v);
         if (!(k.f & NUM)) continue;
         this.write(x.elem, v);
-        if (i.x !== 'sure' && !this.inside(x, k)) this.write(x.elem, UNDEF);
+        if (i.x !== 'sure' && !here) this.write(x.elem, UNDEF);
         x.stored = true;
         continue;
       }
@@ -3935,6 +3942,8 @@ export class Analysis {
       if (x.opened) this.open(y);
       if (x.resized) y.resized = true;
       y.least = Math.max(0, Math.min(x.least, y.least));
+      y.most = Math.max(x.most, y.most);
+      if (x.beyond) y.beyond = true;
       for (const z of [ x, y ]) for (const n of z.within ?? EMPTY) this.push(n);
       if (x.grown) y.grown = true;
       if (x.rewritten) y.rewritten = true;

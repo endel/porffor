@@ -95,6 +95,9 @@ class Group {
   }
 }
 
+// more than this isn't worth writing out where it is made
+const NEAR = 32;
+
 export class Layout {
   // base: the layout of a program this one is part of
   constructor(a, base = null) {
@@ -290,6 +293,8 @@ export class Layout {
       for (const c of classes) for (let k = 0; k < n; k++) c.taken[at + k] = g;
     }
     for (const c of this.types) c.size = Math.max(c.header, c.taken.length * 4) + 7 & ~7;
+    // lists that keep the elements they are made with have them right behind the header, in one block
+    for (const c of this.types) c.near = c.kind === 'array' && c.size === 16 && !c.grown && !c.resized && !c.rewritten && !c.beyond && (c.single ? c.single.elems.length : c.least) > 0 && c.most <= NEAR;
 
     // parent, then captured variables
     this.envs = [];
