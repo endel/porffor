@@ -57,7 +57,8 @@ export class Field extends Slot {
     this.exists = false; // some instance has it
     this.absent = false; // some instance may not (yet)
     this.put = false; // came by a store, which an accessor further up would have taken
-    this.e = true;
+    this.e = true; // some object lists it
+    this.hid = false; // others were given it hidden, or can be
     this.accessor = false;
     this.getter = this.setter = null;
     this.maybe = false; // the accessor may not be there: not yet, no more, or not in all objects
@@ -507,6 +508,7 @@ export class Analysis {
         const f = new Field(x, c);
         f.exists = true;
         f.e = false;
+        f.hid = x === 'message'; // one made without it gets it as any other field
         f.av = STRING;
         c.fields.set(x, f);
       }
@@ -953,12 +955,14 @@ export class Analysis {
     // reading these throws for some
     if (c.kind === 'func' && (key === 'caller' || key === 'arguments')) this.loosen(c);
     if (c.kind === 'func' && key === 'prototype' && c.fn?.generator) this.loosen(c);
+    if (c.kind === 'regexp' && key === 'lastIndex') f.e = false; // its own, but not listed
     if (typeof key === 'string' && isDigit(key.charCodeAt(0))) (c.digits ??= []).push(f);
-    let has = 0;
+    let has = 0, listed = 0;
     for (const o of c.insts) {
       const p = o.props.get(key);
       if (!p) continue;
       has++;
+      if (p.e) listed++;
       if (p.get || p.set) {
         this.accessor(f);
         if (p.get) f.getter.av = join(f.getter.av, this.avOf(p.get));
@@ -967,11 +971,14 @@ export class Analysis {
         continue;
       }
       this.start(f, this.avOf(p.v));
-      f.e = p.e;
       if (p.ro) f.ro = true;
       if (p.fixed) f.fixed = true;
     }
-    if (has) if (c.realm) { f.exists = true; this.indexed(f); } else this.there(f);
+    if (has) {
+      if (c.realm) { f.exists = true; this.indexed(f); } else this.there(f);
+      f.e = listed > 0;
+      if (listed && listed < has) f.absent = true; // from some lists
+    }
     if (this.wild(c, key)) { f.absent = true; f.av = join(f.av, c.extra.av); }
     if (has < c.insts.length || this.absent.has(c.key + '.' + key)) f.absent = true;
     if (c.kind === 'func' && key === 'prototype' && !c.single && c.fn.constructs) {
@@ -1459,8 +1466,9 @@ export class Analysis {
     slot.av = n;
     for (const r of slot.readers) this.push(r);
   }
-  writeField(f, av, defined = false) {
+  writeField(f, av, defined = false, store = !defined) {
     if (this.frozen) return;
+    if (store && this.now && f.exists && !f.e && (f.hid || f.absent)) this.shows(f); // an object without it gets it as any other
     if (this.now) f.runtime = true;
     if (f.accessor && !f.maybe) { f.maybe = true; for (const r of f.readers) this.push(r); } // the value takes its place
     if (!f.exists) {
@@ -1509,6 +1517,11 @@ export class Analysis {
     this.steps = (this.steps ?? 0) + steps;
   }
 
+  shows(f) {
+    if (f.e) return;
+    f.e = true;
+    for (const l of [ f.readers, f.cls.enumerated, f.cls.askers ]) for (const n of l ?? EMPTY) this.push(n);
+  }
   addAbsent(keys) {
     for (const c of this.classes) if (c.key) for (const f of c.fields.values()) if (!f.absent && keys.has(c.key + '.' + f.name)) {
       f.absent = true;
@@ -2375,7 +2388,7 @@ export class Analysis {
     const list = this.protosOf(o);
     if (list === null) return null;
     // what is not enumerable hides inherited ones too
-    for (const [ k, f ] of o.fields) if (f.exists && !f.e) hidden.add(k);
+    for (const [ k, f ] of o.fields) if (f.exists && !f.e && !f.absent) hidden.add(k);
     for (const p of list) if (!this.keysOf(p, out, false, hidden)) return null;
     return out;
   }
@@ -2750,7 +2763,7 @@ export class Analysis {
       if (this.now && x.enumerated && !this.field(x, key).exists) for (const n of x.enumerated) this.push(n);
       if (x.loose) this.throws('TypeError'); else this.asking(x);
       const f = this.field(x, key);
-      if (!f.exists) f.e = e;
+      if (!f.exists) f.e = e; else if (e) this.shows(f);
       if (x.realm) this.escape(v, key);
       this.writeField(f, v, x.kind === 'object');
     }
@@ -2762,7 +2775,7 @@ export class Analysis {
       const f = this.field(x, key);
       if (x.leaked) this.alters(x, key);
       this.accessor(f);
-      if (!f.exists) { this.there(f); f.e = e; for (const r of f.readers) this.push(r); }
+      if (!f.exists) { this.there(f); f.e = e; for (const r of f.readers) this.push(r); } else if (e) this.shows(f);
       this.write(kind === 'get' ? f.getter : f.setter, fn);
     }
   }
@@ -3736,7 +3749,8 @@ export class Analysis {
         const f = this.field(x, k), g = this.field(y, k);
         if (f.accessor) { this.loosen(y); break; }
         if (f.exists !== g.exists || f.absent) this.lacks(g);
-        if (f.e === false && f.exists) g.e = false;
+        if (f.exists) if (!g.exists) g.e = f.e; else if (f.e !== g.e) { g.e = true; this.lacks(g); }
+        if (f.hid) g.hid = true;
         if (f.exists) { this.writeField(g, f.av, true); wrote(g, f); }
       }
       if (x.kind === 'array') {
@@ -4238,7 +4252,7 @@ const checkInit = a => {
         const lists = from.o.map(y => shown(y, y.fields.keys()));
         if (lists.some(l => l.join('\0') !== lists[0].join('\0'))) keys.mixed = true;
         for (const k of lists[0]) keys = put(keys, k);
-        for (const [ k ] of from.o[0].fields) if (from.o.every(y => { const f = y.fields.get(k); return f?.exists && !f.absent && f.e !== false; })) sure.add(k);
+        for (const [ k ] of from.o[0].fields) if (from.o.every(y => { const f = y.fields.get(k); return f?.exists && !f.absent && f.e !== false && !f.hid; })) sure.add(k);
       }
       escape(cls, sure);
       ordered(cls, keys);

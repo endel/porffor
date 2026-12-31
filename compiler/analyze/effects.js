@@ -430,7 +430,8 @@ const OTHERS = {
         continue;
       }
       if (!f.exists && x.kind === 'func' && (key === 'name' || key === 'length')) f.late = true;
-      if (!f.exists) f.e = has('enumerable') && V.mayTrue(at('enumerable'));
+      const e = has('enumerable') && V.mayTrue(at('enumerable'));
+      if (!f.exists) f.hid = !(f.e = e); else if (e) a.shows(f);
       if (live) {
         if (!f.accessor) f.maybe = true; // stores can have come before
         a.accessor(f);
@@ -439,7 +440,7 @@ const OTHERS = {
       } else {
         fixed();
         // without a value it can be one stored under a name only known at runtime
-        a.writeField(f, x.kind === 'array' && !has('value') ? join(v, a.read(x.extra)) : v, x.kind === 'object' && !x.late);
+        a.writeField(f, x.kind === 'array' && !has('value') ? join(v, a.read(x.extra)) : v, x.kind === 'object' && !x.late, false);
       }
       a.expose(x);
     }
