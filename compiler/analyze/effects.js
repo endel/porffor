@@ -208,6 +208,8 @@ const through = (a, f, v, args) => {
 const hands = (a, f, args) => { a.callBack(f, UNDEF, args); if (a.now && !a.frozen) a.looseSlot(a.thrownBy(a.now), true); };
 const same = (a, c, i, t, [ x ]) => { expose(a, x); return x; };
 const asks = (a, c, i, t, args) => { expose(a, t.f === undefined ? null : t, ...args); return BOOLEAN; };
+// known to the runtime by where it is, nothing looks into it
+const weakly = (a, v) => expose(a, withFlags(v, -1, v.o.filter(x => !V.isTyped(x) || x.kind !== 'object' && x.kind !== 'array')));
 const registries = t => !t.f && t.o.length > 0 && t.o.every(x => x.type === 'FinalizationRegistry' && x.kept && !x.leaked);
 const OTHERS = {
   __proto__: null,
@@ -326,7 +328,7 @@ const OTHERS = {
     const v = args[0];
     if (!isNew || !v) return null;
     if (v.f & ~O) a.throws('TypeError');
-    expose(a, v);
+    weakly(a, v);
     const x = a.collection(i.x.node, 'WeakRef');
     a.write(x.held, v);
     return objOf(x);
@@ -344,11 +346,11 @@ const OTHERS = {
   'FinalizationRegistry.prototype.register': (a, c, i, t, args) => {
     if (!registries(t)) return null;
     a.unknown();
-    for (const v of args) expose(a, v);
+    args.forEach((v, k) => (k === 1 ? expose : weakly)(a, v));
     for (const x of t.o) hands(a, a.read(x.kept), [ args[1] ?? UNDEF ]);
     return UNDEF;
   },
-  'FinalizationRegistry.prototype.unregister': (a, c, i, t, args) => { if (!registries(t)) return null; for (const v of args) expose(a, v); return BOOLEAN; },
+  'FinalizationRegistry.prototype.unregister': (a, c, i, t, args) => { if (!registries(t)) return null; for (const v of args) weakly(a, v); return BOOLEAN; },
   // new Promise(f): f gets functions that settle it
   Promise: (a, c, i, t, args, isNew) => {
     const f = args[0];
