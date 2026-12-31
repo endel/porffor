@@ -620,9 +620,9 @@ export class Body {
     if (i.op === 'intrinsic') return !/^(IR\.(load|ptr|f32|bits)|argc$|type$|fast|as$|array\.has$)/.test(i.x.path);
     if (EFFECTS.has(i.op) || i.op === 'rt' && !QUIET.has(i.x.name) || this.checked(i)) return true;
     const loose = x => { const v = this.av(x); return !(v instanceof AV) || (v.f & (O | BIG | SYM)) !== 0 || v.o.some(o => !isTyped(o)); };
-    if (i.op === 'getprop' && this.accessible(this.av(i.a[0]), i.x)) return true;
-    if (i.op === 'getprop' && isPrivate(i.x)) { const v = this.av(i.a[0]); return v.f !== 0 || v.o.some(x => !this.a.owns(x, i.x)); }
-    if (i.op === 'getelem') { const k = this.av(i.a[1]), n = k.sym ? symbolName(k.sym) : constOf(k)?.v; if (n !== undefined && this.accessible(this.av(i.a[0]), String(n))) return true; }
+    if (i.op === 'getprop' && typeof i.x === 'string' && this.runs(this.av(i.a[0]), i.x)) return true;
+    if (i.op === 'getprop' && isPrivate(i.x)) { const v = this.av(i.a[0]); return v.f !== 0 || v.o.some(x => !this.a.owns(x, i.x) || this.a.field(x, i.x).accessor); }
+    if (i.op === 'getelem') { const k = this.av(i.a[1]), n = k.sym ? symbolName(k.sym) : constOf(k)?.v; if (n !== undefined ? this.accessible(this.av(i.a[0]), String(n)) : this.behind(this.av(i.a[0]), k)) return true; }
     if ((i.op === 'getelem' || i.op === 'getprop') && this.legacy(this.av(i.a[0]))) return true;
     if (i.op === 'getprop' || i.op === 'getelem') return i.a.some(loose) || (this.av(i.a[0]).f & NIL) !== 0;
     if (i.op === 'toprim') return this.av(i.a[0]).o.length > 0 || (this.av(i.a[0]).f & O) !== 0;
@@ -1305,6 +1305,8 @@ export class Body {
     }
     return null;
   }
+  // the same for one of several names
+  behind(av, k) { return av instanceof AV && av.o.some(x => isTyped(x) && x.kind !== 'array' && (this.a.namesOf(x, k) ?? []).some(s => this.accessor(x, s))); }
   accessible(av, key) { return typeof key === 'string' && av.o.some(x => isTyped(x) && this.accessor(x, key)); }
   // whether a getter or setter is run, also one the program gave strings or numbers
   runs(av, key) { return this.accessible(av, key) || !(key === 'length' && !(av.f & ~(S | NIL))) && this.a.primitiveProto(av.f).some(p => (this.a.lookup(p, key).f & O) !== 0); }
@@ -1606,8 +1608,9 @@ export class Body {
     const none = () => this.missing(i);
     const skip = !this.used.has(i) || this.known(i);
     const any = o => this.assign(i, { av: (this.slow ?? this).av(i), rep: 'box', code: `${this.em.typedGet()}(TYPED_B | ${o.code}, ${this.em.conv(k, 'box')})`, effect: true });
+    const give = v => { if (!skip) this.assign(i, v); };
     this.split(o, o => {
-      if (skip) return;
+      if (skip && !this.behind(o.av, k.av)) return;
       const arrays = this.arrays(o.av), objects = o.av.o.filter(x => x.kind !== 'array');
       const array = (o, arrays) => this.byKey(k, k => this.element(i, o, k, arrays),
         k => (k.av.f & ~(NIL | BOOL)) === 0 && !k.av.o.length && arrays.every(x => isBot(x.extra.av)) ? none() : any(o));
@@ -1617,15 +1620,15 @@ export class Body {
         // getters are only called where they are asked for by name
         if (all === null || all.length > 8 && o.av.o.every(x => x.whole && !all.some(s => this.a.gotten(x, s)))) return any(o);
         const b = this.em.conv(k, 'box'), numeric = (k.av.f & NUM) !== 0 && !constOf(k.av);
-        if (all.length === 1 && constOf(k.av)) return this.dispatch(o.av.o, o.code, c => this.source(c, all[0], o.code), (v, l) => this.found(i, v, l, o, v => this.assign(i, v)));
+        if (all.length === 1 && constOf(k.av)) return this.dispatch(o.av.o, o.code, c => this.source(c, all[0], o.code), (v, l) => this.found(i, v, l, o, give));
         for (const s of all) {
           const n = String(Number(s)) === s && numeric, lit = n ? this.em.constV(Number(s)) : this.keyV(s, k.av);
           this.line(`if (${this.compare('===', { ...k, rep: 'box', code: b }, lit)}) {`);
-          this.dispatch(o.av.o, o.code, c => this.source(c, s, o.code), (v, l) => this.found(i, v, l, o, v => this.assign(i, v)));
+          this.dispatch(o.av.o, o.code, c => this.source(c, s, o.code), (v, l) => this.found(i, v, l, o, give));
           this.line('} else');
         }
         this.line('{');
-        none();
+        if (!skip) none();
         this.line('}');
       };
       if (!objects.length) return array(o, arrays);
