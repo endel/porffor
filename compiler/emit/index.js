@@ -1730,7 +1730,7 @@ export class Body {
   isUndefined(av, rep, code) { return av.f === U && !av.o.length ? '' : `${code} == ${{ ref: '1u', box: 'JV_UNDEFINED_BITS' }[rep] ?? 'UNDEF_N'} && `; }
   hasIndex(o, k, done) {
     const at = this.temp('i64', this.index(k));
-    this.dispatch(o.av.o, o.code, c => { const rep = this.em.rep(c.elem), { id } = this.layout.group(c.elem); return { text: rep + id, v: { rep, id, av: c.elem.av } }; }, ({ rep, id, av }) => {
+    this.dispatch(o.av.o, o.code, c => { const rep = this.em.rep(c.elem), { id, av } = this.layout.group(c.elem); return { text: rep + id, v: { rep, id, av } }; }, ({ rep, id, av }) => {
       const x = `M(G${id}, ELS(${o.code}), 8 + ${at} * ${SIZE[rep]})`;
       const gap = av.f & U && rep !== 'b' && rep !== 'i32' && rep !== 'x' ? ` && !(${this.isUndefined(av, rep, rep === 'f64' ? `BD(${x})` : x)}ELKIND(ELS(${o.code})) & GAPS)` : '';
       done({ av: BOOLEAN, rep: 'b', code: `((u64)${at} < LEN(${o.code})${gap})` });
