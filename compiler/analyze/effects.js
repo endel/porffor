@@ -322,7 +322,6 @@ const OTHERS = {
     const same = v && !(v.f & O) ? v.o.filter(x => x.type === 'Promise') : [], made = v && same.length && !v.f && same.length === v.o.length ? null : promise(a, i, v ? a.settle(v) : UNDEF);
     return made ? join(made, withFlags(v ?? UNDEF, O, same)) : v;
   },
-  'ArrayBuffer.isView': asks,
   WeakRef: (a, c, i, t, args, isNew) => {
     const v = args[0];
     if (!isNew || !v) return null;
@@ -591,8 +590,8 @@ const listed = (a, x) => {
   a.expose(x);
   return BOT;
 };
-// what is in v becomes the numbers of a typed array
-const numbers = (a, v, f, self) => {
+// what is in v becomes the numbers of a typed array. still: nothing of the program runs meanwhile
+const numbers = (a, v, f, self, still = !f) => {
   if (v.f & (V.SYM | V.BIG)) a.throws('TypeError');
   if (v.f & O) a.unknown();
   let e = v.f & O ? ANY : v.f & S ? join(NUMBER, STRING) : NUMBER;
@@ -602,7 +601,10 @@ const numbers = (a, v, f, self) => {
     if (x.kind === 'func' && known(x)) { a.expose(x); continue; }
     const one = objOf(x);
     let all = null;
-    if (x.kind === 'array' && known(x) && !a.goneOver(x)) { expose(a, one); all = elements(a, one); }
+    if (x.kind === 'array' && known(x) && !a.goneOver(x)) {
+      all = elements(a, one);
+      if (!still || all.o.length || all.f & (O | V.SYM | V.BIG)) expose(a, one);
+    }
       // objects without an iterator are taken as lists
       else if (x.kind === 'object' && known(x)) all = a.has(x, a.ITERATOR) || a.finds(x, a.ITERATOR) ? a.generatedBy(x) : listed(a, x);
     if (!all) { a.escape(one); all = ANY; }
@@ -638,7 +640,7 @@ for (const k in V.ELEMENTS) {
   };
   const sorts = give => (a, args, t) => { if (args.length && args[0].f !== U) converts(a, calls(a, withFlags(args[0], O), UNDEF, [ av, av ])); return give(a, t); };
   const fresh = a => objOf(a.host(k)), just = r => (a, args) => { plain(a, args); return r; }, looks = r => (a, args) => { expose(a, args[0] ?? UNDEF); plain(a, args, 0); return r; }; // where to start is converted
-  method('set', (a, args) => { if (args.length) numbers(a, args[0]); plain(a, args.slice(1)); return UNDEF; });
+  method('set', (a, args) => { if (args.length) numbers(a, args[0], null, null, !args[1] || !args[1].o.length && !(args[1].f & O)); plain(a, args.slice(1)); return UNDEF; });
   for (const x of [ 'subarray', 'slice', 'with', 'toReversed' ]) method(x, (a, args) => { plain(a, args); return fresh(a); });
   for (const x of [ 'fill', 'copyWithin', 'reverse' ]) method(x, (a, args, t) => { plain(a, args); return t; });
   method('sort', sorts((a, t) => t));
@@ -661,7 +663,7 @@ OTHERS.Array = (a, c, i, t, args) => {
   return list(a, i, args.length === 1 ? join(x.f & (V.NUM | O) ? UNDEF : BOT, withFlags(x, ~(V.NUM | V.NZ))) : args.reduce((r, y) => join(r, y), UNDEF), 'made');
 };
 // these only look at what kind of value they get
-for (const k of [ 'Number.isInteger', 'Number.isSafeInteger', 'Number.isFinite', 'Number.isNaN', 'Object.is' ]) OTHERS[k] = () => BOOLEAN;
+for (const k of [ 'Number.isInteger', 'Number.isSafeInteger', 'Number.isFinite', 'Number.isNaN', 'Object.is', 'ArrayBuffer.isView' ]) OTHERS[k] = () => BOOLEAN;
 
 // on: what it can be of
 const METHODS = { __proto__: null };

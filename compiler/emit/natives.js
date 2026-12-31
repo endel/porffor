@@ -1,4 +1,4 @@
-import { AV, U, N, T, F, S, I, D, NAN, NZ, NUM, O, SYM, BIG, UNDEF, STRING, NUMBER, BOOLEAN, LENGTH, join, constOf, isBot, isTyped, int, withFlags, objOf } from '../analyze/value.js';
+import { AV, U, N, T, F, S, I, D, NAN, NZ, NUM, O, SYM, BIG, ELEMENTS, buffers, UNDEF, STRING, NUMBER, BOOLEAN, LENGTH, join, constOf, isBot, isTyped, int, withFlags, objOf } from '../analyze/value.js';
 import { hintOf, turns, regexOf } from '../analyze/natives.js';
 import { valueRep, SIZE, CTYPE } from './layout.js';
 import { KIND } from './index.js';
@@ -329,7 +329,45 @@ table['Object.prototype.valueOf'] = (b, i, t) => t;
 for (const [ x, f ] of [ [ 'String.prototype.toString', S ], [ 'String.prototype.valueOf', S ], [ 'Number.prototype.valueOf', I | D | NAN | NZ ], [ 'Boolean.prototype.valueOf', T | F ] ]) table[x] = (b, i, t) => t.av.o.length || t.av.f & ~f ? none() : t;
 for (const x of [ 'error', 'warn', 'info', 'debug' ]) table['console.' + x] = table['console.log'];
 
+// typed arrays made of a list with a layout or filled from it: the numbers are stored without a list in between
+const INTO = new RegExp(`^(${Object.keys(ELEMENTS).join('|')})(\\.from|\\.prototype\\.set)?$`);
+const store = (b, kinds, to, at, list, count) => {
+  const { slot, rep, elem, classes } = arr(b, list), near = classes.every(x => x.near);
+  if (isBot(elem)) return;
+  const from = near ? list.code : b.temp('u32', `ELS(${list.code})`), into = b.temp('u32', `BUFELS((u32)${to})`), k = 'x' + b.temps++;
+  kinds.forEach((kind, n) => {
+    const { c, size } = ELEMENTS[kind];
+    if (kinds.length > 1) b.line(`${n ? 'else ' : ''}${n === kinds.length - 1 ? '' : `if ((${to} >> 43 & 0xFF) == ${b.em.hostType(kind)}) `}{`);
+    b.line(`for (u32 ${k} = 0; ${k} < ${count}; ${k}++) {`);
+    const v = b.stored(kind, { av: elem, rep, code: `M(${b.em.struct(slot)}, ${from}, ${near ? 24 : 8} + ${k} * ${SIZE[rep]})` });
+    b.line(`M(El_${c}, ${into}, (${at} + ${k}) * ${size}) = ${v};`);
+    b.line('}');
+    if (kinds.length > 1) b.line('}');
+  });
+};
+const intoNumbers = (b, i, name, [ , kind, how ], thisv, args, isNew) => {
+  const sets = how === '.prototype.set', [ x, at ] = args, out = sets ? null : b.temp('u64', 'JV_UNDEFINED_BITS');
+  const general = x => b.genericNative(i, name, thisv, [ x, ...args.slice(1) ], isNew, r => { if (out) b.line(`${out} = ${b.em.conv(r, 'box')};`); });
+  b.split(x, l => {
+    const copy = () => general({ av: withFlags(l.av, O, []), rep: 'box', code: b.listFrom(null, l, 0) }), n = b.temp('u32', `LEN(${l.code})`);
+    if (sets && (!at || !(at.av.f & ~(I | NZ)) && !at.av.o.length)) {
+      const to = b.temp('u64', b.em.conv(thisv, 'box')), from = b.temp('i64', at ? b.index(at) : '0');
+      b.line(`if (LIKELY(${from} >= 0 && ${from} + ${n} <= BUFLEN((u32)${to}))) {`);
+      store(b, buffers(thisv.av), to, from, l, n);
+      b.line('} else {');
+      copy();
+      b.line('}');
+    } else if (!sets && args.length === 1) {
+      b.line(`${out} = ${b.em.conv(b.gen({ type: 'NewExpression', callee: b.em.realmNode(b.a.realm.globals.get(kind)), arguments: b.operands([ i32(n) ]) }), 'box')};`);
+      store(b, [ kind ], out, 0, l, n);
+    } else copy();
+  }, general);
+  return out ? { av: b.full(i), rep: 'box', code: out } : b.em.constV(undefined);
+};
+
 export const emitNative = (b, i, name, thisv, args, isNew) => {
+  const into = args.length && args[0].av.o.some(x => x.kind === 'array' && isTyped(x)) && INTO.exec(name);
+  if (into) return intoNumbers(b, i, name, into, thisv, args, isNew);
   const f = b.isGeneral(i) && !b.converting || name.startsWith('String.prototype.') && b.odd(thisv) || isNew && !/^(Array|Object)$/.test(name) ? null : table[name];
   const mapped = f ? args.map((x, k) => (x.av.o.length || x.av.f & O) && hintOf(name, k) ? b.primitive(i, x, hintOf(name, k)) : x) : args;
   if (mapped.some(x => isBot(x.av))) { b.line('__builtin_unreachable();'); return b.em.constV(undefined); }
