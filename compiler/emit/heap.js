@@ -485,34 +485,47 @@ static NOINLINE int iter_done(u64 r) { return box_true(arr_bits((u32)r, 2)); }
 static NOINLINE u64 box_add_slow(u64 a, u64 b) { return porf_pack(porf_add(porf_unpack(a), porf_unpack(b))); }
 static inline __attribute__((always_inline)) u64 box_add(u64 a, u64 b) { return LIKELY(ISNUM(a) && ISNUM(b)) ? BDC(UD(a) + UD(b)) : box_add_slow(a, b); }
 
-static inline __attribute__((always_inline)) u32 els_make(u32 kind, u32 cap) {
+// the caller writes the first \`set\` before anything is allocated again
+static inline __attribute__((always_inline)) u32 els_make(u32 kind, u32 cap, u32 set) {
   const u32 w = kind == EL4 || kind == ELREF ? 4 : 8;
   if (cap > 0x1FFFFFFFu) porf_throw_new(${TYPES.rangeerror}, 0);
   const u32 p = ALLOC((8 + cap * w + 7) & ~7u);
   M(Raw, p, 0) = ELS_TAG | kind; LEN(p) = cap;
-  if (kind == ELREF) for (u32 i = 0; i < cap; i++) M(Raw, p, 8 + i * 4) = UNDEF;
-    else if (kind == ELBOX) for (u32 i = 0; i < cap; i++) M(Raw8, p, 8 + i * 8) = JV_UNDEFINED_BITS;
-    else if (kind == EL8) for (u32 i = 0; i < cap; i++) M(Raw8, p, 8 + i * 8) = UNDEF_N;
-    else memset(P(p, 8), 0, (size_t)cap * 4);
+  const u64 none = kind == ELREF ? UNDEF | (u64)UNDEF << 32 : kind == ELBOX ? JV_UNDEFINED_BITS : kind == EL8 ? UNDEF_N : 0;
+  // written out, clang makes a loop a call into the C library
+  if (__builtin_constant_p(cap) && cap == 4) {
+    M(Raw8, p, 8) = none; M(Raw8, p, 16) = none;
+    if (w == 8) { M(Raw8, p, 24) = none; M(Raw8, p, 32) = none; }
+  } else if (kind == ELREF) for (u32 i = set; i < cap; i++) M(Raw, p, 8 + i * 4) = UNDEF;
+    else if (kind == EL4) memset(P(p, 8 + set * 4), 0, (size_t)(cap - set) * 4);
+    else for (u32 i = set; i < cap; i++) M(Raw8, p, 8 + i * 8) = none;
   return p;
 }
-static u32 els_new(u32 kind, u32 cap) { return els_make(kind, cap); }
+static u32 els_new(u32 kind, u32 cap, u32 set) { return els_make(kind, cap, set); }
 // size: more than four words when it has properties
 static inline __attribute__((always_inline)) u32 arr_make(u32 cid, u32 size, u32 kind, u32 len, u32 cap) {
-  const u32 e = els_make(kind, cap);
+  const u32 e = els_make(kind, cap, 0);
   if (kind == EL8 && !len) M(Raw, e, 0) |= INTS;
   const u32 a = ALLOC(size);
   CID(a) = cid; LEN(a) = len; CAP(a) = cap; ELS(a) = e;
   return a;
 }
+// without elements yet
+static u32 arr_bare(u32 cid, u32 size) {
+  const u32 a = ALLOC(size);
+  CID(a) = cid; LEN(a) = CAP(a) = ELS(a) = 0;
+  for (u32 at = 16; at < size; at += 8) M(Raw8, a, at) = 0;
+  return a;
+}
 static u32 arr_new(u32 cid, u32 size, u32 kind, u32 len, u32 cap) { return arr_make(cid, size, kind, len, cap); }
-// room for four needs no loop
-${[ 'EL8', 'EL4', 'ELREF', 'ELBOX' ].map(k => `static u32 arr4_${k}(u32 cid, u32 size, u32 len) { return arr_make(cid, size, ${k}, len, 4); }`).join('\n')}
+// room for four needs no loop, a list without properties of its own has one size
+${[ 'EL8', 'EL4', 'ELREF', 'ELBOX' ].map(k => `static u32 arr4_${k}(u32 cid, u32 size, u32 len) { return arr_make(cid, size, ${k}, len, 4); }
+static u32 list4_${k}(u32 cid, u32 len) { return arr_make(cid, 16, ${k}, len, 4); }`).join('\n')}
 static NOINLINE void arr_grow(u32 a, u32 kind, i64 at) {
   if (UNLIKELY(at < 0 || at > ${MAX_LENGTH})) porf_throw_new(${TYPES.rangeerror}, 0);
   const u32 n = LEN(a), cap = CAP(a);
   if (at >= cap) {
-    const u32 c = ((u32)at + 1 + ((u32)at >> 1) + (at < 32 ? 4 : 16) + 1) & ~1u, old = ELS(a), e = els_new(kind, c);
+    const u32 c = ((u32)at + 1 + ((u32)at >> 1) + (at < 32 ? 4 : 16) + 1) & ~1u, old = ELS(a), e = els_new(kind, c, n);
     M(Raw, e, 0) = M(Raw, old, 0) & ~ASKED;
     memcpy(P(e, 8), P(old, 8), (size_t)n * (kind == EL4 || kind == ELREF ? 4 : 8));
     CAP(a) = c;
@@ -561,10 +574,32 @@ static u32 arr_slice(u32 a, u32 cid, u32 size, u32 kind, double from, double to)
   if (to < 0) to += n;
   if (to > n) to = n;
   const u32 m = to > from ? (u32)(to - from) : 0, w = kind == EL4 || kind == ELREF ? 4 : 8;
-  const u32 r = arr_new(cid, size, kind, m, m), e = ELS(r);
+  const u32 r = arr_bare(cid, size), e = els_new(kind, m, m);
   memcpy(P(e, 8), P(ELS(a), 8 + (u32)from * w), (size_t)m * w);
-  if (m) M(Raw, e, 0) = M(Raw, ELS(a), 0) & ~ASKED;
+  if (m) M(Raw, e, 0) = M(Raw, ELS(a), 0) & ~ASKED; else if (kind == EL8) M(Raw, e, 0) |= INTS;
+  LEN(r) = CAP(r) = m; ELS(r) = e;
+  WB(r, 12, e);
   return r;
+}
+// b's elements behind a's, what is missing there as undefined. more: how many single ones follow
+static void arr_append(u32 a, u32 b, u32 kind, u32 more) {
+  const u32 n = LEN(a), m = LEN(b), w = kind == EL4 || kind == ELREF ? 4 : 8;
+  if ((u64)n + m > ${MAX_LENGTH}) porf_throw_new(${TYPES.rangeerror}, 0);
+  if (n + m > CAP(a) || !ELS(a)) {
+    const u32 want = n + m + (m ? more : 4), grown = n + (n >> 1) + 4, c = ((n && want < grown ? grown : want) + 1) & ~1u, old = ELS(a), e = els_new(kind, c, n + m);
+    if (old) { M(Raw, e, 0) = M(Raw, old, 0) & ~ASKED; memcpy(P(e, 8), P(old, 8), (size_t)n * w); }
+      else if (kind == EL8) M(Raw, e, 0) |= INTS;
+    CAP(a) = c; ELS(a) = e;
+    WB(a, 12, e);
+  }
+  const u32 e = ELS(a), at = 8 + n * w;
+  if (!m) return;
+  memcpy(P(e, at), P(ELS(b), 8), (size_t)m * w);
+  if (!(M(Raw, ELS(b), 0) & INTS)) M(Raw, e, 0) &= ~INTS;
+  LEN(a) = n + m;
+#if PORF_GC_ENABLED
+  if ((kind == ELREF || kind == ELBOX) && porf_gc_old_block(e)) for (u32 c = (e + at) >> 9; c <= (e + at + m * w - 1) >> 9; c++) porf_gc_cards[c] = 1;
+#endif
 }
 static u64 str_replace1(u64 s, u64 from, u64 to) {
   const int at = str_index(s, from, 0);
