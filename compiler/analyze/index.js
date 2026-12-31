@@ -258,10 +258,15 @@ export const SOME = 'some';
 // what an instruction goes over
 export const goesOver = i => i.op !== 'rt' ? null : i.x.name === 'getiter' ? i.a[0] : i.x.name === 'pushall' ? i.a[1] : null;
 const CHECKED = new Set([ 'delete', 'bin', 'getprop', 'callm', 'getelem', 'setelem', 'setprop', 'new', 'instanceof', 'toprim', 'call', 'object', 'array' ]);
+// these keep what they made, also where environments became one
+const KEEPS = new Set([ 'const', 'jmp', 'closure', 'newenv' ]);
+// what is given away is part of anything
+const says = v => { const o = v.o.filter(x => !x.leaked), f = o.length < v.o.length ? v.f | ANY.f : v.f; return `${f} ${o.map(x => x.id).sort()} ${f & O ? '' : `${v.s} ${v.lo} ${v.hi} ${v.inst ? 1 : 0}`}`; };
+
 export class Analysis {
   constructor(it, root, rest, split) {
     // all are set here so objects have one shape
-    this.standIns = this.now = this.root_ = this.natives = this.joining = this.settling = this.uncaught = this.steps = this.frozen = this.only = this.assume = this.hidden = this.at = this.crowd = undefined;
+    this.standIns = this.now = this.root_ = this.natives = this.joining = this.settling = this.uncaught = this.steps = this.frozen = this.anew = this.only = this.assume = this.hidden = this.at = this.crowd = undefined;
     slots = [];
     this.split = split; // constructors whose objects are told apart by where they are made
     this.contexts = new Map(); // how many places each has
@@ -314,6 +319,7 @@ export class Analysis {
     this.loosening = false;
     this.ownLibrary = false;
     this.loosenings = 0; // how often a class became one of the general form
+    this.changes = 0; // and how often a value or slot grew
     // of the call looked at, see gaveBack
     this.back = this.fore = BOT;
     this.passed = new Set();
@@ -1510,7 +1516,8 @@ export class Analysis {
       (slot.writers ??= new Set()).add(this.now);
     }
     let n = join(slot.av, av);
-    if (n === slot.av) return;
+    if (n === slot.av || this.anew && says(slot.av) === says(n)) return;
+    this.changes++;
     if (n.o.length > MANY) this.gather(n.o);
     if (++slot.grows > 4) n = V.widen(slot.av, n);
     // each object can come and go once
@@ -1555,11 +1562,12 @@ export class Analysis {
       if (av === undefined || av === null) continue;
       if (this.assume && av instanceof AV) av = this.assume(c, i, av);
       if (!(av instanceof AV)) {
-        if (old !== av) { c.vals[i.id] = av; for (const u of i.uses) this.push(this.node(c, u)); }
+        if (old !== av && !(this.anew && old instanceof EnvD && this.rootEnv(old) === this.rootEnv(av))) { this.changes++; c.vals[i.id] = av; for (const u of i.uses) this.push(this.node(c, u)); }
         continue;
       }
       av = join(old, av);
-      if (av === old) continue;
+      if (av === old || this.anew && says(old) === says(av)) continue;
+      this.changes++;
       if (av.o.length > MANY) this.gather(av.o);
       if (++c.grows[i.id] > 3 && i.op === 'phi' || c.grows[i.id] > 40) av = V.widen(old, av);
       c.vals[i.id] = av;
@@ -1582,6 +1590,16 @@ export class Analysis {
     for (const e of this.envs.values()) for (const [ b, slot ] of e.vars) if (keys.has('var ' + b.id)) this.write(slot, UNDEF);
   }
 
+  // everything once more: whether something changed that those it matters to weren't told of
+  again() {
+    const had = this.changes + this.loosenings;
+    this.anew = true;
+    for (const c of new Set(this.clones.values())) if (!c.dropped && !c.cls?.retired) for (const b of c.ssa.blocks) if (c.reach[b.id])
+      for (const l of [ b.ins, b.phis ]) for (let k = l.length - 1; k >= 0; k--) if (!KEEPS.has(l[k].op)) this.push(this.node(c, l[k]));
+    this.run();
+    this.anew = false;
+    return this.changes + this.loosenings !== had;
+  }
   settleAll() {
     if (this.ownLibrary) return this.run();
     for (;;) {
@@ -4587,12 +4605,13 @@ export default (it, root, rest) => {
     a.release(true);
     a = understand(new Analysis(it, root, rest, split), it, root);
   }
+  while (a.again()) { a.settleAll(); initialized(a); }
   a.slots = slots;
   slots = null;
   return a;
 };
 const understand = (a, it, root) => {
-  const { absent, modes } = a;
+  const { modes } = a;
   a.standIns = new Map();
   for (const x of root.node.body) if (x._builtinShadow) {
     const c = a.clsOf(it.rootEnv.cells.get(x.id._b).value);
@@ -4607,6 +4626,11 @@ const understand = (a, it, root) => {
     a.sweep();
     while (a.alike()) { a.settleAll(); a.sweep(); }
   }
+  return initialized(a);
+};
+// fields and variables read before they are set
+const initialized = a => {
+  const { absent } = a;
   for (;;) {
     const found = checkInit(a);
     checkVars(a, found);
