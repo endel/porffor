@@ -1787,6 +1787,8 @@ export class Analysis {
       case 'closure': {
         const e = val(0);
         if (e === BOT) return BOT;
+        // environments that became one leave closures under the names of others
+        if (c.general) return c.general.vals[i.id];
         const env = this.rootEnv(e);
         return objOf(this.keyed(`fn ${i.x.id} ${env?.id}`, () => {
           const f = this.newCls('func', this.clsOf(this.realm.FunctionPrototype), 'func_' + i.x.name);
