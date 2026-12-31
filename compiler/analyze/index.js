@@ -100,7 +100,7 @@ export class Cls {
     this.straight = null; // what was in it when it was last seen to lead to no circle
     this.owner = null; // the class or version it is only there for
     // all are set here so objects have one shape
-    this.linked = this.symbols = this.listed = this.named = this.anything = this.symbolRead = this.anyKey = this.anySymbol = this.resized = this.rewritten = this.stored = this.matched = this.printed = this.opened = this.ctor = this.retired = this.match = this.asked = this.accessors = this.whole = this.strung = this.late = this.moved = this.going = this.filled = false;
+    this.linked = this.symbols = this.listed = this.named = this.anything = this.symbolRead = this.anyKey = this.anySymbol = this.grown = this.resized = this.rewritten = this.stored = this.matched = this.printed = this.opened = this.ctor = this.retired = this.match = this.asked = this.accessors = this.whole = this.strung = this.late = this.moved = this.going = this.filled = false;
     this.key = this.why = this.up = this.askers = this.cid = this.header = this.taken = this.size = this.keys = this.enumerated = this.digits = this.unnamed = this.deleted = undefined;
     this.fieldsOf = this.instsSeen = this.instNames = this.numbered = this.anyAccess = this.altered = this.added = this.lent = this.held = this.kept = this.over = this.within = this.takes = this.accessSeen = undefined;
     this.how = this.callers = this.callable = this.bound = this.calling = this.settles = this.source = this.flags = this.type = this.ctx = this.site = this.by = this.crowd = this.gives = this.body = this.pairsAt = this.more = this.maker = this.value = undefined;
@@ -3537,9 +3537,9 @@ export class Analysis {
         return;
       }
       case 'setname': return v[0];
-      case 'push': for (const x of v[0].o) this.write(x.elem, v[1]); return;
+      case 'push': for (const x of v[0].o) { x.grown = true; this.write(x.elem, v[1]); } return;
       case 'pushhole': for (const x of v[0].o) this.loosen(x); return; // elements written as missing stay missing
-      case 'pushall': { const e = this.iterated(v[1], undefined, c, i); for (const x of v[0].o) this.write(x.elem, e); return; }
+      case 'pushall': { const e = this.iterated(v[1], undefined, c, i); for (const x of v[0].o) { x.grown = true; this.write(x.elem, e); } return; }
       case 'restargs': {
         const cls = this.arrayAt(i.x.node);
         this.write(cls.elem, this.read(c.rest));
@@ -3920,6 +3920,7 @@ export class Analysis {
       if (x.leaked) this.loosen(y); else if (x.loose) this.expose(y);
       if (x.opened) this.open(y);
       if (x.resized) y.resized = true;
+      if (x.grown) y.grown = true;
       if (x.rewritten) y.rewritten = true;
       if (x.stored) y.stored = true;
       if (x.strung) y.strung = true;

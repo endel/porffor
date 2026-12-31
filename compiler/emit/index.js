@@ -18,7 +18,13 @@ import fallback from './fallback.js';
 import strings, { findAppends } from './strings.js';
 
 export const KIND = { __proto__: null, ref: 'ELREF', box: 'ELBOX', i32: 'EL4', b: 'EL4', i64: 'EL8', f64: 'EL8', ti: 'EL8' };
-const newArray = (c, kind, n) => n <= 4 ? c.size === 16 ? `list4_${kind}(${c.cid}, ${n})` : `arr4_${kind}(${c.cid}, ${c.size}, ${n})` : `arr_new(${c.cid}, ${c.size}, ${kind}, ${n}, ${n + (n & 1)})`;
+const newArray = (c, kind, n) => {
+  const wide = /8|BOX/.test(kind), room = n + (wide ? 0 : n & 1);
+  if (n > 4) return `arr_new(${c.cid}, ${c.size}, ${kind}, ${n}, ${room})`;
+  // vectors: whether more of them fit into the cache shows
+  const cap = n && (!c.grown && !c.resized || wide && n === 3) ? room : 4;
+  return c.size === 16 ? `list${cap}_${kind}(${c.cid}, ${n})` : `arr4_${kind}(${c.cid}, ${c.size}, ${n})`;
+};
 const IRT = { __proto__: null, b: C.i32, i32: C.i32, ref: C.u32, i64: C.i64, f64: C.f64, ti: C.u64, box: C.u64 };
 const f64 = new Float64Array(1), bits64 = new BigUint64Array(f64.buffer);
 export const FUNC_B = hex(boxBits(TYPES.function)), ARRAY_B = hex(boxBits(TYPES.array));

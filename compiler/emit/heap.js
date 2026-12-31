@@ -493,9 +493,12 @@ static inline __attribute__((always_inline)) u32 els_make(u32 kind, u32 cap, u32
   M(Raw, p, 0) = ELS_TAG | kind; LEN(p) = cap;
   const u64 none = kind == ELREF ? UNDEF | (u64)UNDEF << 32 : kind == ELBOX ? JV_UNDEFINED_BITS : kind == EL8 ? UNDEF_N : 0;
   // written out, clang makes a loop a call into the C library
-  if (__builtin_constant_p(cap) && cap == 4) {
-    M(Raw8, p, 8) = none; M(Raw8, p, 16) = none;
-    if (w == 8) { M(Raw8, p, 24) = none; M(Raw8, p, 32) = none; }
+  if (__builtin_constant_p(cap) && cap <= 4) {
+    const u32 words = (cap * w + 7) / 8;
+    if (words > 0) M(Raw8, p, 8) = none;
+    if (words > 1) M(Raw8, p, 16) = none;
+    if (words > 2) M(Raw8, p, 24) = none;
+    if (words > 3) M(Raw8, p, 32) = none;
   } else if (kind == ELREF) for (u32 i = set; i < cap; i++) M(Raw, p, 8 + i * 4) = UNDEF;
     else if (kind == EL4) memset(P(p, 8 + set * 4), 0, (size_t)(cap - set) * 4);
     else for (u32 i = set; i < cap; i++) M(Raw8, p, 8 + i * 8) = none;
@@ -518,9 +521,9 @@ static u32 arr_bare(u32 cid, u32 size) {
   return a;
 }
 static u32 arr_new(u32 cid, u32 size, u32 kind, u32 len, u32 cap) { return arr_make(cid, size, kind, len, cap); }
-// room for four needs no loop, a list without properties of its own has one size
+// room for up to four needs no loop, a list without properties of its own has one size
 ${[ 'EL8', 'EL4', 'ELREF', 'ELBOX' ].map(k => `static u32 arr4_${k}(u32 cid, u32 size, u32 len) { return arr_make(cid, size, ${k}, len, 4); }
-static u32 list4_${k}(u32 cid, u32 len) { return arr_make(cid, 16, ${k}, len, 4); }`).join('\n')}
+${(/8|BOX/.test(k) ? [ 1, 2, 3, 4 ] : [ 2, 4 ]).map(n => `static u32 list${n}_${k}(u32 cid, u32 len) { return arr_make(cid, 16, ${k}, len, ${n}); }`).join('\n')}`).join('\n')}
 static NOINLINE void arr_grow(u32 a, u32 kind, i64 at) {
   if (UNLIKELY(at < 0 || at > ${MAX_LENGTH})) porf_throw_new(${TYPES.rangeerror}, 0);
   const u32 n = LEN(a), cap = CAP(a);

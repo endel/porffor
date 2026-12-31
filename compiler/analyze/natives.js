@@ -178,7 +178,7 @@ const heap = {
     return r;
   },
   'Array.prototype.push': (a, c, i, t, args) => {
-    for (const x of arrays(t)) for (const v of args) a.write(x.elem, v);
+    for (const x of arrays(t)) { x.grown = true; for (const v of args) a.write(x.elem, v); }
     return LENGTH;
   },
   'Array.prototype.unshift': (a, c, i, t, args) => heap['Array.prototype.push'](a, c, i, t, args),
