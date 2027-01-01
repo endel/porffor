@@ -3110,6 +3110,21 @@ export class Analysis {
     if (this.now) this.sought.add(this.now);
     for (const x of v.o) if (this.stoodFor.has(x)) this.loosen(x);
   }
+  // what one of the language's own objects, met at or above x, has under a name nobody knows
+  anyOfLanguage(p, x, numbered) {
+    let r = numbered ? BOT : objOf(this.someNative());
+    if (!numbered && p === x) for (const { v } of p.single?.props.values() ?? []) if (!(v instanceof HObj)) r = join(r, constAV(v)); else if (!v.native) r = join(r, OBJECT);
+    if (!p.added) {
+      p.added = new Slot(p.name + '[*]');
+      for (const f of p.fields.values()) if (f.runtime) p.added.av = join(p.added.av, f.av);
+    }
+    r = join(r, this.read(p.added));
+    if (p.leaked || p === this.global) r = join(r, this.read(this.nameSlot('*')));
+    // what this one got that way, functions of the language stand for each other
+    if (p.anyName || p.kind === 'native' || p === x) r = join(r, this.wildAt(null));
+    if (!numbered && !this.wildOn.has(p)) this.seeWild(p);
+    return r;
+  }
   // own: it surely has it itself
   anyProp(x, k, own = false) {
     // what is unknown can be anything but what is still known, so that has to be there beside it
@@ -3120,17 +3135,7 @@ export class Analysis {
       seen.add(p);
       if (this.now) (p.enumerated ??= new Set()).add(this.now);
       if (p.realm) {
-        if (!numbered) r = join(r, objOf(this.someNative()));
-        if (!numbered && p === x) for (const { v } of p.single?.props.values() ?? []) if (!(v instanceof HObj)) r = join(r, constAV(v)); else if (!v.native) r = join(r, OBJECT);
-        if (!p.added) {
-          p.added = new Slot(p.name + '[*]');
-          for (const f of p.fields.values()) if (f.runtime) p.added.av = join(p.added.av, f.av);
-        }
-        r = join(r, this.read(p.added));
-        if (p.leaked || p === this.global) r = join(r, this.read(this.nameSlot('*')));
-        // what this one got that way, functions of the language stand for each other
-        if (p.anyName || p.kind === 'native' || p === x) r = join(r, this.wildAt(null));
-        if (!numbered && !this.wildOn.has(p)) this.seeWild(p);
+        r = join(r, this.anyOfLanguage(p, x, numbered));
       } else if (p.loose && !known(p)) {
         if (isTyped(x) && !this.getterless(p)) this.expose(x);
         r = join(r, join(this.anything(), this.handed(p, null, x)));
@@ -3362,6 +3367,7 @@ export class Analysis {
       });
       if (!all) { this.unknown(); more = join(more, ANY); }
     }
+    if (!listed && !V.numberedKey(k)) for (const p of new Set(above)) more = join(more, this.anyOfLanguage(p, null, false));
     // a method of the language then comes before one of the program
     if (!listed) for (const x of to) this.upward(x, p => {
       if (p.realm) return;
