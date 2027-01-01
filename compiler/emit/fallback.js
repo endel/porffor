@@ -1114,9 +1114,10 @@ export default (Body, Emitter) => {
       const at = name.length << 8 | name.charCodeAt(0) & 0xff, l = starts.get(at);
       if (l) l.push(name); else starts.set(at, [ name ]);
     }
-    const look = (on, sets) => {
+    // str_eq_slow takes it that they are equally long
+    const look = (on, sets, sized) => {
       b.line(`if ((ts >> 43 & 0xFF) != ${TYPES.symbol}) switch (${on}) {`);
-      for (const [ at, names ] of sets) b.line(`case ${at}: ${names.map(x => `if (str_eq_slow(ts, ${this.str(x)})) return ${ids.get(x)};`).join(' ')} break;`);
+      for (const [ at, names ] of sets) b.line(`case ${at}: ${names.map(x => `if (${sized ? '' : `SLEN(ts) == ${x.length}u && `}str_eq_slow(ts, ${this.str(x)})) return ${ids.get(x)};`).join(' ')} break;`);
       b.line('}');
     };
     if (ids.size > 32) {
@@ -1133,9 +1134,9 @@ export default (Body, Emitter) => {
         });
         if (left.length) starts.set(at, left); else starts.delete(at);
       }
-      look(`(u32)${this.link.call('__Porffor_object_hash', [ piece(C.jsval, 'up_obj(ts)') ]).text} & ${size - 1}u`, buckets);
+      look(`(u32)${this.link.call('__Porffor_object_hash', [ piece(C.jsval, 'up_obj(ts)') ]).text} & ${size - 1}u`, buckets, false);
     }
-    if (starts.size) look('SLEN(ts) ? SLEN(ts) << 8 | *SCHARS(ts) : 0', starts);
+    if (starts.size) look('SLEN(ts) ? SLEN(ts) << 8 | *SCHARS(ts) : 0', starts, true);
     b.line('return 0;');
     b.end('');
   };
