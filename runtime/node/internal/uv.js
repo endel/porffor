@@ -671,7 +671,7 @@ export const address = (handle, peer) => {
   struct sockaddr *a = (struct sockaddr*)&addr;
   i32 len = sizeof(addr);
   porf_uv_handle *h = PORF_UV_H(${handle});
-  if (h->h.handle.type == UV_UDP) ${err} = porf_jv_val(${peer}) ? uv_udp_getpeername(&h->h.udp, a, &len) : uv_udp_getsockname(&h->h.udp, a, &len);
+  if (uv_handle_get_type(&h->h.handle) == UV_UDP) ${err} = porf_jv_val(${peer}) ? uv_udp_getpeername(&h->h.udp, a, &len) : uv_udp_getsockname(&h->h.udp, a, &len);
     else ${err} = porf_jv_val(${peer}) ? uv_tcp_getpeername(&h->h.tcp, a, &len) : uv_tcp_getsockname(&h->h.tcp, a, &len);
   if (${err} == 0) {
     char s[64];

@@ -448,7 +448,7 @@ const opEntries = (op, encoding) => {
   if (o->kind == PORF_FS_READDIR) e = o->dir->dirents[(size_t)${i}];
     else uv_fs_scandir_next(&o->req, &e);
   ${p} = (f64)(u64)e.name;
-  ${type} = e.type;
+  ${type} = (&e)->type;
 }`;
     names.push(pathAt(p, encoding));
     types.push(direntTypes[type]);

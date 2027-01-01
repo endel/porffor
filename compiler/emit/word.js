@@ -1,6 +1,7 @@
 // A jsval is one 64-bit word (render.js), while the C written by the emitter, the library and the runtime asks for its
 // x.val and x.type, as if it had both. Here each of these becomes what that is of the word. Going over a text twice is harmless.
-// Nothing may be stored to .val or .type: make a new value.
+// Nothing may be stored to .val or .type: make a new value. A member of that name in someone else's struct is asked
+// for with ->.
 
 // where what `.val` or `.type` at `at` is asked of begins
 const word = k => k >= 48 && k <= 57 || k >= 65 && k <= 90 || k === 95 || k >= 97 && k <= 122;
