@@ -293,7 +293,8 @@ export class Emitter {
           case 'i32': case 'i64': case 'b': return `(double)${code}`;
           case 'ref': return 'UNDEF_D';
           case 'ti': return `TD(${code})`;
-          case 'box': return U_ ? `UDU(${code})` : `UD(${code})`;
+          // one that was packed just for this keeps the bits it had as a jsval
+          case 'box': return U_ ? `UDU(${code})` : toAv && toAv.f & U && av.f & NAN && PACKED.test(code) ? `CANON(UD(${code}))` : `UD(${code})`;
         }
         break;
       case 'ti':
