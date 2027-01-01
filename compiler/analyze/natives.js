@@ -332,7 +332,15 @@ const handles = (a, v) => {
 const LENGTHS = /\.prototype\.(push|unshift|\w*[iI]ndex(Of)?|search)$/;
 // these ignore their receiver
 const STATIC = /^(Object|Reflect|JSON|Math|Number|String|Symbol)\.\w+$/;
-export const generalCall = (...list) => { const r = callGeneral(...list), [ a ] = list; if (r.o.length) a.fore = join(a.fore, V.withFlags(r, 0)); return r; };
+// what makes numbers of a list
+export const INTO = new RegExp(`^(${Object.keys(V.ELEMENTS).join('|')})(\\.from|\\.prototype\\.set)?$`);
+// direct: written out where it is called. Called by the runtime it can't read a list with a layout
+export const generalCall = (a, c, i, name, thisv, args, isNew, direct = false) => {
+  if (!direct && args.length && INTO.test(name)) for (const x of args[0].o) if (x.kind === 'array' && V.isTyped(x)) a.expose(x);
+  const r = callGeneral(a, c, i, name, thisv, args, isNew);
+  if (r.o.length) a.fore = join(a.fore, V.withFlags(r, 0));
+  return r;
+};
 const callGeneral = (a, c, i, name, thisv, args, isNew) => {
   moved(a, name, thisv);
   // classes extending these make their own
@@ -388,7 +396,7 @@ export const nativeCall = (...list) => { const r = callNative(...list), [ a ] = 
 const callNative = (a, c, i, name, thisv, args, isNew) => {
   moved(a, name, thisv);
   // once general it stays so
-  const node = a.now, general = () => generalCall(a, c, i, name, thisv, isNew ? args : turned(a, c, i, name, thisv, args), isNew);
+  const node = a.now, general = () => generalCall(a, c, i, name, thisv, isNew ? args : turned(a, c, i, name, thisv, args), isNew, true);
   if (node?.general) return general();
   try {
     const r = modelled(a, c, i, name, thisv, args, isNew);

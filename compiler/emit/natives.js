@@ -1,5 +1,5 @@
 import { AV, ANY, U, N, T, F, S, I, D, NAN, NZ, NUM, O, SYM, BIG, ELEMENTS, buffers, UNDEF, STRING, NUMBER, BOOLEAN, LENGTH, join, constOf, isBot, isTyped, int, withFlags, objOf } from '../analyze/value.js';
-import { hintOf, turns, regexOf } from '../analyze/natives.js';
+import { hintOf, turns, regexOf, INTO } from '../analyze/natives.js';
 import { valueRep, SIZE, CTYPE } from './layout.js';
 import { KIND } from './index.js';
 
@@ -330,7 +330,6 @@ for (const [ x, f ] of [ [ 'String.prototype.toString', S ], [ 'String.prototype
 for (const x of [ 'error', 'warn', 'info', 'debug' ]) table['console.' + x] = table['console.log'];
 
 // typed arrays made of a list with a layout or filled from it: the numbers are stored without a list in between
-const INTO = new RegExp(`^(${Object.keys(ELEMENTS).join('|')})(\\.from|\\.prototype\\.set)?$`);
 const store = (b, kinds, to, at, list, count) => {
   const { slot, rep, elem, classes } = arr(b, list), near = classes.every(x => x.near);
   if (isBot(elem)) return;
