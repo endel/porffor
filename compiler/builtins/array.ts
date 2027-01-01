@@ -444,7 +444,7 @@ export const __Porffor_array_lengthEntry = (arr: any[]): i32 => {
   const entryPtr: i32 = __Porffor_object_lookup(u, 'length', __Porffor_object_hash('length'));
   if (entryPtr != 0) {
     const len: number = arr.length;
-    Porffor.IR.storeUnF64(entryPtr, 8, len);
+    Porffor.IR.storeUnJv(entryPtr, 8, len);
     Porffor.IR.storeU8(entryPtr, 17, Porffor.TYPES.number);
   }
 

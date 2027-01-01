@@ -2703,7 +2703,7 @@ const tidy = s => s.replace(/\b(?:porf_unpack|up_obj|up_num)\((?:porf_pack|pk_ob
   .replace(/\b(?:porf_pack|pk_obj|pk_num)\((\w+)\) (==|!=) NULL_B\b/g, (_, x, op) => `${op === '==' ? '' : '!'}JISNULL(${x})`)
   .replace(/\((?:porf_pack|pk_obj|pk_num)\((\w+)\) >> 43\) == \(PROXY_B >> 43\)/g, `$1.type == ${TYPES.proxy}`)
   .replace(/\b(?:porf_pack|pk_obj|pk_num)\((\w+)\) (==|!=) TDZ_B\b/g, `$1.type $2 ${TYPES.__porffor_closureenv}`)
-  .replace(/\(u32\)(?:porf_pack|pk_obj|pk_num)\((\w+)\)/g, '(u32)$1.val');
+  .replace(/\(u32\)pk_obj\((\w+)\)/g, 'JA($1)').replace(/\(u32\)(?:porf_pack|pk_num)\((\w+)\)/g, 'JP($1)');
 const bits = ({ rep, code }) => rep === 'f64' ? `BD(${code})` : rep === 'i64' || rep === 'box' || rep === 'ti' ? `(u64)(${code})` : `(u64)(u32)(${code})`;
 const unbits = (rep, code) => rep === 'f64' ? `DB(${code})` : rep === 'box' || rep === 'ti' ? code : `(${CTYPE[rep]})${code}`;
 

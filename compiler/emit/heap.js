@@ -111,24 +111,24 @@ static inline __attribute__((always_inline)) double CANON(double d) { if (UNLIKE
 static inline __attribute__((always_inline)) u64 BDC(double d) { return BD(CANON(d)); }
 static inline __attribute__((always_inline)) u64 BDU(double d) { return BD(d) == UNDEF_N ? JV_UNDEFINED_BITS : BDC(d); }
 static inline __attribute__((always_inline)) double UD(u64 x) { return x == JV_ZERO_BITS ? 0.0 : DB(x); }
-static inline __attribute__((always_inline)) u64 pk_obj(jsval v) { return JV_PATTERN | (u64)v.type << 43 | (u32)v.val; }
-static inline __attribute__((always_inline)) jsval up_obj(u64 b) { return (jsval){ (f64)(u32)b, (b >> 43) & 0xFF }; }
-static inline __attribute__((always_inline)) u64 pk_num(jsval v) { return v.val == v.val ? BD(v.val) : 0x7FF8000000000000ull; }
-static inline __attribute__((always_inline)) jsval up_num(u64 b) { return porf_box_num(UD(b)); }
+static inline __attribute__((always_inline)) u64 pk_obj(jsval v) { return v.b; }
+static inline __attribute__((always_inline)) jsval up_obj(u64 b) { return JVR(b); }
+static inline __attribute__((always_inline)) u64 pk_num(jsval v) { return v.b; }
+static inline __attribute__((always_inline)) jsval up_num(u64 b) { return JVR(b == JV_ZERO_BITS ? 0 : b); }
 // see passedOver: of the language and only for new, which no other is
 #define REFUSED(x) (ISFUNC(x) && (porf_fnflags[*(const u32*)(MEM + (u32)(x))] & 0xA0) == 0xA0)
 static COLD int one_of(u32 x, const u32* l, u32 n) { while (n--) if (*l++ == x) return 1; return 0; }
 static COLD __attribute__((noreturn)) void throw_nil(u64 null, u32 a, u32 b, i32 type) { porf_throw_new(type, null ? a : b); __builtin_unreachable(); }
 static inline __attribute__((always_inline)) int JISTYPED(jsval x) { return x.type == ${TYPES.__porffor_typed}; }
-static inline __attribute__((always_inline)) int JISSTR(jsval x) { return (x.type | 0x80) == ${TYPES.bytestring}; }
+static inline __attribute__((always_inline)) int JISSTR(jsval x) { return ISSTR(x.b); }
 static inline __attribute__((always_inline)) int JISBOOL(jsval x) { return x.type == ${TYPES.boolean}; }
 static inline __attribute__((always_inline)) int JISNUM(jsval x) { return x.type == ${TYPES.number}; }
 static inline __attribute__((always_inline)) int JISFUNC(jsval x) { return x.type == ${TYPES.function}; }
 // false when no conversion to a primitive is needed, null can still be there
-static inline __attribute__((always_inline)) int JMAYOBJECT(jsval x) { return x.type > ${TYPES.symbol} && (x.type | 0x80) != ${TYPES.bytestring}; }
-static inline __attribute__((always_inline)) int JISNULL(jsval x) { return x.type == ${TYPES.object} && x.val == 0; }
-static inline __attribute__((always_inline)) int JISNIL(jsval x) { return x.type == ${TYPES.undefined} || (x.type == ${TYPES.object} && x.val == 0); }
-static inline __attribute__((always_inline)) int JISOBJECT(jsval x) { return x.type > ${TYPES.symbol} && (x.type | 0x80) != ${TYPES.bytestring} && !(x.type == ${TYPES.object} && x.val == 0); }
+static inline __attribute__((always_inline)) int JMAYOBJECT(jsval x) { const u32 t = (u32)(x.b >> 43) & 0xFF; return x.b >= JV_PATTERN && t > ${TYPES.symbol} && (t | 0x80) != ${TYPES.bytestring}; }
+static inline __attribute__((always_inline)) int JISNULL(jsval x) { return x.b == NULL_B; }
+static inline __attribute__((always_inline)) int JISNIL(jsval x) { return ISNIL(x.b); }
+static inline __attribute__((always_inline)) int JISOBJECT(jsval x) { return ISOBJECT(x.b); }
 #define JSLEN(x) (*(u32*)(MEM + (u32)(x).val))
 #define JUD(x) ((x).val)
 // out of line, asked at very many places
@@ -397,7 +397,7 @@ static inline __attribute__((always_inline)) int box_true(u64 x) { return ISTYPE
 #define near_true box_true
 static NOINLINE int box_seq_slow(u64 a, u64 b) { return porf_strict_eq(porf_unpack(a), porf_unpack(b)); }
 static NOINLINE int jv_seq_slow(jsval a, jsval b) { return porf_strict_eq(a, b); }
-static inline __attribute__((always_inline)) int jv_seq(jsval a, jsval b) { return a.type == b.type && (a.val == b.val || porf_jv_is_num(a)) ? a.val == b.val : jv_seq_slow(a, b); }
+static inline __attribute__((always_inline)) int jv_seq(jsval a, jsval b) { if (a.b == b.b) return a.b != JV_NAN; return porf_deep(a) && porf_deep(b) && jv_seq_slow(a, b); }
 static inline __attribute__((always_inline)) int box_seq(u64 a, u64 b) { return a == b ? a != 0x7FF8000000000000ull : ISTYPED(a) ? 0 : box_seq_slow(a, b); }
 static NOINLINE int box_eq(u64 a, u64 b) {
   if (ISTYPED(a) || ISTYPED(b)) return a == b;

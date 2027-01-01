@@ -555,7 +555,7 @@ ${cases}  }
     const vals = values.map(x => this.hold(x));
     const o = this.hold(this.lib('__Porffor_object_new', [ num32(Math.max(keys.length, 2)) ], OBJECT)), p = `(u32)${o.code}.val`;
     if (keys.length) {
-      vals.forEach((v, i) => this.line(`*(f64*)(MEM + ${p} + ${24 + i * 8 + (i >> 3 << 3)}u) = ${v.code}.val; *(u8*)(MEM + ${p} + ${16 + i + (i >> 3 << 6)}u) = (u8)${v.code}.type;`));
+      vals.forEach((v, i) => this.line(`*(jsval*)(MEM + ${p} + ${24 + i * 8 + (i >> 3 << 3)}u) = ${v.code}; *(u8*)(MEM + ${p} + ${16 + i + (i >> 3 << 6)}u) = (u8)${v.code}.type;`));
       this.line(`*(u16*)(MEM + ${p}) = ${keys.length};`);
       const names = () => this.arrayOf(keys.map(value => ({ type: 'Literal', value })));
       const site = this.once() ? null : link.site(this.f);

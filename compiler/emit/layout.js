@@ -313,7 +313,6 @@ export class Layout {
       const vars = [ ...e.vars.values() ].filter(s => !this.isConst(s.av) && !isBot(s.av));
       for (const s of vars) {
         const g = this.group(s);
-        if (this.repOf(g) === 'box' && s.av.f & (O | BIG | SYM) && !g.grows) g.rep = 'jv';
       }
       for (const s of vars.sort((x, y) => SIZE[this.repOf(y.group)] - SIZE[this.repOf(x.group)])) {
         const n = SIZE[this.repOf(s.group)];

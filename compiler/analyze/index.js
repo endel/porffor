@@ -3711,7 +3711,7 @@ export class Analysis {
       }
       case 'rawelem': case 'anyelem': return ANY;
       case 'libget': case 'libcall': return ANY;
-      case 'intrinsic': return i.x.path === 'as' || i.x.path === 'get' || i.x.path === 'call' || /^coroutine/.test(i.x.path) || /^IR\.loadJv$/.test(i.x.path) ? ANY : /^(fast|array\.has|hasLength|isPrototype|object\.maybe)/.test(i.x.path) ? BOOLEAN : UNDEF;
+      case 'intrinsic': return i.x.path === 'as' || i.x.path === 'get' || i.x.path === 'call' || /^coroutine/.test(i.x.path) || /^IR\.load(Un)?Jv$/.test(i.x.path) ? ANY : /^(fast|array\.has|hasLength|isPrototype|object\.maybe)/.test(i.x.path) ? BOOLEAN : UNDEF;
     }
   }
   nodeOf(i) { return i.node ??= { start: i.id }; }

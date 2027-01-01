@@ -4181,11 +4181,11 @@ export const __Porffor_regex_interpretFrom = (regexp: RegExp, input: any, mode: 
   if (Porffor.fastAnd(root != 0, root == __Porffor_regex_resultRoot, Porffor.IR.loadU16(resProps, 2) >= had + 3)) {
     const values: i32 = Porffor.IR.loadI32(resProps, 12);
     const at: any = matchStart;
-    Porffor.IR.storeF64(__Porffor_object_valueAt(values, had), 0, at);
+    Porffor.IR.storeJv(__Porffor_object_valueAt(values, had), 0, at);
     Porffor.IR.storeU8(__Porffor_object_typeAt(values, had), 0, Porffor.TYPES.number);
-    Porffor.IR.storeF64(__Porffor_object_valueAt(values, had + 1), 0, input);
+    Porffor.IR.storeJv(__Porffor_object_valueAt(values, had + 1), 0, input);
     Porffor.IR.storeU8(__Porffor_object_typeAt(values, had + 1), 0, Porffor.type(input));
-    Porffor.IR.storeF64(__Porffor_object_valueAt(values, had + 2), 0, groups);
+    Porffor.IR.storeJv(__Porffor_object_valueAt(values, had + 2), 0, groups);
     Porffor.IR.storeU8(__Porffor_object_typeAt(values, had + 2), 0, Porffor.type(groups));
     Porffor.IR.storeU16(resProps, 0, had + 3);
     Porffor.IR.storeU16(resProps, 6, __Porffor_regex_resultShape);

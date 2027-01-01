@@ -103,7 +103,7 @@ export default (Body, Emitter) => {
   const KINDS = { callm: 'method', getprop: 'get', setprop: 'set' };
   B.guessable = function (p, i) { const k = i.op === 'callm' ? i.x.key : i.x; return this.placeIn(p, k, i.op === 'setprop') !== -1 || !!this.em.directly(p, k, KINDS[i.op]); };
   B.inGuess = function ({ n, guess }) { return `(u32)(*(const u16*)(MEM + lo${n} + 6u) - ${guess.lo}u) < ${guess.n}u`; };
-  B.guessed = function (l, k) { const i = this.placeIn(l.guess, k); return [ `*(f64*)(lv${l.n} + ${valueAt(i)})`, `lv${l.n}[${typeAt(i)}]` ]; };
+  B.guessed = function (l, k) { const i = this.placeIn(l.guess, k); return [ `*(jsval*)(lv${l.n} + ${valueAt(i)})`, `lv${l.n}[${typeAt(i)}]` ]; };
   B.lookUpGuess = function (l, of) {
     const { n, guess, table } = l, first = `porf_looks + *(const u32*)(MEM + ${l.site} + 40u)`;
     if (of) { const o = this.jv(this.val(of)), x = /^\w+$/.test(o) ? o : this.temp('jsval', o); this.line(`lo${n} = ${x}.type == ${TYPES.object} ? (u32)${x}.val : 0u;`); }
@@ -135,7 +135,7 @@ export default (Body, Emitter) => {
     if (!d) {
       const [ value, type ] = this.guessed(l, k);
       this.line(`if (LIKELY(le${n} == NULL && ${type} == ${TYPES.function})) {`);
-      const f = this.temp('jsval', `porf_box(${value}, ${TYPES.function})`);
+      const f = this.temp('jsval', value);
       this.line(`${out} = ${this.jv(this.callFound({ av: ANY, rep: 'jv', code: f }, k, self, vals, ANY, on))};`);
     } else {
       this.line(`if (LIKELY(${this.stillSo(l, k, d)})) {`);

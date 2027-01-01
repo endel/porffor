@@ -497,8 +497,8 @@ export default (Body, Emitter) => {
     if (l.guess) {
       const [ value, type ] = this.guessed(l, i.x);
       this.line(`if (LIKELY(le${n} == NULL${grown ? ` && !ISROPE(v${grown.id})` : ''})) {`);
-      if (read) this.assign(i, { av: this.full(i), rep: 'jv', code: `porf_box(${value}, ${type})` });
-      else this.line(`${value} = ${v.code}.val; ${type} = (u8)${v.code}.type;\nif (porf_gc_type_can_reference((i32)${v.code}.type)) porf_gc_card_inline(lo${n});`);
+      if (read) this.assign(i, { av: this.full(i), rep: 'jv', code: value });
+      else this.line(`${value} = ${v.code}; ${type} = (u8)${v.code}.type;\nif (porf_gc_type_can_reference((i32)${v.code}.type)) porf_gc_card_inline(lo${n});`);
       if (!l.table || grown) {
         this.line(l.table ? `} else if (le${n} == NULL) {` : '} else {');
         if (read && this.fast && this.v.checks.has(i)) this.line(this.exit(i));
@@ -519,7 +519,7 @@ export default (Body, Emitter) => {
     this.line(`if (LIKELY(${this.stillSo(l, i.x, d)}${grown ? ` && !ISROPE(v${grown.id})` : ''})) {`);
     if (field !== null) {
       const [ value, type ] = this.guessed(l, field);
-      this.assign(i, { av: this.full(i), rep: 'jv', code: `porf_box(${value}, ${type})` });
+      this.assign(i, { av: this.full(i), rep: 'jv', code: value });
     } else {
       const out = this.temp('jsval', 'JV_UNDEFINED');
       this.direct(l, d, o, read ? [] : [ v ], out);
@@ -539,9 +539,9 @@ export default (Body, Emitter) => {
     const at = this.temp('u32', `*(const u16*)(le${n} + ${12 + k * 4})`), type = `lv${n}[*(const u16*)(le${n} + ${14 + k * 4})]`;
     const leave = read && this.fast && this.v.checks.has(i);
     this.line(leave ? `if (UNLIKELY(${at} < 2)) ${this.exit(i)}` : `if (LIKELY(${at} > 1${grown ? ` && !ISROPE(v${grown.id})` : ''})) {`);
-    if (read) this.assign(i, { av: this.full(i), rep: 'jv', code: `porf_box(*(const f64*)(lv${n} + ${at}), ${type})` });
+    if (read) this.assign(i, { av: this.full(i), rep: 'jv', code: `*(const jsval*)(lv${n} + ${at})` });
     else {
-      this.line(`*(f64*)(lv${n} + ${at}) = ${v.code}.val; ${type} = (u8)${v.code}.type;`);
+      this.line(`*(jsval*)(lv${n} + ${at}) = ${v.code}; ${type} = (u8)${v.code}.type;`);
       this.line(`if (porf_gc_type_can_reference((i32)${v.code}.type)) porf_gc_card_inline(lo${n});`);
     }
     if (leave) return;
@@ -1002,7 +1002,7 @@ export default (Body, Emitter) => {
     const p = `(u32)${this.em.conv(this.val(o), 'box')}`;
     return { test: `${shape} > 0xffffu && *(u16*)(MEM + ${p} + 6) == (u16)${shape}`, get: () => {
       const v = this.temp('u32', `*(u32*)(MEM + ${p} + 12)`), n = `(${at} >> 3)`;
-      return { av: ANY, rep: 'box', code: `porf_pack(porf_box(*(f64*)(MEM + ${v} + 8 + ${at} * 8ull + ${n} * 8ull), MEM[${v} + ${at} + ${n} * 64ull]))` };
+      return { av: ANY, rep: 'box', code: `*(u64*)(MEM + ${v} + 8 + ${at} * 8ull + ${n} * 8ull)` };
     } };
   };
   B.keysOf = function (v, shape = null) {

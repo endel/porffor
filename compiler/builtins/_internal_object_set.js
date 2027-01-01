@@ -102,7 +102,7 @@ export const ${name} = (_obj: any, key: any, value: any): any => {
     if (Porffor.IR.loadU8(_obj, 4) & 0b10000) __Porffor_object_guard(_obj, key = ecma262.ToPropertyKey(key), 0);
     const entryPtr: i32 = __Porffor_object_knownEntry(_obj, key);
     if (entryPtr != 0) if ((Porffor.IR.loadU8(entryPtr, 16) & 0b1001) == 0b1000) {
-      Porffor.IR.storeUnF64(entryPtr, 8, value);
+      Porffor.IR.storeUnJv(entryPtr, 8, value);
       Porffor.IR.storeU8(entryPtr, 17, Porffor.type(value));
       Porffor.IR.gcBarrierValue(_obj, Porffor.TYPES.object, value);
       return value;
@@ -112,7 +112,7 @@ export const ${name} = (_obj: any, key: any, value: any): any => {
     if (Porffor.fastAnd(at > 0, (at & 0x90000) == 0x80000)) {
       const i: i32 = (at & 0xffff) - 1;
       const values: i32 = Porffor.IR.loadI32(_obj, 12);
-      Porffor.IR.storeF64(__Porffor_object_valueAt(values, i), 0, value);
+      Porffor.IR.storeJv(__Porffor_object_valueAt(values, i), 0, value);
       Porffor.IR.storeU8(__Porffor_object_typeAt(values, i), 0, Porffor.type(value));
       Porffor.IR.gcBarrierValue(_obj, Porffor.TYPES.object, value);
       return value;
