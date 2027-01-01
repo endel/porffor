@@ -177,7 +177,8 @@ export default (Body, Emitter, typeOfAV) => {
     const site = !this.once() && (t == null || REMEMBERED.has(t)) ? this.link.site(this.f) : null;
     if (!site) return this.lib('__Porffor_object_get_withHash', [ o, key, num32(hash) ], av);
     const read = this.link.call('__Porffor_object_get_ic', [ o, piece(C.i32, `(i32)${this.pointerOf(key)}`), site ].map(x => this.arg(x)));
-    return this.result(this.near() ? { ...read, text: read.text.replace('porf_ic_get(', method ? 'porf_ic_method(' : 'porf_ic_near(') } : read, av);
+    const how = this.near() ? method ? 'porf_ic_method(' : 'porf_ic_near(' : method ? 'porf_ic_up(' : null;
+    return this.result(how ? { ...read, text: read.text.replace('porf_ic_get(', how) } : read, av);
   };
   B.superOf = function (home, k, self, done, av) {
     const hash = typeof k === 'string' && String(Number(k)) !== k ? hashOf(k) : null, site = hash !== null && !this.once() && this.link.site(this.f);
