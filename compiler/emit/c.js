@@ -19,11 +19,11 @@ export const convert = (to, { type, text }) => {
 };
 
 export const packedList = args => `(jsbits[]){ ${args.map(x => { const a = convert(C.jsval, x), m = /^(?:porf_unpack|up_obj|up_num)\((\w+)\)$/.exec(a); return m ? m[1] : `porf_pack(${a})`; }).join(', ') || 'JV_UNDEFINED_BITS'} }`;
-// calls with up to this many arguments pass them in registers
-export const REGISTERS = 4;
+// calls with up to this many arguments go through a function of the runtime, with up to that many straight to the callee's thunk
+export const REGISTERS = 4, DIRECT = 10;
 // target: called with new, list: an array with all arguments
 export const callValue = (f, self, args, { target = null, list = null } = {}) => {
   const [ fn, on, newt ] = [ f, self, target ?? undef ].map(x => convert(C.jsval, x));
   return piece(C.jsval, list ? `porf_call_dynamic_arr(${fn}, ${on}, ${newt}, ${convert(C.jsval, list)})` :
-    !target && args.length <= REGISTERS ? `porf_call${args.length}(${[ fn, on, ...args.map(x => convert(C.jsval, x)) ].join(', ')})` : `porf_call_dynamic(${fn}, ${on}, ${newt}, ${args.length}, ${packedList(args)})`);
+    !target && args.length <= DIRECT ? `porf_call${args.length}(${[ fn, on, ...args.map(x => convert(C.jsval, x)) ].join(', ')})` : `porf_call_dynamic(${fn}, ${on}, ${newt}, ${args.length}, ${packedList(args)})`);
 };

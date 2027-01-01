@@ -1,6 +1,6 @@
 // a linked program to C, with the runtime below
 import { TYPES, TYPE_NAMES, ITERATOR_TYPES, TYPED_ARRAY_TYPES } from './types.js';
-import { C, REGISTERS, written } from './emit/c.js';
+import { C, REGISTERS, DIRECT, written } from './emit/c.js';
 
 // ieee 754 binary64
 const ieee754Buffer = new Float64Array(1);
@@ -49,7 +49,7 @@ const SPLIT_BYTES = 128 * 1024;
 // programs with this many functions compile while they render
 export const STREAM_FUNCS = 2000;
 const INLINE_BYTES = 2048;
-const CALLS = [ 'porf_call_dynamic', 'porf_call_dynamic_arr', 'porf_invoke', 'porf_async_call_sync', 'porf_coro_start', 'porf_coro_dispatch', 'porf_coro_frame_bytes', 'porf_promise_settled', 'porf_thk_rel', 'porf_thk_ptr', 'porf_thk_count', 'porf_thk_slow',
+const CALLS = [ 'porf_call_dynamic', 'porf_call_dynamic_arr', 'porf_invoke', 'porf_async_call_sync', 'porf_coro_start', 'porf_coro_dispatch', 'porf_coro_frame_bytes', 'porf_promise_settled', 'porf_thk_rel', 'porf_thk_ptr', 'porf_thk_slow', 'porf_thk_none',
   '__Porffor_coroutine_resume', '__Porffor_coroutine_value', '__Porffor_coroutine_raw', '__Porffor_coroutine_awaiting', '__Porffor_coroutine_setRaw', '__Porffor_coroutine_callee',
   ...Array.from({ length: REGISTERS + 1 }, (_, n) => [ `porf_call${n}`, `porf_call_nonfn${n}` ]).flat() ];
 // matchers of regular expressions take four times as long to compile as other C
@@ -284,15 +284,18 @@ export default ({ funcs, data = [], dataUnits = [], variables = [], entry = null
   const needsCoro = f => !!(f && (f.generator || (f.async && f.hasAwait)));
   const isSyncAsync = f => !!(f && f.async && !f.generator && !needsCoro(f));
   const fnFlags = f => f ? (coroFlags(f) | (f.returnType != null ? 1 << 3 : 0) | (f.constr ? 1 << 4 : 0) | (f.internal ? 1 << 5 : 0) | (f.constr && !f.strict && !f.internal ? 1 << 6 : 0) | (f.onlyConstr ? 1 << 7 : 0)) : 0;
-  // dynamic calls with few args pass them in registers to a per-func thunk, found through a table
-  // callee, argument count and this fill the rest of the argument registers
+  // calls of unknown functions go to a thunk each function has, found through a table. up to REGISTERS arguments are always
+  // passed, up to DIRECT where a call has more: thunks of functions with more parameters look at how many there are first
   const DYN_REGS = REGISTERS;
   const hasParam = (f, name) => f.params.some(p => p.name === name);
   const dynRegThunk = f => f.indirect && coroKind(f) === 0 && !hasParam(f, '#rest') && !hasParam(f, '#allargs');
   const dynRegs = (n = DYN_REGS) => Array.from({ length: n }, (_, j) => `jsval a${j}`);
   const dynCallParams = n => [ 'jsval fn', 'jsval thisv', ...dynRegs(n) ].join(', ');
-  const dynThunkParams = [ 'u64 ra', 'jsval thisv', ...dynRegs() ].join(', ');
-  const dynHead = (rec, argc, thisv) => `(u64)(${rec}) | ((u64)(${argc}) << 32), ${thisv}`;
+  // the callee's value is passed on in the register it came in
+  const dynThunkParams = [ 'f64 at', 'u64 ra', 'jsval thisv', ...dynRegs() ].join(', ');
+  const wideThunkParams = [ 'f64 at', 'u64 ra', 'jsval thisv', ...dynRegs(DIRECT) ].join(', ');
+  const plainParams = f => f.params.reduce((n, p) => n + (p.name[0] !== '#'), 0);
+  const dynHead = (at, rec, argc, thisv) => `${at}, (u64)(${rec}) | ((u64)(${argc}) << 32), ${thisv}`;
   const dynTableDecls = () => `#if PORF_THK_REL
 extern const i32 porf_thk_rel[] __attribute__((visibility("hidden")));
 #define porf_thk_of(idx) ((porf_thk_t)((const char*)porf_thk_rel + porf_thk_rel[idx]))
@@ -300,8 +303,15 @@ extern const i32 porf_thk_rel[] __attribute__((visibility("hidden")));
 extern const porf_thk_t porf_thk_ptr[];
 #define porf_thk_of(idx) (porf_thk_ptr[idx])
 #endif
-extern const u32 porf_thk_count;
-${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_call_nonfn${n}(${dynCallParams(n)});\n`).join('')}`;
+PORF_CC jsval porf_thk_none(${wideThunkParams});
+${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE PORF_CC jsval porf_call_nonfn${n}(${dynCallParams(n)});\n`).join('')}${
+    Array.from({ length: DIRECT - DYN_REGS }, (_, k) => k + DYN_REGS + 1).map(n => `static PORF_ALWAYS_INLINE jsval porf_call${n}(${dynCallParams(n)}) {
+  const int is = porf_jv_type(fn) == ${TYPES.function};
+  const u32 rec = (u32)fn.val;
+  const porf_thk_t to = __builtin_expect(is, 1) ? porf_thk_of(*(const u32*)(MEM + rec)) : (porf_thk_t)porf_thk_none;
+  return ((PORF_CC jsval (*)(${[ 'f64', 'u64', 'jsval', ...dynRegs(n).map(() => 'jsval') ].join(', ')}))to)(${dynHead('fn.val', 'is ? rec : (u32)porf_jv_type(fn)', n, 'thisv')}, ${dynRegs(n).map((_, j) => `a${j}`).join(', ')});
+}
+`).join('')}`;
   const dynCallDefs = () => {
     let out = '';
     for (let n = 0; n <= DYN_REGS; n++) {
@@ -309,9 +319,7 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
       out += `${split ? '' : 'static inline '}PORF_CC jsval porf_call${n}(${dynCallParams(n)}) {
   if (__builtin_expect(porf_jv_type(fn) != ${TYPES.function}, 0)) return porf_call_nonfn${n}(fn, thisv${regs.slice(0, n).map(x => ', ' + x).join('')});
   const u32 rec = (u32)fn.val;
-  const u32 idx = *(u32*)(MEM + rec);
-  if (__builtin_expect(idx >= porf_thk_count, 0)) porf_unreachable("bad function index");
-  return porf_thk_of(idx)(${dynHead('rec', n, 'thisv')}, ${regs.join(', ')});
+  return porf_thk_of(*(const u32*)(MEM + rec))(${dynHead('fn.val', 'rec', n, 'thisv')}, ${regs.join(', ')});
 }
 `;
     }
@@ -629,24 +637,32 @@ ${Array.from({ length: DYN_REGS + 1 }, (_, n) => `${st}PORF_NOINLINE jsval porf_
   };
 
   // dynamic call thunks: slow path, trap, then one per function
-  const regsVoid = dynRegs().map((_, j) => `(void)a${j};`).join(' ');
-  const thunkBase = () => `${st}PORF_THK_ATTR PORF_CC jsval porf_thk_slow(${dynThunkParams}) {
-  jsbits argv[${DYN_REGS}] = { ${dynRegs().map((_, j) => `porf_pack(a${j})`).join(', ')} };
-  return porf_call_dynamic(porf_box((f64)(u32)ra, ${TYPES.function}), thisv, JV_UNDEFINED, (i32)(ra >> 32), argv);
+  const regsVoid = (n = DYN_REGS) => `(void)at; ${dynRegs(n).map((_, j) => `(void)a${j};`).join(' ')}`;
+  const packWide = `  const u32 argc = (u32)(ra >> 32);
+  jsbits argv[${DIRECT}];
+  ${dynRegs().map((_, j) => `argv[${j}] = porf_pack(a${j});`).join(' ')}
+${Array.from({ length: DIRECT - DYN_REGS }, (_, k) => `  if (argc > ${k + DYN_REGS}u) argv[${k + DYN_REGS}] = porf_pack(a${k + DYN_REGS});\n`).join('')}`;
+  const thunkBase = () => `${st}PORF_THK_ATTR PORF_CC jsval porf_thk_slow(${wideThunkParams}) {
+${packWide}  return porf_call_dynamic(porf_box(at, ${TYPES.function}), thisv, JV_UNDEFINED, (i32)argc, argv);
+}
+// proxies and what can't be called, with more arguments than there is a porf_call_nonfn for
+PORF_THK_ATTR PORF_CC jsval porf_thk_none(${wideThunkParams}) {
+${packWide}  return porf_call_dynamic(porf_box(at, (i32)(u32)ra), thisv, JV_UNDEFINED, (i32)argc, argv);
 }
 ${st}PORF_THK_ATTR PORF_CC jsval porf_thk_bad(${dynThunkParams}) {
-  (void)ra; (void)thisv; ${regsVoid}
+  (void)ra; (void)thisv; ${regsVoid()}
   porf_unreachable("uncompiled function");
   return JV_UNDEFINED;
 }
 `;
   const thunkName = (f, i) => dynRegThunk(f) ? `porf_thk_${i}` : f.indirect || needsCoro(f) || isSyncAsync(f) ? 'porf_thk_slow' : 'porf_thk_bad';
-  const thunkText = (f, i) => `${st}PORF_THK_ATTR PORF_CC jsval porf_thk_${i}(${dynThunkParams}) { (void)ra; (void)thisv; ${regsVoid} ${calling.has(f.index) ? 'PORF_STACK(); ' : ''}${dynInvokeCall(f, {
+  const thunkWide = (f, i) => thunkName(f, i) === 'porf_thk_slow' || dynRegThunk(f) && plainParams(f) > DYN_REGS;
+  const thunkText = (f, i) => `${st}PORF_THK_ATTR PORF_CC jsval porf_thk_${i}(${thunkWide(f, i) ? wideThunkParams : dynThunkParams}) { (void)ra; (void)thisv; ${regsVoid(thunkWide(f, i) ? DIRECT : DYN_REGS)} ${calling.has(f.index) ? 'PORF_STACK(); ' : ''}${dynInvokeCall(f, {
     env: '(*(u32*)(MEM + (u32)ra + 4))',
     thisv: 'thisv',
-    callee: `porf_box((f64)(u32)ra, ${TYPES.function})`,
+    callee: `porf_box(at, ${TYPES.function})`,
     newtv: 'JV_UNDEFINED',
-    arg: j => j < DYN_REGS ? `a${j}` : 'JV_UNDEFINED'
+    arg: j => j < DYN_REGS ? `a${j}` : j < DIRECT ? `((u32)(ra >> 32) > ${j}u ? a${j} : JV_UNDEFINED)` : 'JV_UNDEFINED'
   })} }\n`;
 
   // raw c may call the link prototypes
@@ -1138,12 +1154,11 @@ __asm__(".pushsection .rodata.porf_thk_rel,\\"a\\"\\n.p2align 2\\n.globl " PORF_
 ${runs(thkOf).map(([ x, n ]) => `  "${n > 1 ? `.rept ${n}\\n` : ''}.long " PORF_ASYM(${x}) " - " PORF_ASYM(porf_thk_rel) "\\n${n > 1 ? '.endr\\n' : ''}"`).join('\n')}
   ".popsection\\n");
 #else
-${splitThunks ? [ ...new Set(thkOf) ].map(x => `PORF_CC jsval ${x}(${dynThunkParams});\n`).join('') : ''}const porf_thk_t porf_thk_ptr[] = { ${thkOf.join(', ') || 'porf_thk_bad'} };
+${splitThunks ? [ ...new Set(linkFuncs.map((f, i) => `PORF_CC jsval ${thkOf[i]}(${thunkWide(f, i) ? wideThunkParams : dynThunkParams});\n`)) ].join('') : ''}const porf_thk_t porf_thk_ptr[] = { ${linkFuncs.map((f, i) => (thunkWide(f, i) ? '(porf_thk_t)' : '') + thkOf[i]).join(', ') || 'porf_thk_bad'} };
 #endif
-const u32 porf_thk_count = ${linkFuncs.length}u;
 `);
     // proxies and throws
-    for (let n = 0; n <= DYN_REGS; n++) emit(`${st}PORF_NOINLINE jsval porf_call_nonfn${n}(${dynCallParams(n)}) {
+    for (let n = 0; n <= DYN_REGS; n++) emit(`${st}PORF_NOINLINE PORF_CC jsval porf_call_nonfn${n}(${dynCallParams(n)}) {
   ${proxyCall ? `if (porf_jv_type(fn) == ${TYPES.proxy}) {
     jsbits argv[${n || 1}] = { ${n ? dynRegs(n).map((_, j) => `porf_pack(a${j})`).join(', ') : '0'} };
     return porf_call_dynamic(fn, thisv, JV_UNDEFINED, ${n}, argv);
@@ -1162,7 +1177,7 @@ const u32 porf_thk_count = ${linkFuncs.length}u;
     const f = linkFuncs[i];
     invokeSlot.push(0);
     if (needsCoro(f) || (!f.indirect && !isSyncAsync(f))) continue;
-    if (dynRegThunk(f) && !hasParam(f, '#newtarget') && f.params.filter(p => p.name[0] !== '#').length <= DYN_REGS) continue;
+    if (dynRegThunk(f) && !hasParam(f, '#newtarget') && plainParams(f) <= DYN_REGS) continue;
     const call = dynInvokeCall(f, {
       env: 'env', thisv: 'thisv', callee: 'callee', newtv: 'newtv', argc: 'argc', argv: 'argv',
       arg: j => `porf_unpack(argc > ${j} ? argv[${j}] : JV_UNDEFINED_BITS)`
@@ -1182,7 +1197,7 @@ const u32 porf_thk_count = ${linkFuncs.length}u;
     emit('  switch (porf_invoke_shape[slot]) {\n');
     for (const [ call, shape ] of invokeShapes) emit(`    case ${shape}: ${call}\n`);
     emit('  }\n');
-    emit(`  return porf_thk_of(idx)(${dynHead('(u32)callee.val', '(u32)argc', 'thisv')}, ${dynRegs().map((_, j) => `argc > ${j} ? porf_unpack(argv[${j}]) : JV_UNDEFINED`).join(', ')});\n}\n`);
+    emit(`  return porf_thk_of(idx)(${dynHead('callee.val', '(u32)callee.val', '(u32)argc', 'thisv')}, ${dynRegs().map((_, j) => `argc > ${j} ? porf_unpack(argv[${j}]) : JV_UNDEFINED`).join(', ')});\n}\n`);
 
     if (usesCoro) {
       emit(`${st}jsval porf_coro_dispatch(porf_coro_call* call) {\n  switch (call->idx) {\n`);
