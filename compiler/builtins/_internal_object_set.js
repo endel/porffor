@@ -8,7 +8,8 @@ export default () => [ false, true ].map(strict => {
   const fast = dynamic => `    let slot: i32 = __Porffor_object_find(_obj, key, hash);
     if (slot != 0) {
       if ((__Porffor_object_slotFlags(_obj, slot - 1) & 0b1001) == 0b1000) {
-        __Porffor_object_slotWrite(_obj, slot - 1, value);
+${dynamic ? '' : `        if (Porffor.IR.loadU8(_obj, 4) & 0b10000) __Porffor_object_replaces(_obj, hash);
+`}        __Porffor_object_slotWrite(_obj, slot - 1, value);
 ${dynamic ? `        if (Porffor.IR.loadU16(_obj, 6) == 0) __Porffor_object_learnEntry(_obj, key, slot - 1);
 ` : ''}        return value;
       }
@@ -84,7 +85,8 @@ ${dynamic ? `    if (hash == 212292208) if (Porffor.strcmp(key, '__proto__')) if
 
     if (!(tail & 0b1000)) {
       ${fail('Cannot modify read-only property of object')}
-    }
+    }${dynamic ? '' : `
+    if (Porffor.IR.loadU8(obj, 4) & 0b10000) __Porffor_object_replaces(obj, hash);`}
   }
 
   __Porffor_object_slotWrite(obj, slot - 1, value);

@@ -9,6 +9,7 @@ import { cnum, KIND, FUNC_B, ARRAY_B, unpacked, packer, isWrapper } from './inde
 import { libraryName } from '../library/names.js';
 import ops, { ident, literal, memberAt } from './ops.js';
 import general, { hashOf } from './general.js';
+import guess from './guess.js';
 import { asked } from '../analyze/specialize.js';
 import { tested, isNumberName } from '../analyze/index.js';
 import { PRINTS, regexOf } from '../analyze/natives.js';
@@ -51,6 +52,7 @@ export default (Body, Emitter) => {
   const B = Body.prototype, E = Emitter.prototype;
   Object.assign(E, ops(B));
   general(Body, Emitter, typeOfAV);
+  guess(Body, Emitter);
 
   B.arg = function (v) {
     if ('text' in v) return v;
@@ -373,18 +375,22 @@ export default (Body, Emitter) => {
     for (const i of ssa.instrs) if (this.v.reach[i.b.id] && asks(i)) {
       const base = rootOf(i.a[0]);
       if (this.isConst(i.a[0])) continue;
-      let l = all.get(base);
-      if (!l) all.set(base, l = { base, of: [], reads: new Set(), writes: new Set(), methods: new Set(), accessors: new Set() });
+      if (!all.has(base)) all.set(base, new Map());
+      // what a class is known to have doesn't need the rest
+      const p = this.guessOf(base), guess = p && this.guessable(p, i) ? p : null, own = all.get(base);
+      let l = own.get(guess);
+      if (!l) own.set(guess, l = { base, guess, of: [], reads: new Set(), writes: new Set(), methods: new Set(), accessors: new Set() });
       l.of.push(i);
       if (i.op === 'callm') l.methods.add(i.x.key); else {
         (i.op === 'getprop' ? l.reads : l.writes).add(i.x);
         if (this.a.accessorsNamed(i.op === 'getprop' ? 'get' : 'set', i.x).length) l.accessors.add(i.x);
       }
     }
-    const looks = [ ...all.values() ].filter(l => (l.of.length > 1 || l.methods.size && (this.near() || this.repeats(l.of[0]))) && l.reads.size + l.writes.size + l.methods.size + l.accessors.size <= LOOK);
+    const size = l => l.reads.size + l.writes.size + l.methods.size + l.accessors.size;
+    const looks = [ ...all.values() ].flatMap(x => [ ...x.values() ]).filter(l => l.guess || (l.of.length > 1 || l.methods.size && (this.near() || this.repeats(l.of[0]))) && size(l) <= LOOK);
     if (!looks.length) return;
     looks.forEach((l, n) => { l.n = n; for (const i of l.of) at.set(i, l); });
-    const bases = new Map(looks.map(l => [ l.base, l ])), { blocks } = ssa, live = b => this.v.reach[b.id];
+    const bases = Map.groupBy(looks, l => l.base), { blocks } = ssa, live = b => this.v.reach[b.id];
     // 0: not looked up, 1: can have changed since, 2: as it was
     const none = new Set([ blocks[0] ]), quiet = new Map(), before = new Map();
     // what a conversion runs is followed by another look, see relooks
@@ -397,7 +403,7 @@ export default (Body, Emitter) => {
         const own = bases.get(i), l = at.get(i);
         if (l) { if (note) before.set(i, [ ...s ]); s[l.n] = 2; }
         if (l ? i.op === 'callm' : !calm(i)) s = s.map(x => Math.min(x, 1));
-        if (own) s[own.n] = 0;
+        if (own) for (const x of own) s[x.n] = 0;
       }
       return s;
     };
@@ -419,7 +425,7 @@ export default (Body, Emitter) => {
       let w = looks.map((_, n) => b.succs.some(s => live(s) && need.get(s)[n]));
       for (let k = b.ins.length - 1; k >= 0; k--) {
         const i = b.ins[k], l = at.get(i), own = bases.get(i);
-        if (own) w[own.n] = false;
+        if (own) for (const x of own) w[x.n] = false;
         if (l) {
           if (i.op === 'callm') w = w.map(() => false);
           if (note) this.looks.set(i, { l, state: before.get(i)[l.n], keep: looks.filter((_, n) => w[n]) });
@@ -440,12 +446,15 @@ export default (Body, Emitter) => {
     for (const l of looks) {
       l.keys = [ ...[ ...l.reads ].map(k => 'r' + k), ...[ ...l.writes ].map(k => 'w' + k), ...[ ...l.methods ].map(k => 'm' + k), ...[ ...l.accessors ].map(k => 'a' + k) ];
       l.fields = l.reads.size + l.writes.size;
-      l.site = this.link.look(this.f).text;
-      l.table = `static const u32 lk${l.n}[] = { ${[ l.site, l.fields, l.reads.size, l.methods.size, l.accessors.size, ...l.keys.flatMap(k => [ `(u32)${this.pointerOf(this.em.constV(k.slice(1)))}`, `${hashOf(k.slice(1))}u` ]) ].join(', ')} };`;
+      if (l.guess) l.guess.used = true;
+      // one that is alone goes the usual way when it isn't of the class
+      if (!l.guess || l.of.length > 1 && size(l) <= LOOK) l.site = this.link.look(this.f).text;
+      l.table = l.site && `static const u32 lk${l.n}[] = { ${[ l.site, l.fields, l.reads.size, l.methods.size, l.accessors.size, ...l.keys.flatMap(k => [ `(u32)${this.pointerOf(this.em.constV(k.slice(1)))}`, `${hashOf(k.slice(1))}u` ]) ].join(', ')} };`;
       vars.set(`lo${l.n}`, 'u32').set(`le${l.n}`, 'const u8 *').set(`lv${l.n}`, 'u8 *');
     }
   };
   B.lookUp = function (l, of = null) {
+    if (l.guess) return this.lookUpGuess(l, of);
     const { n, site } = l, shape = `*(const u16*)(MEM + lo${n} + 6u)`;
     if (of) {
       const o = this.jv(this.val(of)), x = /^\w+$/.test(o) ? o : this.temp('jsval', o);
@@ -458,7 +467,7 @@ export default (Body, Emitter) => {
   // of: also what the lookup doesn't have
   const placeOf = (l, k) => 12 + l.fields * 4 + (l.keys.indexOf(k) - l.fields) * 8;
   B.lookedMethod = function (l, k, of = null) {
-    const f = this.temp('jsval', `porf_look_method(le${l.n} + ${placeOf(l, 'm' + k)}, lo${l.n})`);
+    const f = this.temp('jsval', `${l.guess ? `le${l.n} == NULL ? JV_UNDEFINED : ` : ''}porf_look_method(le${l.n} + ${placeOf(l, 'm' + k)}, lo${l.n})`);
     if (of) {
       this.line(`if (UNLIKELY(${f}.type != ${TYPES.function})) {`);
       this.line(`${f} = ${this.jv(this.seldom(() => this.getAny(of, k)))};`);
@@ -467,7 +476,8 @@ export default (Body, Emitter) => {
     return { av: ANY, rep: 'jv', code: f };
   };
   B.lookAgain = function (looks) {
-    for (const { n } of looks) this.line(`{ const porf_looked now = porf_look_still(le${n}, lo${n}, lk${n}); le${n} = now.e; lv${n} = now.v; }`);
+    for (const l of looks) if (l.guess) this.guessAgain(l);
+    for (const { n, guess } of looks) if (!guess) this.line(`{ const porf_looked now = porf_look_still(le${n}, lo${n}, lk${n}); le${n} = now.e; lv${n} = now.v; }`);
   };
   B.notLooked = function ({ n }) { this.line(`lo${n} = 0u; le${n} = porf_looks; lv${n} = MEM;`); };
   B.looked = function (i, look, usual) {
@@ -483,6 +493,49 @@ export default (Body, Emitter) => {
   B.lookedIn = function (i, { l, state, keep }, v, grown, usual) {
     const { n } = l, read = i.op === 'getprop', k = l.keys.indexOf((read ? 'r' : 'w') + i.x);
     if (state < 2) this.lookUp(l, state === 0 ? i.a[0] : null);
+    if (l.guess && this.placeIn(l.guess, i.x, !read) === -1) return this.throughAccessor(i, l, k, keep, v, grown, usual);
+    if (l.guess) {
+      const [ value, type ] = this.guessed(l, i.x);
+      this.line(`if (LIKELY(le${n} == NULL${grown ? ` && !ISROPE(v${grown.id})` : ''})) {`);
+      if (read) this.assign(i, { av: this.full(i), rep: 'jv', code: `porf_box(${value}, ${type})` });
+      else this.line(`${value} = ${v.code}.val; ${type} = (u8)${v.code}.type;\nif (porf_gc_type_can_reference((i32)${v.code}.type)) porf_gc_card_inline(lo${n});`);
+      if (!l.table || grown) {
+        this.line(l.table ? `} else if (le${n} == NULL) {` : '} else {');
+        if (read && this.fast && this.v.checks.has(i)) this.line(this.exit(i));
+        else { this.seldom(() => usual(v)); this.lookAgain(keep); }
+        if (!l.table) return this.line('}');
+      }
+      this.line('} else {');
+      this.lookedAt(i, l, k, keep, v, grown, usual);
+      return this.line('}');
+    }
+    this.lookedAt(i, l, k, keep, v, grown, usual);
+  };
+  // a field of an object of a known class that is got or set by a function it inherits
+  B.throughAccessor = function (i, l, k, keep, v, grown, usual) {
+    const read = i.op === 'getprop', d = this.em.directly(l.guess, i.x, read ? 'get' : 'set'), field = read ? this.onlyReads(l.guess, d) : null;
+    const other = () => { if (read && this.fast && this.v.checks.has(i)) return this.line(this.exit(i)); this.seldom(() => usual(v)); this.lookAgain(keep); };
+    const o = field === null ? this.hold(this.val(i.a[0])) : null;
+    this.line(`if (LIKELY(${this.stillSo(l, i.x, d)}${grown ? ` && !ISROPE(v${grown.id})` : ''})) {`);
+    if (field !== null) {
+      const [ value, type ] = this.guessed(l, field);
+      this.assign(i, { av: this.full(i), rep: 'jv', code: `porf_box(${value}, ${type})` });
+    } else {
+      const out = this.temp('jsval', 'JV_UNDEFINED');
+      this.direct(l, d, o, read ? [] : [ v ], out);
+      if (read) this.assign(i, { av: this.full(i), rep: 'jv', code: out });
+      this.lookAgain(keep);
+    }
+    if (l.table && !grown) {
+      this.line(`} else if (le${l.n} != NULL) {`);
+      this.lookedAt(i, l, k, keep, v, grown, usual);
+    }
+    this.line('} else {');
+    other();
+    this.line('}');
+  };
+  B.lookedAt = function (i, l, k, keep, v, grown, usual) {
+    const { n } = l, read = i.op === 'getprop';
     const at = this.temp('u32', `*(const u16*)(le${n} + ${12 + k * 4})`), type = `lv${n}[*(const u16*)(le${n} + ${14 + k * 4})]`;
     const leave = read && this.fast && this.v.checks.has(i);
     this.line(leave ? `if (UNLIKELY(${at} < 2)) ${this.exit(i)}` : `if (LIKELY(${at} > 1${grown ? ` && !ISROPE(v${grown.id})` : ''})) {`);
@@ -1329,7 +1382,7 @@ export default (Body, Emitter) => {
   };
   E.startup = function () {
     if (this.main && !this.start && !this.statics.size && !this.lateWides.length && !this.a.it.touched.size) return false;
-    const st = this.start ??= { make: null, fill: null, done: new Map(), touched: false };
+    const st = this.start ??= { make: null, protos: null, plans: null, fill: null, done: new Map(), touched: false };
     const open = name => {
       const f = this.link.newFunc({ name, params: [], retType: C.none, internal: !!this.main, once: true });
       this.link.useFunction(f, false);
@@ -1376,8 +1429,9 @@ export default (Body, Emitter) => {
         continue;
       }
       if (n === 0) {
-        const keys = this.plainStatic(o);
-        if (keys === null) { this.makeStatic(o, first, st.make, st.fill); this.guardStatic(o, first, () => st.guard ??= open('#statics_guard')); }
+        const chained = this.chained?.has(o), keys = chained ? null : this.plainStatic(o);
+        // what classes inherit from first: whether a name of an object hides one there is asked as it gets it
+        if (keys === null) { this.makeStatic(o, first, st.make, chained ? st.protos ??= open('#statics_protos') : st.fill); this.guardStatic(o, first, () => st.guard ??= open('#statics_guard')); }
         else {
           const l = alike.get(keys);
           if (l) l.push([ o, first ]); else alike.set(keys, [ [ o, first ] ]);
@@ -1390,6 +1444,7 @@ export default (Body, Emitter) => {
       if (list.length > 8) this[list[0][0].kind === 'array' ? 'makeStaticArrays' : 'makeStatics'](list, st.make, st.fill);
         else for (const [ o, at ] of list) this.makeStatic(o, at, st.make, st.fill);
     }
+    if (this.registerPlans(() => st.plans ??= open('#statics_plans'))) any = true;
     return any;
   };
   B.given = function (o, k) {
@@ -1524,17 +1579,18 @@ export default (Body, Emitter) => {
     fill.line('}');
   };
   // names one of the language's objects or a class's prototype isn't to be given, as __Porffor_object_guardNames takes them
-  E.guardList = function (all, chain = false) {
+  // watched: methods are called directly by names nothing refuses to change there
+  E.guardList = function (all, chain = false, watched = false) {
     const { image } = this, symbols = all.filter(isSymbolName), names = all.filter(x => !isSymbolName(x)).map(hashOf), first = 24 + (names.length + 1 >> 1) * 8;
     if (names.includes(null)) throw new Error('a name without a hash');
     const list = image.alloc(first + symbols.length * 8);
-    [ 0, 0, chain ? 1 : 0, names.length, symbols.length, 0, ...names ].forEach((x, k) => image.set(list + k * 4, x));
+    [ 0, 0, chain ? 1 : 0, names.length, symbols.length, watched ? 1 : 0, ...names ].forEach((x, k) => image.set(list + k * 4, x));
     symbols.forEach((x, k) => image.box(list + first + k * 8, symbolOf(x)));
     return { av: NUMBER, rep: 'i32', code: `(int)(IMG + ${list})` };
   };
   E.guardStatic = function (o, at, guard) {
-    const taken = this.a.takenNames(this.a.clsOf(o));
-    if (taken) guard().builtinVoid('__Porffor_object_guardNames', [ { av: ANY, rep: 'box', code: at }, this.guardList(taken.names, taken.chain) ]);
+    const taken = this.a.takenNames(this.a.clsOf(o)), watched = !!this.chained?.has(o);
+    if (taken || watched) guard().builtinVoid('__Porffor_object_guardNames', [ { av: ANY, rep: 'box', code: at }, this.guardList(taken?.names ?? [], taken?.chain, watched) ]);
   };
   // all functions of the language share a list, those the program itself gives names have their own
   E.guardNatives = function (guard) {
@@ -1555,7 +1611,7 @@ export default (Body, Emitter) => {
     let s = '';
     if (this.uncaught) s = `porf_typed_text = ${this.uncaught};\n`;
     if (this.prints) s += `porf_typed_copy = ${this.prints};\n`;
-    for (const b of [ st.make, st.link, st.fill, st.guard ]) if (b) { b.end(''); s += `\x01F${b.f.index}\x01();\n`; }
+    for (const b of [ st.make, st.link, st.protos, st.plans, st.fill, st.guard ]) if (b) { b.end(''); s += `\x01F${b.f.index}\x01();\n`; }
     if (this.bare) s += `porf_bare = ${this.bare};\n`;
     this.entry.text = this.entry.text.replace(/goto Lb0;$/, () => `${s}goto Lb0;`);
   };

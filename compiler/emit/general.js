@@ -387,11 +387,17 @@ ${cases}  }
     if (!this.em.main) link.demandIterator(k);
     if (!f) {
       const r = this.hold(o);
+      if (looking?.l.guess && t == null) {
+        const vals = args.map(x => this.hold(x));
+        looking.lookUp();
+        return { ...this.callGuess(looking.l, k, r, vals, looking.on, () => this.callValueAny(this.getAny(r, k, ANY, true), r, vals)), av };
+      }
       if (looking && t == null) { looking.lookUp(); return this.callFound(this.lookedMethod(looking.l, k, r), k, r, args, av, looking.on); }
       return this.callFound(this.getAny(r, k, ANY, true), k, r, args, av);
     }
     this.asked(k, o, t);
     const r = this.hold(o), vals = args.map(x => this.hold(x));
+    if (looking?.l.guess && t == null) { looking.lookUp(); return { ...this.callGuess(looking.l, k, r, vals, looking.on, () => this.invokeOther(f, r, k, vals, t)), av }; }
     if (looking && t == null) {
       const out = this.temp('jsval', 'JV_UNDEFINED'), other = () => this.line(`${out} = ${this.jv(this.seldom(() => this.invokeOther(f, r, k, vals, t)))};`);
       this.line(`if (porf_jv_type(${r.code}) == ${TYPES.object}) {`);

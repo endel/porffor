@@ -183,7 +183,7 @@ export class Emitter {
     this.helpers = main?.helpers ?? new Map();
     this.queue = [];
     // all are set here so objects have one shape
-    this.staticSlots = this.realmRefs = this.realmPaths = this.names = this.records = this.start = this.finished = this.inits = this.uncaught = this.prints = this.bare = undefined;
+    this.plans = this.kept = this.chained = this.staticSlots = this.realmRefs = this.realmPaths = this.names = this.records = this.start = this.finished = this.inits = this.uncaught = this.prints = this.bare = undefined;
     this.symbolNodes();
   }
   later(o, at) {
@@ -441,6 +441,7 @@ export class Emitter {
     this.link.askAll = of => { if (!this.finished) for (const x of a.standIns.keys()) if (x.startsWith(of + '_')) this.link.standIn(x); };
     this.link.ask = name => { if (a.standIns.has(name)) asked.add(of(name)); };
     this.replacements();
+    this.findPlans();
     this.signature(a.main);
     if ([ ...a.uncaught ?? [] ].some(isTyped)) this.uncaught = this.typedStr();
     if (this.layout.copies) { this.link.uses(TYPES.__porffor_typed); this.prints = this.copier(); }
@@ -512,7 +513,7 @@ export class Emitter {
       seg: image.seg, types: Array.from({ length: last.cid }, (_, i) => types[i] ?? '{0}'), slots: slots.length ? slots : [ 0 ], roots: [ 0, ...image.roots ], used: this.link.types,
       tables: regexps.done.size ? regexps.tables() : null, matchers: regexps.text, extra: this.extra.map(x => x.text).join('\n')
     });
-    return { text, matchers: this.regexps.text, kinds: new Map(groups.map(g => [ g.id, CTYPE[layout.repOf(g)] ])), makers: this.makers };
+    return { text, plans: this.planned(), matchers: this.regexps.text, kinds: new Map(groups.map(g => [ g.id, CTYPE[layout.repOf(g)] ])), makers: this.makers };
   }
 }
 
@@ -2568,7 +2569,7 @@ export class Body {
     for (let n = 0; n < this.tries; n++) out.push(`i32 tf${n};`);
     for (const [ i, rep ] of this.results ?? []) out.push(`${CTYPE[rep]} r${i.id};`);
     for (const [ i, x ] of this.c.appends ?? []) if (x.get === i && !x.general) out.push(`u64 g${i.id} = 0;`);
-    for (const l of new Set([ ...this.looks?.values() ?? [] ].map(x => x.l))) out.push(l.table);
+    for (const l of new Set([ ...this.looks?.values() ?? [] ].map(x => x.l))) if (l.table) out.push(l.table);
     for (const [ n, t ] of this.moreVars ?? []) out.push(`${t} ${n} = ${t === 'jsval' ? 'JV_UNDEFINED' : 0};`);
     return out.join(' ');
   }
