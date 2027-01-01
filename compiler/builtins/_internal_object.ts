@@ -252,7 +252,7 @@ export const __Porffor_object_shapeHashSlot = (shape: i32, hash: i32, flags: i32
 export const __Porffor_object_newFrom = (proto: any, capacity: i32, at: i32): object => {
   if (Porffor.type(proto) == Porffor.TYPES.object) if (Porffor.fastAnd(Porffor.IR.ptr(proto) != 0, Porffor.IR.loadI32(at, 0) == Porffor.IR.ptr(proto))) {
     const shape: i32 = Porffor.IR.loadI32(at, 4);
-    const room: i32 = Porffor.IR.loadU8(shapeTable + shape * 32, 23);
+    const room: i32 = Porffor.IR.loadU8(shapeTable + shape * 24, 23);
     const obj: object = __Porffor_object_new(room > capacity ? room : capacity);
     Porffor.IR.storeU16(obj, 6, shape);
     Porffor.IR.storeI32(obj, 8, proto);
@@ -274,7 +274,7 @@ export const __Porffor_object_newFrom = (proto: any, capacity: i32, at: i32): ob
 export const __Porffor_object_outgrown = (shape: i32, capacity: i32): void => {
   if (capacity > 8) return;
   while (shape > 3) {
-    const node: i32 = shapeTable + shape * 32;
+    const node: i32 = shapeTable + shape * 24;
     const parent: i32 = Porffor.IR.loadU16(node, 4);
     if (Porffor.fastOr(parent == 2, parent == 3)) {
       if (Porffor.IR.loadU8(node, 23) < capacity) Porffor.IR.storeU8(node, 23, capacity);
@@ -284,16 +284,16 @@ export const __Porffor_object_outgrown = (shape: i32, capacity: i32): void => {
   }
 };
 
-export const __Porffor_object_shapeDescriptors = (shape: i32): i32 => Porffor.IR.loadI32(shapeTable + shape * 32, 8);
+export const __Porffor_object_shapeDescriptors = (shape: i32): i32 => Porffor.IR.loadI32(shapeTable + shape * 24, 8);
 
-export const __Porffor_object_shapeKey = (shape: i32): i32 => Porffor.IR.loadI32(shapeTable + shape * 32, 16);
+export const __Porffor_object_shapeKey = (shape: i32): i32 => Porffor.IR.loadI32(shapeTable + shape * 24, 16);
 
-export const __Porffor_object_shapeKind = (shape: i32): i32 => Porffor.IR.loadU8(shapeTable + shape * 32, 22);
+export const __Porffor_object_shapeKind = (shape: i32): i32 => Porffor.IR.loadU8(shapeTable + shape * 24, 22);
 
 export const __Porffor_object_shapeRoom = (): void => {
   if (shapeCount + 1 < shapeCap) return;
-  const newTable: i32 = Porffor.malloc(shapeCap * 64);
-  Porffor.IR.copy(newTable, shapeTable, shapeCap * 32);
+  const newTable: i32 = Porffor.malloc(shapeCap * 48);
+  Porffor.IR.copy(newTable, shapeTable, shapeCap * 24);
   shapeTable = newTable;
   shapeCap *= 2;
 };
@@ -308,7 +308,7 @@ export const __Porffor_object_shapeTransition = (shape: i32, key: any, hash: i32
     shapeCount = 4 + kept;
     shapeCap = 1024;
     while (shapeCap < shapeCount + 512) shapeCap *= 2;
-    shapeTable = Porffor.malloc(shapeCap * 32);
+    shapeTable = Porffor.malloc(shapeCap * 24);
     shapeHashCap = 4096;
     shapeHash = Porffor.malloc(shapeHashCap * 2);
   }
@@ -317,7 +317,7 @@ export const __Porffor_object_shapeTransition = (shape: i32, key: any, hash: i32
   while (true) {
     const child: i32 = Porffor.IR.loadU16(shapeHash + slot * 2, 0);
     if (child == 0) break;
-    const node: i32 = shapeTable + child * 32;
+    const node: i32 = shapeTable + child * 24;
     if (Porffor.fastAnd(Porffor.IR.loadU16(node, 4) == shape, Porffor.IR.loadI32(node, 0) == id, Porffor.IR.loadU8(node, 20) == flags)) {
       if (Porffor.fastOr(shape == 2, shape == 3, Porffor.IR.loadI32(node, 16) == Porffor.IR.ptr(key))) return child;
       const keyType: i32 = Porffor.IR.loadU8(node, 21);
@@ -341,8 +341,8 @@ export const __Porffor_object_shapeTransition = (shape: i32, key: any, hash: i32
   }
   __Porffor_object_shapeRoom();
 
-  const parent: i32 = shapeTable + shape * 32;
-  const plan: i32 = Porffor.IR.loadU16(parent, 24);
+  const parent: i32 = shapeTable + shape * 24;
+  const plan: i32 = Porffor.IR.loadU16(parent, 12);
   let kept: i32 = shapeKept;
   if (plan != 0) {
     const names: i32 = Porffor.IR.loadU16(parent, 6), at: i32 = Porffor.IR.ptr(key), type: i32 = Porffor.type(key);
@@ -356,11 +356,11 @@ export const __Porffor_object_shapeTransition = (shape: i32, key: any, hash: i32
     if ((shapeCount & 7) == 0) shapeCount++;
     child = shapeCount++;
   }
-  const node: i32 = shapeTable + child * 32;
+  const node: i32 = shapeTable + child * 24;
   Porffor.IR.storeI32(node, 0, id);
   Porffor.IR.storeU16(node, 4, shape);
   Porffor.IR.storeU8(node, 20, flags);
-  if (kept != 0) Porffor.IR.storeU16(node, 24, plan);
+  if (kept != 0) Porffor.IR.storeU16(node, 12, plan);
   Porffor.IR.storeU16(shapeHash + slot * 2, 0, child);
 
   if (Porffor.fastAnd(shape != 2, shape != 3)) {
@@ -378,7 +378,8 @@ export const __Porffor_object_shapeTransition = (shape: i32, key: any, hash: i32
     if (Porffor.fastOr(desc == 0, Porffor.IR.loadI32(desc, 0) != count, Porffor.IR.loadI32(desc, 4) == count)) {
       let cap: i32 = count * 2;
       if (cap < 4) cap = 4;
-      const newDesc: i32 = Porffor.malloc(8 + cap * 12);
+      // used (u32, 4), capacity (u32, 4), the keys, their index
+      const newDesc: i32 = Porffor.malloc(12 + cap * 12);
       if (count > 0) Porffor.IR.copy(newDesc + 8, desc + 8, count * 12);
       Porffor.IR.storeI32(newDesc, 4, cap);
       desc = newDesc;
@@ -391,6 +392,8 @@ export const __Porffor_object_shapeTransition = (shape: i32, key: any, hash: i32
     Porffor.IR.storeU8(d, 9, Porffor.type(key));
     Porffor.IR.storeI32(desc, 0, count + 1);
     Porffor.IR.storeI32(node, 8, desc);
+    const index: i32 = Porffor.IR.loadI32(desc + Porffor.IR.loadI32(desc, 4) * 12, 8);
+    if (index != 0) __Porffor_object_shapeIndexAdd(index, hash, count + 1);
     // allocating the descriptors can collect
     if (child < shapeOld) shapeOld = child;
   } else Porffor.IR.storeU8(node, 22, 4);
@@ -402,7 +405,7 @@ export const __Porffor_object_shapeTransition = (shape: i32, key: any, hash: i32
     shapeHash = Porffor.malloc(shapeHashCap * 2);
     for (let i: i32 = 4; i < shapeCount; i++) {
       if ((i & 7) == 0) continue;
-      const base: i32 = shapeTable + i * 32;
+      const base: i32 = shapeTable + i * 24;
       if (Porffor.IR.loadU16(base, 4) == 0) continue;
       let s2: i32 = __Porffor_object_shapeHashSlot(Porffor.IR.loadU16(base, 4), Porffor.IR.loadI32(base, 0), Porffor.IR.loadU8(base, 20));
       while (Porffor.IR.loadU16(shapeHash + s2 * 2, 0) != 0) s2 = (s2 + 1) & (shapeHashCap - 1);
@@ -423,18 +426,18 @@ export const __Porffor_object_shapeAlone = (obj: any): void => {
   __Porffor_object_shapeRoom();
   if ((shapeCount & 7) == 0) shapeCount++;
   const child: i32 = shapeCount++;
-  const node: i32 = shapeTable + child * 32;
-  Porffor.IR.copy(node, shapeTable + shape * 32, 32);
+  const node: i32 = shapeTable + child * 24;
+  Porffor.IR.copy(node, shapeTable + shape * 24, 24);
   Porffor.IR.storeU16(node, 4, 0);
   Porffor.IR.storeU8(node, 22, Porffor.IR.loadU8(node, 22) | 8);
-  Porffor.IR.storeI32(node, 24, 0);
+  Porffor.IR.storeI32(node, 12, 0);
   if (child < shapeOld) shapeOld = child;
   Porffor.IR.storeU16(obj, 6, child);
 };
 // whether a store to an object of this shape changes what is called directly
 export const __Porffor_object_isKept = (shape: i32, hash: i32): boolean => {
   if (shapeTable == 0) return false;
-  if ((Porffor.IR.loadU8(shapeTable + shape * 32, 22) & 8) == 0) return false;
+  if ((Porffor.IR.loadU8(shapeTable + shape * 24, 22) & 8) == 0) return false;
   let kept: i32 = 0;
   Porffor.c`${kept} = porf_plan_keeps((u32)${hash});`;
   return kept != 0;
@@ -447,8 +450,8 @@ export const __Porffor_object_replaces = (obj: any, hash: i32): void => {
 
 // whether what objects of a shape inherit from has the key as well, or can't be asked
 export const __Porffor_object_shapeHides = (shape: i32, key: any, hash: i32): boolean => {
-  let node: i32 = shapeTable + shape * 32;
-  while (Porffor.IR.loadU16(node, 4) > 3) node = shapeTable + Porffor.IR.loadU16(node, 4) * 32;
+  let node: i32 = shapeTable + shape * 24;
+  while (Porffor.IR.loadU16(node, 4) > 3) node = shapeTable + Porffor.IR.loadU16(node, 4) * 24;
   if (Porffor.IR.loadU16(node, 4) != 2) return true;
   // a root is found by the address of the prototype
   let proto: any = Porffor.as(Porffor.IR.loadI32(node, 0), Porffor.TYPES.object);
@@ -468,13 +471,13 @@ export const __Porffor_object_shapePlan = (proto: any, plan: i32, first: i32): v
   shapeKept = first;
   const root: i32 = __Porffor_object_shapeTransition(2, proto, Porffor.IR.ptr(proto), 0);
   shapeKept = 0;
-  if (root != 0) Porffor.IR.storeU16(shapeTable + root * 32, 24, plan);
+  if (root != 0) Porffor.IR.storeU16(shapeTable + root * 24, 12, plan);
 };
 // a number among those kept for the class for a shape without one: its objects get it where one is missed, new ones have it at once
 export const __Porffor_object_shapeTwin = (shape: i32, to: i32): void => {
-  const from: i32 = shapeTable + shape * 32;
-  Porffor.IR.copy(shapeTable + to * 32, from, 32);
-  Porffor.IR.storeU16(from, 26, to);
+  const from: i32 = shapeTable + shape * 24;
+  Porffor.IR.copy(shapeTable + to * 24, from, 24);
+  Porffor.IR.storeU16(from, 14, to);
   let slot: i32 = __Porffor_object_shapeHashSlot(Porffor.IR.loadU16(from, 4), Porffor.IR.loadI32(from, 0), Porffor.IR.loadU8(from, 20));
   while (Porffor.IR.loadU16(shapeHash + slot * 2, 0) != shape) slot = (slot + 1) & (shapeHashCap - 1);
   Porffor.IR.storeU16(shapeHash + slot * 2, 0, to);
@@ -485,7 +488,7 @@ export const __Porffor_object_shapeTwin = (shape: i32, to: i32): void => {
 export const __Porffor_object_shapeFind = (shape: i32, hash: i32): i32 => {
   // no keys, and no table before the first transition
   if (shape == 1) return 0;
-  const node: i32 = shapeTable + shape * 32;
+  const node: i32 = shapeTable + shape * 24;
   const count: i32 = Porffor.IR.loadU16(node, 6);
   if (count >= 12) return __Porffor_object_shapeFindIndexed(node, count, hash);
   const desc: i32 = Porffor.IR.loadI32(node, 8) + 8;
@@ -497,29 +500,35 @@ export const __Porffor_object_shapeFind = (shape: i32, hash: i32): i32 => {
 
 export const __Porffor_object_shapeFindIndexed = (node: i32, count: i32, hash: i32): i32 => {
   const desc: i32 = Porffor.IR.loadI32(node, 8);
-  let index: i32 = Porffor.IR.loadI32(node, 12);
-  let mask: i32 = 32;
-  while (mask < count * 2) mask *= 2;
-  mask -= 1;
+  const cap: i32 = Porffor.IR.loadI32(desc, 4);
+  let index: i32 = Porffor.IR.loadI32(desc + cap * 12, 8);
   if (index == 0) {
-    index = Porffor.malloc((mask + 1) * 2);
-    const id: i32 = (node - shapeTable) / 32;
+    // all shapes that share the keys share it: mask (u32, 4), then a u16 for each slot
+    let slots: i32 = 32;
+    while (slots < cap * 2) slots *= 2;
+    index = Porffor.malloc(slots * 2 + 4);
+    const id: i32 = (node - shapeTable) / 24;
     if (id < shapeOld) shapeOld = id;
-    for (let i: i32 = 0; i < count; i++) {
-      let s: i32 = Porffor.IR.loadI32(desc + 8 + i * 12, 0) & mask;
-      while (Porffor.IR.loadU16(index + s * 2, 0) != 0) s = (s + 1) & mask;
-      Porffor.IR.storeU16(index + s * 2, 0, i + 1);
-    }
-    Porffor.IR.storeI32(node, 12, index);
+    Porffor.IR.storeI32(index, 0, slots - 1);
+    const used: i32 = Porffor.IR.loadI32(desc, 0);
+    for (let i: i32 = 0; i < used; i++) __Porffor_object_shapeIndexAdd(index, Porffor.IR.loadI32(desc + i * 12, 8), i + 1);
+    Porffor.IR.storeI32(desc + cap * 12, 8, index);
   }
 
+  const mask: i32 = Porffor.IR.loadI32(index, 0);
   let s: i32 = hash & mask;
   while (true) {
-    const i: i32 = Porffor.IR.loadU16(index + s * 2, 0);
+    const i: i32 = Porffor.IR.loadU16(index + s * 2, 4);
     if (i == 0) return 0;
-    if (Porffor.IR.loadI32(desc + 8 + (i - 1) * 12, 0) == hash) return i;
+    if (Porffor.IR.loadI32(desc + (i - 1) * 12, 8) == hash) return i > count ? 0 : i;
     s = (s + 1) & mask;
   }
+};
+export const __Porffor_object_shapeIndexAdd = (index: i32, hash: i32, i: i32): void => {
+  const mask: i32 = Porffor.IR.loadI32(index, 0);
+  let s: i32 = hash & mask;
+  while (Porffor.IR.loadU16(index + s * 2, 4) != 0) s = (s + 1) & mask;
+  Porffor.IR.storeU16(index + s * 2, 4, i);
 };
 
 // values: groups of 8 slots, 8 types (u8) then 8 values (f64), up to 8 slots as one partial group
@@ -872,11 +881,12 @@ export const __Porffor_object_appendLearn = (obj: any, key: any, hash: i32, shap
 let namedKey: i32 = 0;
 // with how many names an object keeps its shape: big ones become dictionaries, but for names the program has and what classes are made of
 export const __Porffor_object_shapeLimit = (shape: i32, key: any, flags: i32): i32 => {
-  if (Porffor.fastOr(namedKey == Porffor.IR.ptr(key), flags == 0b1010, flags == 0b0011)) return 2048;
+  const most: i32 = shapeCount < 32768 ? 7168 : 2048;
+  if (Porffor.fastOr(namedKey == Porffor.IR.ptr(key), flags == 0b1010, flags == 0b0011)) return most;
   const first: i32 = __Porffor_object_shapeDescriptors(shape) + 8;
-  if (Porffor.fastAnd(Porffor.IR.loadU8(first, 8) == 0b1010, Porffor.IR.loadU8(first, 9) == Porffor.TYPES.bytestring)) if (Porffor.strcmp(Porffor.as(Porffor.IR.loadI32(first, 4), Porffor.TYPES.bytestring), 'constructor')) return 2048;
+  if (Porffor.fastAnd(Porffor.IR.loadU8(first, 8) == 0b1010, Porffor.IR.loadU8(first, 9) == Porffor.TYPES.bytestring)) if (Porffor.strcmp(Porffor.as(Porffor.IR.loadI32(first, 4), Porffor.TYPES.bytestring), 'constructor')) return most;
   let own: i32 = 0;
-  const plan: i32 = Porffor.IR.loadU16(shapeTable + shape * 32, 24);
+  const plan: i32 = Porffor.IR.loadU16(shapeTable + shape * 24, 12);
   Porffor.c`${own} = (i32)porf_plan_names((u32)${plan});`;
   return own + 64;
 };
@@ -927,9 +937,18 @@ export const __Porffor_object_add = (obj: any, key: any, hash: i32, flags: i32):
   return i;
 };
 
+// whether an object can have all its shapes made again, big ones only so often
+let remade: i32 = 0;
+export const __Porffor_object_remakes = (size: i32): boolean => {
+  if (size <= 64) return true;
+  if (remade + size > 16384) return false;
+  remade += size;
+  return true;
+};
 // other flags for one key (at) or all but private ones, false when no shape has them
 export const __Porffor_object_reshape = (obj: any, at: i32, or: i32, and: i32): boolean => {
   const old: i32 = Porffor.IR.loadU16(obj, 6);
+  if (!__Porffor_object_remakes(Porffor.IR.loadU16(obj, 0))) return false;
   let shape: i32 = 1;
   if (Porffor.IR.loadU8(obj, 5) != Porffor.TYPES.undefined) {
     const proto: any = Porffor.as(Porffor.IR.loadI32(obj, 8), Porffor.IR.loadU8(obj, 5));
@@ -1594,8 +1613,9 @@ export const __Porffor_object_setPrototype = (obj: any, proto: any): void => {
     const old: i32 = Porffor.IR.loadU16(obj, 6);
     if (old != 0) {
       // the same keys from the new prototype's root
-      let shape: i32 = __Porffor_object_shapeTransition(Porffor.type(proto) == Porffor.TYPES.object ? 2 : 3, proto, Porffor.IR.ptr(proto), 0);
+      let shape: i32 = 0;
       const size: i32 = Porffor.IR.loadU16(obj, 0);
+      if (__Porffor_object_remakes(size)) shape = __Porffor_object_shapeTransition(Porffor.type(proto) == Porffor.TYPES.object ? 2 : 3, proto, Porffor.IR.ptr(proto), 0);
       const desc: i32 = __Porffor_object_shapeDescriptors(old);
       for (let i: i32 = 0; i < size; i++) {
         if (shape == 0) break;

@@ -3234,9 +3234,11 @@ static void porf_gc_mark_shapes(i32 table, i32 count, i32* old) {
   i32 i = porf_gc_minor_mode && *old > 4 ? *old : 4;
   if (porf_gc_promote) *old = count;
   for (; i < count; i++) {
-    const i32 node = table + i * 32;
-    porf_gc_mark_raw(*(u32*)(MEM + node + 8));
-    porf_gc_mark_raw(*(u32*)(MEM + node + 12));
+    const i32 node = table + i * 24, keys = *(i32*)(MEM + node + 8);
+    if (keys != 0) {
+      porf_gc_mark_raw(keys);
+      porf_gc_mark_raw(*(i32*)(MEM + keys + 8 + *(i32*)(MEM + keys + 4) * 12));
+    }
     const u32 key = *(u32*)(MEM + node + 16);
     const u8 key_type = *(u8*)(MEM + node + 21);
     if (key >= porf_heap_base && porf_gc_type_can_reference(key_type)) porf_gc_mark_js((f64)key, key_type);
@@ -6995,17 +6997,17 @@ ${st}void porf_plan_class(jsval proto, u32 plan, const u32* of) {
 ${st}PORF_NOINLINE int porf_plan_settled(u32 o, u32 first, u32 all) {
   const u32 shape = *(const u16*)(MEM + o + 6);
   if (shape < 4u) return 0;
-  u8* const node = MEM + (u32)${shapes} + shape * 32u;
-  const u32 plan = *(const u16*)(node + 24);
+  u8* const node = MEM + (u32)${shapes} + shape * 24u;
+  const u32 plan = *(const u16*)(node + 12);
   if (plan == 0u) return 0;
   const u32* const p = porf_plans[plan];
-  u32 to = *(const u16*)(node + 26);
+  u32 to = *(const u16*)(node + 14);
   if (p[0] - first >= all || *(const u16*)(node + 6) <= p[2] || to == 65535u) return 0;
   if (to == 0u) {
     do to = p[0] + ++porf_plans_given[plan]; while ((to & 7u) == 0u);
     if (to >= p[0] + ${planned.own}u) {
       porf_plans_given[plan] = ${planned.own};
-      *(u16*)(node + 26) = 65535;
+      *(u16*)(node + 14) = 65535;
       return 0;
     }
     ${shapeTwin}((i32)shape, (i32)to);
@@ -7062,7 +7064,7 @@ ${st}PORF_NOINLINE const u8* porf_look_make(u32 o, const u32* of) {
       const u32 h = (u32)${holder}((i32)o, (i32)key, (i32)hash, kind), has = h + 1u < 2u ? o : h, i = (u32)${dataSlot}((i32)has, (i32)key, (i32)hash, kind * 2) - 1u;
       m[0] = has == o ? 0u : has;
       m[1] = 0u;
-      if (i < 3000u) porf_look_place((u16*)(m + 1), has, i);
+      if (i < (*(const u16*)(MEM + has + 6) != 0u ? 7168u : 3000u)) porf_look_place((u16*)(m + 1), has, i);
     }
     e[0] = shape;
     if (chained) {
