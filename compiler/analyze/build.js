@@ -1224,7 +1224,7 @@ const build = (fn, body, rootScope, again = true) => {
         const head = block(), body = block(), update = block(), end = block(), exit = block();
         if (node.type === 'ForOfStatement') {
           const wait = !!node.await;
-          const it = rt(wait ? 'asynciter' : 'getiter', [ o ], { walk: true });
+          const it = rt(wait ? 'asynciter' : 'getiter', [ o ], { walk: !wait });
           jump(head); start(head);
           const done = wait ? rt('asyncdone', [ it, await_(rt('asyncnext', [ it ])) ]) : rt('iterstep', [ it ]);
           branch(done, exit, body);
