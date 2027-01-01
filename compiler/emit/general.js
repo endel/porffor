@@ -443,6 +443,12 @@ ${cases}  }
       return jv(out, av);
     }
     if (k === 'push' && vals.length > 0 && vals.length <= 16 && !this.replaced('__Array_prototype_push')) return this.pushAll(r, vals, av, () => this.lib(f, [ r, ...vals ]));
+    const near = t == null && !this.rare && !this.slowly && !this.once() ? this.mapCall(k, r, vals) : null;
+    if (near) {
+      const out = this.temp('jsval', near);
+      this.line(`if (UNLIKELY(${out}.type == PORF_ASK.type)) ${out} = ${this.jv(this.seldom(() => this.lib(f, [ r, ...vals ])))};`);
+      return jv(out, av);
+    }
     return this.lib(f, [ r, ...vals ], av);
   };
   // the class something is most likely an object of: a method's own, also of what is given back as this

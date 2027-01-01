@@ -5258,6 +5258,8 @@ ${st}u32 porf_hash_bigint(f64 d) {
   const u32 h = n >> 32 ? porf_hash_mix((u32)(n >> 32)) : 0u;
   return h != 0 || (u32)n != 0 ? porf_hash_mix(h ^ (u32)n) : 0u;
 }
+// what is found by its address alone. one comparison, for symbols and all from there to the texts
+static inline int porf_hash_near(jsval key) { return (u32)key.type - ${TYPES.symbol}u < ${TYPES.string - TYPES.symbol}u; }
 static inline int porf_hash_plain(jsval key) { return (key.type | 128) != ${TYPES.bytestring} && key.type != ${TYPES.number} && key.type != ${TYPES.bigint}; }
 ${st}u32 porf_hash_of(jsval key) {
   if ((key.type | 128) == ${TYPES.bytestring}) return porf_hash_text(key);
@@ -5420,27 +5422,32 @@ static PORF_ALWAYS_INLINE i32 porf_map_place(const u32* t, jsval key, int weak) 
   if (__builtin_expect(at > 0 && (x == 0 || y == 0), 1)) return weak || keys[at - 1] == bits ? at : -1;
   return at == 0 && (a.at == 0 || b.at == 0) ? 0 : -1;
 }
-${st}PORF_NOINLINE PORF_CC jsval porf_map_get_near(jsval r, jsval key) {
-  const u32 m = (u32)r.val;
-  if ((r.type != ${TYPES.weakmap} && r.type != ${TYPES.map}) || porf_underlying_seen[(m >> 4 ^ m >> 17) & 8191u]) return PORF_ASK;
-  const u32* const t = (const u32*)(MEM + m);
-  i32 at;
-  if (porf_hash_plain(key)) {
-    // of a weak map's key the address is enough: what a dead one left behind is undefined
-    at = porf_map_place(t, key, r.type == ${TYPES.weakmap});
-    if (at < 0) return PORF_ASK;
-  } else {
-    if (r.type == ${TYPES.weakmap}) return PORF_ASK;
-    at = porf_hash_at(m, key) + 1;
-  }
-  if (at == 0) return JV_UNDEFINED;
+// a map's own word for this: someone gave it properties, or it is of a class that extends Map
+#define porf_map_own(m) (*(const u32*)(MEM + (m) + 24u))
+static inline jsval porf_map_value(const u32* t, i32 at) {
   const jsbits x = ((const jsbits*)(MEM + PORF_ARR_ENT(t[1])))[at - 1];
   if (x == JV_UNDEFINED_BITS || (x & (JV_PATTERN | 1ull << 42)) == (JV_PATTERN | 1ull << 42)) return PORF_ASK;
   return porf_unpack(x);
 }
+static PORF_NOINLINE PORF_CC jsval porf_map_get_other(jsval r, jsval key) {
+  const u32* const t = (const u32*)(MEM + (u32)r.val);
+  if (r.type == ${TYPES.weakmap}) return PORF_ASK;
+  const i32 at = porf_hash_plain(key) ? porf_map_place(t, key, 0) : porf_hash_at((u32)r.val, key) + 1;
+  return at < 0 ? PORF_ASK : at == 0 ? JV_UNDEFINED : porf_map_value(t, at);
+}
+${st}PORF_NOINLINE PORF_CC jsval porf_map_get_near(jsval r, jsval key) {
+  const u32 m = (u32)r.val;
+  if ((r.type != ${TYPES.weakmap} && r.type != ${TYPES.map}) || porf_map_own(m) != 0u) return PORF_ASK;
+  if (__builtin_expect(!porf_hash_near(key), 0)) return porf_map_get_other(r, key);
+  const u32* const t = (const u32*)(MEM + m);
+  // of a weak map's key the address is enough: what a dead one left behind is undefined
+  const i32 at = porf_map_place(t, key, r.type == ${TYPES.weakmap});
+  if (__builtin_expect(at <= 0, 0)) return at < 0 ? PORF_ASK : JV_UNDEFINED;
+  return porf_map_value(t, at);
+}
 ${st}PORF_NOINLINE PORF_CC jsval porf_map_has_near(jsval r, jsval key) {
   const u32 m = (u32)r.val;
-  if ((r.type != ${TYPES.weakmap} && r.type != ${TYPES.map} && r.type != ${TYPES.weakset} && r.type != ${TYPES.set}) || porf_underlying_seen[(m >> 4 ^ m >> 17) & 8191u]) return PORF_ASK;
+  if ((r.type != ${TYPES.weakmap} && r.type != ${TYPES.map} && r.type != ${TYPES.weakset} && r.type != ${TYPES.set}) || porf_map_own(m) != 0u) return PORF_ASK;
   const i32 at = porf_hash_plain(key) ? porf_map_place((const u32*)(MEM + m), key, 0) : porf_hash_at(m, key) + 1;
   return at < 0 ? PORF_ASK : (jsval){ at > 0, ${TYPES.boolean} };
 }
@@ -5476,7 +5483,7 @@ ${st}int porf_table_step(u32 rec, jsbits* out) {
 // iterator of its own
 static PORF_ALWAYS_INLINE int porf_table_open(jsval of, u32* table, u32* seen, u32* at) {
   const u32 t = (u32)of.val;
-  if ((of.type != ${TYPES.map} && of.type != ${TYPES.set}) || porf_underlying_seen[(t >> 4 ^ t >> 17) & 8191u]) return 0;
+  if ((of.type != ${TYPES.map} && of.type != ${TYPES.set}) || porf_map_own(t) != 0u) return 0;
   *table = t;
   *seen = *(const u32*)(MEM + t);
   *at = *(const u32*)(MEM + t + 20);

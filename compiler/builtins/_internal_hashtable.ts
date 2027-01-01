@@ -223,8 +223,8 @@ export const __Porffor_hashtableNew = (withVals: boolean): any => {
   let vals: any = 0;
   if (withVals) vals = Porffor.array.new(4);
 
-  // 20 is the first entry that may be young in weakmaps
-  const out: any = Porffor.malloc(24);
+  // 20 is the first entry that may be young in weakmaps, 24 is set once it has properties of its own (porf_map_own)
+  const out: any = Porffor.malloc(28);
   Porffor.IR.storeI32(out, 0, keys);
   Porffor.IR.storeI32(out, 4, vals);
   Porffor.IR.storeI32(out, 8, 0);
