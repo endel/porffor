@@ -4439,7 +4439,7 @@ const checkInit = a => {
         });
         if (s === undefined) continue;
         // what was tried can have set any before it was left
-        if (s !== all && caught.has(b)) { s = new Names(s); s.may = new Map([ ...cls.fields.keys() ].filter(k => !s.has(k)).map(k => [ k, -1 ])); }
+        if (s !== all && caught.has(b)) { const { mixed } = s; s = new Names(s); s.mixed = mixed; s.may = new Map([ ...cls.fields.keys() ].filter(k => !s.has(k)).map(k => [ k, -1 ])); }
         for (const p of b.phis) if (p.a.some(x => isThis.has(x))) escape(cls, s);
         for (const x of b.ins) {
           const uses = x.a.some(y => isThis.has(y));
